@@ -42,6 +42,8 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "server.ts",
             "vite.config.ts",
             "index.html",
+            "package.json",
+            ".nvmrc",
             "src/main.ts",
             "src/App.vue",
             "src/types.ts",
@@ -130,6 +132,7 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "docker-compose.amd64.yml",
             "docker-compose.arm64.yml",
             "docker/",
+            "backend/requirements.txt",
             ".env.example",
             ".env.docker.example",
             ".dockerignore",
@@ -179,11 +182,22 @@ def _http_json(url: str, timeout: float = 5.0) -> Tuple[int, Any]:
         return 0, str(exc)
 
 
+def _python_bin() -> str:
+    venv_py = ROOT / ".venv" / "bin" / "python"
+    if venv_py.exists() and os.access(venv_py, os.X_OK):
+        return str(venv_py)
+    return sys.executable
+
+
 def _py_env() -> Dict[str, str]:
     env = os.environ.copy()
-    pydeps = str(ROOT / ".pydeps")
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{pydeps}:{ROOT}" + (f":{existing}" if existing else "")
+    venv_py = ROOT / ".venv" / "bin" / "python"
+    if venv_py.exists() and os.access(venv_py, os.X_OK):
+        env["PYTHONPATH"] = f"{ROOT}" + (f":{existing}" if existing else "")
+    else:
+        pydeps = str(ROOT / ".pydeps")
+        env["PYTHONPATH"] = f"{pydeps}:{ROOT}" + (f":{existing}" if existing else "")
     return env
 
 
@@ -271,6 +285,38 @@ def cmd_doctor() -> int:
     if not ov_ok:
         failures.append(f"invalid openviking runtime status in /api/v1/runtime/processes: {ov_health}")
 
+    # 5. Check live service runtime versions (Python 3.14.*, Hermes 0.23.1, OpenViking 0.5.6.2)
+    be_health = ports_status.get("platform_backend_18080", {}).get("detail")
+    br_health = ports_status.get("agent_bridge_19000", {}).get("detail")
+    be_py = be_health.get("python_version", "") if isinstance(be_health, dict) else ""
+    br_py = br_health.get("python_version", "") if isinstance(br_health, dict) else ""
+    be_hermes = be_health.get("hermes_locked_version", "") if isinstance(be_health, dict) else ""
+    br_hermes = br_health.get("hermes_version", "") if isinstance(br_health, dict) else ""
+    be_ov = be_health.get("openviking_locked_version", "") if isinstance(be_health, dict) else ""
+    br_ov = br_health.get("openviking_locked_version", "") if isinstance(br_health, dict) else ""
+
+    venv_py = ROOT / ".venv" / "bin" / "python"
+    versions_ok = (
+        be_py.startswith("3.14.")
+        and br_py.startswith("3.14.")
+        and be_hermes == "0.23.1"
+        and br_hermes == "0.23.1"
+        and be_ov == "0.5.6.2"
+        and br_ov == "0.5.6.2"
+    )
+    checks["runtime_versions"] = {
+        "ok": versions_ok,
+        "venv_python_present": venv_py.exists() and os.access(venv_py, os.X_OK),
+        "backend_python": be_py,
+        "bridge_python": br_py,
+        "hermes_locked": {"backend": be_hermes, "bridge": br_hermes},
+        "openviking_locked": {"backend": be_ov, "bridge": br_ov},
+    }
+    if not versions_ok:
+        failures.append(
+            f"runtime version mismatch (expected Python 3.14.*, Hermes 0.23.1, OpenViking 0.5.6.2; got backend={be_py}/{be_hermes}/{be_ov}, bridge={br_py}/{br_hermes}/{br_ov})"
+        )
+
     ok_all = len(failures) == 0
     report = {
         "layer": "L3",
@@ -284,6 +330,7 @@ def cmd_doctor() -> int:
     print(f"[L3 doctor] {'PASS' if ok_all else 'FAIL'} | evidence: {out_path.relative_to(ROOT)}")
     for k, v in ports_status.items():
         print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
+    print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, hermes={br_hermes}, openviking={br_ov})")
     print(f"  - hermes_venv: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
     print(f"  - pydeps_symlinks: {symlinks}")
     print(f"  - openviking: {ov_health.get('mode', '?')}/{ov_health.get('status', '?')}")
@@ -321,7 +368,7 @@ def _run_l0() -> Dict[str, Any]:
 
 def _run_l1(group: str) -> Dict[str, Any]:
     json_out = EVIDENCE_DIR / "l1_e2e.json"
-    cmd = [sys.executable, str(ROOT / "tests" / "test_v12_e2e.py"), "--report-json", str(json_out)]
+    cmd = [_python_bin(), str(ROOT / "tests" / "test_v12_e2e.py"), "--report-json", str(json_out)]
     if group:
         cmd.extend(["--group", group])
     rc, out, ms = _run_cmd(cmd, env=_py_env())
@@ -345,7 +392,7 @@ def _run_l1(group: str) -> Dict[str, Any]:
 def _run_l4() -> Dict[str, Any]:
     json_out = EVIDENCE_DIR / "l4_boundaries.json"
     cmd = [
-        sys.executable,
+        _python_bin(),
         str(ROOT / "tests" / "test_high_risk_boundaries.py"),
         "--report-json",
         str(json_out),

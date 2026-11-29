@@ -23,28 +23,29 @@ RUN bun run build && \
       --external:vite \
       --outfile=dist-server/server.mjs
 
-# ==================== Stage 2: Unified Runtime (Node + Python FastAPI) ====================
-FROM node:22-slim AS runtime
+# ==================== Stage 2: Unified Runtime (Node 24 + Python 3.14 FastAPI) ====================
+FROM node:24-slim AS runtime
 
 WORKDIR /app
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-      python3 \
-      python3-venv \
-      python3-pip \
+      ca-certificates \
       curl \
       tini && \
     rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Install minimal runtime Node dependency matching bun.lock (express@4.22.3 only; Vite excluded in production)
 RUN npm install --no-audit --no-fund --no-save express@4.22.3 && \
     rm -rf /root/.npm
 
-# Install pinned FastAPI Platform Backend dependencies into isolated venv
+# Install Python 3.14 & pinned FastAPI Platform Backend dependencies into isolated /opt/venv
+ENV UV_PYTHON_INSTALL_DIR="/opt/uv-python"
 COPY backend/requirements.txt ./backend/requirements.txt
-RUN python3 -m venv /opt/venv && \
-    /opt/venv/bin/pip install --no-cache-dir -r backend/requirements.txt
+RUN uv venv /opt/venv --python 3.14 && \
+    uv pip install --no-cache --python /opt/venv/bin/python -r backend/requirements.txt
 
 # Copy built frontend, bundled Express server, and Platform Backend source
 COPY --from=frontend-builder /build/dist ./dist
@@ -58,6 +59,8 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     BRIDGE_BASE_URL="http://agent-runtime:19000" \
     AUTH_MODE="platform" \
     MAX_UPLOAD_MB="50" \
+    HERMES_LOCKED_VERSION="0.23.1" \
+    OPENVIKING_LOCKED_VERSION="0.5.6.2" \
     PYTHONUNBUFFERED="1"
 
 EXPOSE 3000

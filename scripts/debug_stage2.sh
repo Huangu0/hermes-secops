@@ -13,6 +13,13 @@ if [ -z "${HERMES_BIN:-}" ]; then
     HERMES_BIN="hermes"
   fi
 fi
+if [ -z "${PYTHON_BIN:-}" ]; then
+  if [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+    PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+  else
+    PYTHON_BIN="python3"
+  fi
+fi
 FAKE_LLM_PORT="${FAKE_LLM_PORT:-18999}"
 BRIDGE_PORT="${BRIDGE_PORT:-19000}"
 BACKEND_PORT="${BACKEND_PORT:-18080}"
@@ -27,7 +34,7 @@ fi
 HERMES_HOME="$DATA_DIR/profiles/incident-triage" "$HERMES_BIN" acp --check
 
 echo "=== [Stage 2] 2/4 Starting local Fake OpenAI LLM server on 127.0.0.1:${FAKE_LLM_PORT} ==="
-python3 -m uvicorn bridge.fake_openai_server:app --host 127.0.0.1 --port "$FAKE_LLM_PORT" &
+"$PYTHON_BIN" -m uvicorn bridge.fake_openai_server:app --host 127.0.0.1 --port "$FAKE_LLM_PORT" &
 PIDS=($!)
 
 cleanup() {
@@ -48,7 +55,7 @@ export ACP_COMMAND="$HERMES_BIN --yolo acp"
 export OPENAI_BASE_URL="http://127.0.0.1:${FAKE_LLM_PORT}/v1"
 export OPENAI_API_KEY="sk-stage2-local-dummy"
 
-python3 -m uvicorn bridge.main:app --host 127.0.0.1 --port "$BRIDGE_PORT" &
+"$PYTHON_BIN" -m uvicorn bridge.main:app --host 127.0.0.1 --port "$BRIDGE_PORT" &
 PIDS+=($!)
 
 sleep 2
@@ -59,7 +66,7 @@ export BRIDGE_MODE="remote"
 export BRIDGE_BASE_URL="http://127.0.0.1:${BRIDGE_PORT}"
 export AUTH_MODE="dev"
 
-python3 -m uvicorn backend.main:app --host 127.0.0.1 --port "$BACKEND_PORT" &
+"$PYTHON_BIN" -m uvicorn backend.main:app --host 127.0.0.1 --port "$BACKEND_PORT" &
 PIDS+=($!)
 
 echo ""

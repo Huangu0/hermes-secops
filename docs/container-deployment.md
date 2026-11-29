@@ -63,6 +63,7 @@ cp .env.docker.example .env.docker
 | `OPENAI_MODEL` | `qwen3-72b-secops` | 部署默认推理模型名 |
 | `ENABLE_FAKE_LLM` | `false` | 生产默认 `false`；仅离线开发联调可设为 `true` |
 | `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:v0.5.6.2` | 锁定的 OpenViking 容器镜像版本（国内可替换对应镜像源同版本 tag） |
+| `OPENVIKING_LOCKED_VERSION` | `0.5.6.2` | 平台健康探测与配置对齐锁定的 OpenViking 版本号 |
 | `OPENVIKING_STRICT_REMOTE` | `true` | 生产默认 `true`，远端 OpenViking 失败时直接报错而不静默降级为本地缓存 |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
 | `OPENVIKING_API_KEY` | 空 | OpenViking 服务端可选鉴权 Key（通过 `X-API-Key` 透传） |
@@ -124,18 +125,28 @@ make down
 
 ## 5. 本地无容器部署（开发 / AI Studio 预览环境）
 
+版本锁定基线：
+- **Node.js**：`24.*`（见 `.nvmrc` 与 `package.json#engines.node`）
+- **Python**：`3.14`（本地建议使用 `.venv/bin/python`；`server.ts` / `Makefile` / `scripts/verify.py` 自动优先探测 `.venv`）
+- **Hermes**：`0.23.1`（`HERMES_GIT_REF=v0.23.1`、`HERMES_LOCKED_VERSION=0.23.1`）
+- **OpenViking**：`0.5.6.2`（`OPENVIKING_IMAGE=...:v0.5.6.2`、`OPENVIKING_LOCKED_VERSION=0.5.6.2`）
+
 ```bash
 # 1. 在 /tmp 构建精简版 hermes-agent（Python 3.14 + uv，约 55MB，不污染仓库）
 bash scripts/fetch_slim_hermes.sh
 
-# 2. 安装前端依赖并启动（server.ts 自动拉起 18999 Fake LLM、19000 Bridge、18080 FastAPI 与 3000 前端）
-npm install
+# 2. 准备本地 Python 3.14 虚拟环境（如使用 uv）
+uv venv .venv --python 3.14
+uv pip install --python .venv/bin/python -r backend/requirements.txt
+
+# 3. 安装前端依赖并启动（server.ts 自动拉起 18999 Fake LLM、19000 Bridge、18080 FastAPI 与 3000 前端）
+bun install --frozen-lockfile
 npm run dev
 
-# 3. 运行全链路健康与回归验证
-python3 scripts/verify.py doctor
-python3 scripts/verify.py run --layer all
-python3 scripts/verify.py cleanup
+# 4. 运行全链路健康与回归验证
+.venv/bin/python scripts/verify.py doctor
+.venv/bin/python scripts/verify.py run --layer all
+.venv/bin/python scripts/verify.py cleanup
 ```
 
 ---
@@ -144,7 +155,7 @@ python3 scripts/verify.py cleanup
 
 | 现象 | 原因 | 处理方式 |
 | :--- | :--- | :--- |
-| `openviking` 拉取镜像超时 | GHCR 网络受限 | 在 `.env.docker` 中设置 `OPENVIKING_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:latest` |
+| `openviking` 拉取镜像超时 | GHCR 网络受限 | 在 `.env.docker` 中设置 `OPENVIKING_IMAGE=openviking-cn-beijing.cr.volces.com/volcengine/openviking:v0.5.6.2` |
 | `secops` 调用返回 `401` | `BRIDGE_SERVICE_TOKEN` 不一致 | 确认 `.env.docker` 中仅配置一份 token 并通过 `--env-file .env.docker` 启动 |
 | 对话/任务返回 `503 POOL_EXHAUSTED` | 活跃常驻与正在执行的 ACP 子进程达 `MAX_ACP_PROCESSES` 上限 | 适当调大 `.env.docker` 中的 `MAX_ACP_PROCESSES` 并重启 `agent-runtime` |
 | 无真实模型 Key 无法验证对话 | 未配置 `OPENAI_BASE_URL` 且关闭了 Fake LLM | ARM 开发环境保持 `OPENAI_BASE_URL=` 与 `ENABLE_FAKE_LLM=true` 即可零成本跑通真实 ACP 链路 |

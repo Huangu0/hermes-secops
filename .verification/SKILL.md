@@ -22,7 +22,7 @@ description: Hermes SecOps v1.2 可持续风险驱动验证工程技能。任何
 
 ### Step 1：L5 差异映射与防漂移检查
 ```bash
-python3 scripts/verify.py check-diff [--files <逗号分隔改动文件路径>]
+.venv/bin/python scripts/verify.py check-diff [--files <逗号分隔改动文件路径>]
 ```
 - **若 `potential_map_drift_files` 非空（出现 `[Map Drift Notice]`）**：
   1. 将未映射的源码/配置路径归入 `.verification/features.md` 对应能力域；
@@ -36,11 +36,11 @@ python3 scripts/verify.py check-diff [--files <逗号分隔改动文件路径>]
 
 | 变更范围 | 必跑命令 | 说明 |
 | :--- | :--- | :--- |
-| 前端 / 代理（`preview`） | `python3 scripts/verify.py run --layer L0` + `--layer L1 --group preview` | `vue-tsc`、`vite build`、Preview Host 放行、全模块无 400 |
-| 后端 / Bridge / 鉴权（`auth`） | `python3 scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、RBAC 越权、`X-Bridge-Token` |
-| 进程池 / 状态机 / 边界 / 容器 | `python3 scripts/verify.py run --layer L4` | 11 项高风险边界与双平台一致性单测（< 1s） |
-| 具体业务域变更 | `python3 scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E |
-| 重大变更 / 发布前 / 多域改动 | `python3 scripts/verify.py run --layer all` | 全量串行执行 `L3 -> L0 -> L4 -> L1` |
+| 前端 / 代理（`preview`） | `.venv/bin/python scripts/verify.py run --layer L0` + `--layer L1 --group preview` | `vue-tsc`、`vite build`、Preview Host 放行、全模块无 400 |
+| 后端 / Bridge / 鉴权（`auth`） | `.venv/bin/python scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、Python `3.14` 与锁定版本、RBAC 越权、`X-Bridge-Token` |
+| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 14 项高风险边界、四版本锁定与双平台一致性单测（< 2s） |
+| 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E |
+| 重大变更 / 发布前 / 多域改动 | `.venv/bin/python scripts/verify.py run --layer all` | 全量串行执行 `L3 -> L0 -> L4 -> L1` |
 
 ### Step 4：测试用例可持续增补规则（随功能同步演进）
 新增能力或修复线上缺陷时，必须同步补充回归防线，禁止“只改功能不补测试”：
@@ -51,7 +51,7 @@ python3 scripts/verify.py check-diff [--files <逗号分隔改动文件路径>]
 
 ### Step 5：清理与双门禁验收
 ```bash
-python3 scripts/verify.py cleanup
+.venv/bin/python scripts/verify.py cleanup
 ```
 - 确认 `cleanup.json` 中 `passed: true`、`profiles_ok: true`、`kbs_ok: true`；
 - 确认 `artifacts/verify/latest/` 证据已落盘（`summary.json`、`doctor.json`、`l4_boundaries.json`、`l1_e2e.json` 等已自动脱敏）；
@@ -61,6 +61,6 @@ python3 scripts/verify.py cleanup
 
 ## 3. 失败归类与处置准则
 
-- `env_issue`：端口未起、`/tmp/hermes-venv` 缺失（运行 `bash scripts/fetch_slim_hermes.sh`）、`.pydeps` 存在软链；先修复运行环境后重跑；
+- `env_issue`：端口未起、本地 `.venv`（Python `3.14`）缺失或服务未运行在 `3.14`、`/tmp/hermes-venv` 缺失（运行 `bash scripts/fetch_slim_hermes.sh`）、`.pydeps` 存在软链；先修复运行环境并重启服务后重跑；
 - `map_drift`：`DOMAIN_RULES` 与 `.verification/features.md` 存在过期路径或遗漏文件；立即补齐映射；
 - `product_bug`：接口契约、权限隔离、WS 补帧或边界单测失败；定位根因修复后，必须重新执行完整回归与 `cleanup`，严禁通过放宽断言掩盖问题。

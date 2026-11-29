@@ -4,6 +4,8 @@ dist-server/
 build/
 coverage/
 .pydeps/
+.venv/
+venv/
 .runtime_data/
 artifacts/
 third_party/

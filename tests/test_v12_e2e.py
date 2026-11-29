@@ -7,7 +7,7 @@ Validates the live end-to-end stack:
   -> Local Fake OpenAI LLM (18999) + Real Git Snapshots + SQLite Persistence.
 
 Usage:
-  PYTHONPATH=/app/applet/.pydeps:. python3 tests/test_v12_e2e.py
+  .venv/bin/python tests/test_v12_e2e.py
 """
 
 import argparse
@@ -82,13 +82,22 @@ async def tc_a1_health(client: httpx.AsyncClient) -> str:
     data = r.json()
     assert data["version"] == "1.2.0", data
     assert data["bridge_mode"] == "remote", data
+    assert str(data.get("python_version", "")).startswith("3.14."), data
+    assert data.get("hermes_locked_version") == "0.23.1", data
+    assert data.get("openviking_locked_version") == "0.5.6.2", data
     async with httpx.AsyncClient(base_url=BRIDGE_URL, timeout=10.0) as bc:
         bh = (await bc.get("/bridge/health")).json()
         assert bh["status"] == "ok", bh
+        assert str(bh.get("python_version", "")).startswith("3.14."), bh
+        assert bh.get("hermes_version") == "0.23.1", bh
+        assert bh.get("openviking_locked_version") == "0.5.6.2", bh
         assert bh.get("openviking_mode") in ("embedded", "remote"), bh
         assert bh.get("openviking_status") in ("embedded", "connected", "unreachable"), bh
         runner.ctx["acp_mode"] = bh["acp_mode"]
-    return f"bridge_mode={data['bridge_mode']}, acp_mode={bh['acp_mode']}, ov={bh['openviking_mode']}/{bh['openviking_status']}"
+    return (
+        f"bridge_mode={data['bridge_mode']}, py={bh['python_version']}, "
+        f"acp_mode={bh['acp_mode']}, ov={bh['openviking_mode']}/{bh['openviking_status']}"
+    )
 
 
 async def tc_a2_me(client: httpx.AsyncClient) -> str:

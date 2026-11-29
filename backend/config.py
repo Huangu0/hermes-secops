@@ -15,6 +15,8 @@ class PlatformSettings:
     alert_api_url: str = ""
     alert_api_token: str = ""
     cors_allowed_origins: Tuple[str, ...] = ()
+    hermes_locked_version: str = "0.23.1"
+    openviking_locked_version: str = "0.5.6.2"
 
     @property
     def max_upload_bytes(self) -> int:
@@ -56,6 +58,10 @@ def load_settings() -> PlatformSettings:
     cors_allowed_origins = tuple(
         origin.strip().rstrip("/") for origin in cors_raw.split(",") if origin.strip()
     )
+    hermes_locked_version = os.getenv("HERMES_LOCKED_VERSION", "0.23.1").strip() or "0.23.1"
+    openviking_locked_version = (
+        os.getenv("OPENVIKING_LOCKED_VERSION", "0.5.6.2").strip() or "0.5.6.2"
+    )
 
     return PlatformSettings(
         bridge_mode=bridge_mode,
@@ -68,6 +74,8 @@ def load_settings() -> PlatformSettings:
         alert_api_url=alert_api_url,
         alert_api_token=alert_api_token,
         cors_allowed_origins=cors_allowed_origins,
+        hermes_locked_version=hermes_locked_version,
+        openviking_locked_version=openviking_locked_version,
     )
 
 

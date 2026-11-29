@@ -22,6 +22,7 @@ class BridgeSettings:
     openviking_url: str
     openviking_api_key: str
     openviking_account: str
+    openviking_locked_version: str = "0.5.6.2"
     openviking_strict_remote: bool = False
 
 
@@ -46,10 +47,13 @@ def load_bridge_settings() -> BridgeSettings:
     max_processes = max(1, int(os.getenv("MAX_ACP_PROCESSES", "6")))
     idle_timeout_min = max(1, int(os.getenv("IDLE_TIMEOUT_MIN", "30")))
     cold_start_timeout_sec = max(5.0, float(os.getenv("ACP_COLD_START_TIMEOUT_SEC", "30")))
-    hermes_version = os.getenv("HERMES_LOCKED_VERSION", "0.23.1")
+    hermes_version = os.getenv("HERMES_LOCKED_VERSION", "0.23.1").strip() or "0.23.1"
     openviking_url = os.getenv("OPENVIKING_URL", "").strip().rstrip("/")
     openviking_api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
     openviking_account = os.getenv("OPENVIKING_ACCOUNT", "default").strip() or "default"
+    openviking_locked_version = (
+        os.getenv("OPENVIKING_LOCKED_VERSION", "0.5.6.2").strip() or "0.5.6.2"
+    )
     openviking_strict_remote = os.getenv("OPENVIKING_STRICT_REMOTE", "false").strip().lower() in (
         "1",
         "true",
@@ -74,6 +78,7 @@ def load_bridge_settings() -> BridgeSettings:
         openviking_url=openviking_url,
         openviking_api_key=openviking_api_key,
         openviking_account=openviking_account,
+        openviking_locked_version=openviking_locked_version,
         openviking_strict_remote=openviking_strict_remote,
     )
 

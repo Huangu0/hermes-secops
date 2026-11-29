@@ -18,6 +18,7 @@ import socket
 import sys
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -45,20 +46,8 @@ def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-app = FastAPI(
-    title="Hermes Runtime Agent-Bridge (v1.2)",
-    version="1.2.0",
-    description="Standalone Runtime bridge managing real ACP stdio subprocesses, Git profile snapshots, and SQLite persistence",
-)
-
-
-@app.exception_handler(PlatformApiError)
-async def bridge_api_error_handler(_request: Request, exc: PlatformApiError):
-    return error_response(exc.status_code, exc.code, exc.message, exc.detail)
-
-
-@app.on_event("startup")
-async def on_startup() -> None:
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     logger.info(
         "Starting Agent-Bridge on %s:%s (acp_mode=%s, cmd=%s)",
         bridge_settings.host,
@@ -68,12 +57,24 @@ async def on_startup() -> None:
     )
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
+    try:
+        yield
+    finally:
+        await process_pool.shutdown_all()
+        await openviking_client.close()
 
 
-@app.on_event("shutdown")
-async def on_shutdown() -> None:
-    await process_pool.shutdown_all()
-    await openviking_client.close()
+app = FastAPI(
+    title="Hermes Runtime Agent-Bridge (v1.2)",
+    version="1.2.0",
+    description="Standalone Runtime bridge managing real ACP stdio subprocesses, Git profile snapshots, and SQLite persistence",
+    lifespan=lifespan,
+)
+
+
+@app.exception_handler(PlatformApiError)
+async def bridge_api_error_handler(_request: Request, exc: PlatformApiError):
+    return error_response(exc.status_code, exc.code, exc.message, exc.detail)
 
 
 def _is_mcp_endpoint_reachable(target_url: str, timeout: float = 0.2) -> bool:
@@ -287,6 +288,9 @@ async def bridge_health():
         "status": "ok",
         "service": "agent-bridge",
         "version": "1.2.0",
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "hermes_version": bridge_settings.hermes_version,
+        "openviking_locked_version": bridge_settings.openviking_locked_version,
         "acp_mode": bridge_settings.acp_mode,
         "acp_command": bridge_settings.acp_command,
         "data_dir": str(bridge_settings.data_dir),
@@ -875,7 +879,7 @@ async def update_profile(
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
     cfg = storage.get_profile_config(name)
-    updates = body.dict(exclude_unset=True)
+    updates = body.model_dump(exclude_unset=True)
 
     high_risk_granted = False
     if "enabled_toolsets" in updates and updates["enabled_toolsets"] is not None:
@@ -972,7 +976,7 @@ async def create_shared_skill(
     body: SharedSkillBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    skill = storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=True)
+    skill = storage.upsert_shared_skill(name, body.model_dump(), caller.user_id, is_create=True)
     await openviking_client.sync_shared_skill(
         slug=skill["name"],
         title=skill.get("title", skill["name"]),
@@ -988,7 +992,7 @@ async def update_shared_skill(
     body: SharedSkillBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    skill = storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=False)
+    skill = storage.upsert_shared_skill(name, body.model_dump(), caller.user_id, is_create=False)
     await openviking_client.sync_shared_skill(
         slug=skill["name"],
         title=skill.get("title", skill["name"]),

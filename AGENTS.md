@@ -27,7 +27,7 @@
    - 容器构建始终安装在 `/opt/hermes-slim` 与 `/opt/hermes-venv`。
 2. **Hermes CLI 参数与环境隔离**：
    - 启动参数顺序固定为 **`hermes --yolo acp`**（禁止写成 `hermes acp --yolo`）。
-   - 从 Python 3.11 桥接层拉起 Python 3.14 `hermes` 子进程时，必须剥离外层 `PYTHONPATH`，并显式注入 `HERMES_HOME=<profile_dir>` 与 `HERMES_YOLO_MODE=1`。
+   - 从 Python 3.14 桥接层（`.venv` / `/opt/bridge-venv`）拉起 Python 3.14 `hermes` 子进程（`/tmp/hermes-venv` / `/opt/hermes-venv`）时，必须剥离外层 `PYTHONPATH`，并显式注入 `HERMES_HOME=<profile_dir>` 与 `HERMES_YOLO_MODE=1`。
 3. **`.pydeps` 零软链接**：
    - 本地 `.pydeps/` 目录必须保持 `0` 软链接，且不进入 Docker 构建上下文（已在 `.dockerignore` 排除）。
 4. **SQLite 与默认基线数据保护**：
@@ -57,7 +57,7 @@
 ## 4. 代码与文档规范
 
 - **前端**：Vue 3.5 + TypeScript + TinyRobot + Tailwind CSS（全局 `@import "tailwindcss";`，避免散落内联样式与冗余独立 CSS 文件）；禁止在 UI 中暴露内部调试日志或无关遥测状态。
-- **后端 / Bridge**：Python 3.11 + FastAPI + Pydantic；错误统一使用 `backend.errors.ErrorCode` 与 `raise_api_error`，保证前端收到一致的错误码（如 `BAD_REQUEST`、`FORBIDDEN`、`UNAUTHORIZED`、`SCHEMA_PARSE_FAILED`、`EXECUTION_TIMEOUT`、`POOL_EXHAUSTED`）。
+- **后端 / Bridge**：Python 3.14 + FastAPI + Pydantic v2；前端运行时锁定 Node.js `24.*`（`.nvmrc` / `package.json#engines`）；`hermes-agent` 锁定 `0.23.1`，`openviking` 锁定 `0.5.6.2`；错误统一使用 `backend.errors.ErrorCode` 与 `raise_api_error`，保证前端收到一致的错误码（如 `BAD_REQUEST`、`FORBIDDEN`、`UNAUTHORIZED`、`SCHEMA_PARSE_FAILED`、`EXECUTION_TIMEOUT`、`POOL_EXHAUSTED`）。
 - **变更同步**：修改核心源码路径、端口、容器配置或错误码时，须同步更新 `.verification/features.md`、`scripts/verify.py`（`DOMAIN_RULES`）及 `docs/container-deployment.md`。
 
 ---

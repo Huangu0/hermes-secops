@@ -2,7 +2,7 @@
 # Container: agent-runtime (Standalone Agent-Bridge + Real Trimmed hermes-agent ACP)
 # Multi-arch compatible: linux/amd64 & linux/arm64
 
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 WORKDIR /app
 
@@ -43,6 +43,7 @@ ENV BRIDGE_HOST="0.0.0.0" \
     BRIDGE_DATA_DIR="/data/bridge" \
     ACP_COMMAND="/opt/hermes-venv/bin/hermes --yolo acp" \
     HERMES_LOCKED_VERSION="0.23.1" \
+    OPENVIKING_LOCKED_VERSION="0.5.6.2" \
     MAX_ACP_PROCESSES="6" \
     IDLE_TIMEOUT_MIN="30" \
     ACP_COLD_START_TIMEOUT_SEC="30" \

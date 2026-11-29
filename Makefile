@@ -5,7 +5,7 @@
 
 SHELL := /usr/bin/env bash
 ROOT_DIR := $(CURDIR)
-PYTHON ?= python3
+PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 NPM ?= npm
 
 # Auto-detect architecture (arm64/amd64) unless explicitly overridden: make up ARCH=amd64

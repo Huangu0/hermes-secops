@@ -9,19 +9,19 @@
 
 ```bash
 # 1. 根据代码改动映射受影响域与推荐层级（L5 防漂移）
-python3 scripts/verify.py check-diff [--files path1,path2]
+.venv/bin/python scripts/verify.py check-diff [--files path1,path2]
 
-# 2. 运行时健康检查（L3：4 端口 + hermes-venv + .pydeps 0 软链 + ACP 进程池 + OpenViking 状态）
-python3 scripts/verify.py doctor
+# 2. 运行时健康检查（L3：4 端口 + Python 3.14/Hermes/OpenViking 版本校验 + hermes-venv + .pydeps 0 软链 + ACP 进程池）
+.venv/bin/python scripts/verify.py doctor
 
 # 3. 按层执行验证（可选 L0 | L1 | L3 | L4 | all）
-python3 scripts/verify.py run --layer L0
-python3 scripts/verify.py run --layer L4
-python3 scripts/verify.py run --layer L1 --group auth,profile,chat,task,kb-skill,preview
-python3 scripts/verify.py run --layer all
+.venv/bin/python scripts/verify.py run --layer L0
+.venv/bin/python scripts/verify.py run --layer L4
+.venv/bin/python scripts/verify.py run --layer L1 --group auth,profile,chat,task,kb-skill,preview
+.venv/bin/python scripts/verify.py run --layer all
 
 # 4. 清理测试产生的 vrf-* 临时数据（Profile/会话/任务/共享技能/自定义KB/文档），并核对默认 seed 完好
-python3 scripts/verify.py cleanup
+.venv/bin/python scripts/verify.py cleanup
 ```
 
 ## 证据输出

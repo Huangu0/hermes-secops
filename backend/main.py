@@ -1,3 +1,4 @@
+import sys
 from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -160,17 +161,19 @@ async def health():
     return {
         "status": "ok",
         "version": "1.2.0",
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "bridge_mode": settings.bridge_mode,
         "auth_mode": settings.auth_mode,
         "bridge_base_url": settings.bridge_base_url if settings.bridge_mode == "remote" else "in-memory-mock",
-        "hermes_locked_version": "0.23.1",
+        "hermes_locked_version": settings.hermes_locked_version,
+        "openviking_locked_version": settings.openviking_locked_version,
     }
 
 
 @app.get("/api/v1/me")
 async def get_me(user: CurrentUser = Depends(get_current_user)):
     return {
-        "user": user.dict(),
+        "user": user.model_dump(),
         "bridge_mode": settings.bridge_mode,
         "auth_mode": settings.auth_mode,
         "max_upload_mb": settings.max_upload_mb,
@@ -329,7 +332,7 @@ async def create_profile(
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/profiles", user)
-    profile = mock_bridge.create_profile(body.dict(), user)
+    profile = mock_bridge.create_profile(body.model_dump(), user)
     return {"profile": profile}
 
 
@@ -352,7 +355,7 @@ async def update_profile(
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
-    profile = mock_bridge.update_profile(name, body.dict(exclude_unset=True), user)
+    profile = mock_bridge.update_profile(name, body.model_dump(exclude_unset=True), user)
     return {"profile": profile}
 
 
@@ -366,7 +369,7 @@ async def update_prompts(
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/profiles/{name}/prompts", user)
-    profile = mock_bridge.update_profile(name, body.dict(), user)
+    profile = mock_bridge.update_profile(name, body.model_dump(), user)
     return {"profile": profile}
 
 
@@ -414,7 +417,7 @@ async def create_shared_skill(
     require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/skills/shared/{name}", user)
-    skill = mock_bridge.create_or_update_shared_skill(name, body.dict(), user, is_create=True)
+    skill = mock_bridge.create_or_update_shared_skill(name, body.model_dump(), user, is_create=True)
     return {"skill": skill}
 
 
@@ -428,7 +431,7 @@ async def update_shared_skill(
     require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/skills/shared/{name}", user)
-    skill = mock_bridge.create_or_update_shared_skill(name, body.dict(), user, is_create=False)
+    skill = mock_bridge.create_or_update_shared_skill(name, body.model_dump(), user, is_create=False)
     return {"skill": skill}
 
 
@@ -484,7 +487,7 @@ async def update_toolset_metadata(
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/toolsets/metadata", user)
     item = mock_bridge.update_toolset_metadata(
-        body.toolset_id, body.dict(exclude_unset=True), user
+        body.toolset_id, body.model_dump(exclude_unset=True), user
     )
     return {"item": item}
 
@@ -509,7 +512,7 @@ async def add_profile_mcp(
     require_manage_profile(user, name)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers", user)
-    server = mock_bridge.add_mcp_server(name, body.dict(), user)
+    server = mock_bridge.add_mcp_server(name, body.model_dump(), user)
     return {"server": server}
 
 
@@ -579,7 +582,7 @@ async def create_kb(
     require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/knowledge-bases", user)
-    return {"knowledge_base": mock_bridge.create_kb(body.dict(), user)}
+    return {"knowledge_base": mock_bridge.create_kb(body.model_dump(), user)}
 
 
 @app.post("/api/v1/knowledge-bases/{kb_id}/documents")
@@ -749,7 +752,7 @@ async def submit_task(
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/tasks", user)
-    status_code, task = mock_bridge.submit_task(body.dict(), user)
+    status_code, task = mock_bridge.submit_task(body.model_dump(), user)
     return JSONResponse(status_code=status_code, content={"task": task})
 
 
@@ -799,8 +802,13 @@ async def list_runtime_processes(
     return {
         "max_processes": mock_bridge.max_processes,
         "idle_timeout_min": mock_bridge.idle_timeout_min,
-        "hermes_version": "0.23.1",
-        "openviking": {"mode": "mock", "status": "mock", "url": "in-memory-mock"},
+        "hermes_version": settings.hermes_locked_version,
+        "openviking": {
+            "mode": "mock",
+            "status": "mock",
+            "url": "in-memory-mock",
+            "version": settings.openviking_locked_version,
+        },
         "items": items,
     }
 

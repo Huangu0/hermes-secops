@@ -710,7 +710,46 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     if pydeps_dir.exists():
         symlinks = [p for p in pydeps_dir.rglob("*") if p.is_symlink()]
         assert not symlinks, f".pydeps contains symlinks: {symlinks[:3]}"
-    return f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), CLI arg order, & PYTHONPATH isolation"
+
+    # Verify locked versions baseline (Node 24.*, Python 3.14, Hermes 0.23.1, OpenViking 0.5.6.2)
+    assert (root / ".nvmrc").read_text(encoding="utf-8").strip() == "24"
+    pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
+    assert pkg.get("engines", {}).get("node") == "24.x", pkg.get("engines")
+    assert str(pkg.get("devDependencies", {}).get("@types/node", "")).startswith("^24."), pkg.get("devDependencies")
+
+    secops_df = (root / "docker" / "secops" / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM node:24-slim AS runtime" in secops_df
+    assert "--python 3.14" in secops_df
+    assert 'HERMES_LOCKED_VERSION="0.23.1"' in secops_df
+    assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in secops_df
+
+    rt_df = (root / "docker" / "agent-runtime" / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.14-slim" in rt_df
+    assert "HERMES_GIT_REF=v0.23.1" in rt_df
+    assert 'HERMES_LOCKED_VERSION="0.23.1"' in rt_df
+    assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in rt_df
+
+    for compose_text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
+        assert "openviking:v0.5.6.2" in compose_text
+        assert 'HERMES_GIT_REF: "${HERMES_GIT_REF:-v0.23.1}"' in compose_text
+        assert 'HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"' in compose_text
+        assert 'OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"' in compose_text
+
+    fetch_sh = (root / "scripts" / "fetch_slim_hermes.sh").read_text(encoding="utf-8")
+    assert 'HERMES_GIT_REF="${HERMES_GIT_REF:-v0.23.1}"' in fetch_sh
+
+    reqs_text = (root / "backend" / "requirements.txt").read_text(encoding="utf-8")
+    assert "pydantic==2." in reqs_text and "fastapi==0.133.1" in reqs_text, reqs_text
+
+    env_ex = (root / ".env.example").read_text(encoding="utf-8")
+    env_docker_ex = (root / ".env.docker.example").read_text(encoding="utf-8")
+    assert 'HERMES_LOCKED_VERSION="0.23.1"' in env_ex and 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in env_ex
+    assert "HERMES_LOCKED_VERSION=0.23.1" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
+
+    return (
+        f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), "
+        "Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, CLI arg order, & PYTHONPATH isolation"
+    )
 
 
 async def b12_hermes_acp_readonly_toolset_enforcement() -> str:

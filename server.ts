@@ -32,15 +32,33 @@ let fakeLlmProcess: ChildProcess | null = null;
 let bridgeProcess: ChildProcess | null = null;
 let pyProcess: ChildProcess | null = null;
 
+function resolvePythonBin(): string {
+  const venvPython = path.resolve(process.cwd(), '.venv', 'bin', 'python');
+  if (fs.existsSync(venvPython)) {
+    return venvPython;
+  }
+  return 'python3';
+}
+
 function buildPythonPath(): string {
-  const pyDepsDir = path.resolve(process.cwd(), '.pydeps');
+  const hasVenv = fs.existsSync(path.resolve(process.cwd(), '.venv', 'bin', 'python'));
+  const pyDepsDir = hasVenv ? '' : path.resolve(process.cwd(), '.pydeps');
   return [pyDepsDir, process.cwd(), process.env.PYTHONPATH]
     .filter(Boolean)
     .join(path.delimiter);
 }
 
-async function waitForHttpReady(url: string, label: string, retries = 60): Promise<void> {
+async function waitForHttpReady(
+  url: string,
+  label: string,
+  retries = 60,
+  isExited?: () => boolean
+): Promise<void> {
   for (let i = 0; i < retries; i++) {
+    if (isExited?.()) {
+      console.warn(`[server] ${label} exited early; skipping readiness wait.`);
+      return;
+    }
     try {
       const res = await fetch(url);
       if (res.ok) return;
@@ -69,7 +87,7 @@ function pipeChildLogs(proc: ChildProcess, tag: string): void {
 
 function startFakeOpenAiServer(): void {
   fakeLlmProcess = spawn(
-    'python3',
+    resolvePythonBin(),
     [
       '-m',
       'uvicorn',
@@ -91,6 +109,9 @@ function startFakeOpenAiServer(): void {
     }
   );
   pipeChildLogs(fakeLlmProcess, 'fake-llm');
+  fakeLlmProcess.on('error', (err) => {
+    console.error(`[fake-llm] failed to spawn: ${err.message}`);
+  });
 }
 
 function startLocalAgentBridge(): void {
@@ -99,7 +120,7 @@ function startLocalAgentBridge(): void {
     (HAS_REAL_HERMES ? `${SLIM_HERMES_BIN} --yolo acp` : '');
 
   bridgeProcess = spawn(
-    'python3',
+    resolvePythonBin(),
     [
       '-m',
       'uvicorn',
@@ -129,6 +150,9 @@ function startLocalAgentBridge(): void {
   );
   pipeChildLogs(bridgeProcess, 'agent-bridge');
 
+  bridgeProcess.on('error', (err) => {
+    console.error(`[agent-bridge] failed to spawn: ${err.message}`);
+  });
   bridgeProcess.on('exit', (code) => {
     if (code !== null && code !== 0) {
       console.error(`[agent-bridge] exited with code ${code}`);
@@ -143,7 +167,7 @@ function startFastApiBackend(): void {
     process.env.BRIDGE_BASE_URL || `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
 
   pyProcess = spawn(
-    'python3',
+    resolvePythonBin(),
     [
       '-m',
       'uvicorn',
@@ -169,6 +193,9 @@ function startFastApiBackend(): void {
   );
   pipeChildLogs(pyProcess, 'fastapi');
 
+  pyProcess.on('error', (err) => {
+    console.error(`[fastapi] failed to spawn: ${err.message}`);
+  });
   pyProcess.on('exit', (code) => {
     if (code !== null && code !== 0) {
       console.error(`[fastapi] exited with code ${code}`);
@@ -284,20 +311,26 @@ async function startServer(): Promise<void> {
     startFakeOpenAiServer();
     await waitForHttpReady(
       `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1/models`,
-      'Fake OpenAI LLM'
+      'Fake OpenAI LLM',
+      60,
+      () => fakeLlmProcess?.exitCode !== null
     );
   }
   if (SHOULD_SPAWN_LOCAL_BRIDGE) {
     startLocalAgentBridge();
     await waitForHttpReady(
       `http://${BRIDGE_HOST}:${BRIDGE_PORT}/bridge/health`,
-      'Agent-Bridge'
+      'Agent-Bridge',
+      60,
+      () => bridgeProcess?.exitCode !== null
     );
   }
   startFastApiBackend();
   await waitForHttpReady(
     `http://${FASTAPI_HOST}:${FASTAPI_PORT}/api/health`,
-    'Platform Backend'
+    'Platform Backend',
+    60,
+    () => pyProcess?.exitCode !== null
   );
 
   const app = express();
