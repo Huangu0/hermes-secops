@@ -21,6 +21,7 @@ import {
   Link2,
   Loader2,
   MessageSquare,
+  Network,
   Plus,
   RefreshCw,
   Search,
@@ -35,6 +36,7 @@ import { ConversationWsClient } from '../api/wsClient';
 import type {
   ConversationItem,
   MessageItem,
+  PendingSwarmLaunch,
   WorkbenchAgentItem,
   WsDownstreamEvent,
 } from '../types';
@@ -48,6 +50,7 @@ const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
   (e: 'open-audit'): void;
   (e: 'consumed-initial-profile'): void;
+  (e: 'promote-swarm', launch: PendingSwarmLaunch): void;
 }>();
 
 const agents = ref<WorkbenchAgentItem[]>([]);
@@ -748,6 +751,29 @@ onUnmounted(() => {
           >
             <ShieldAlert class="w-3.5 h-3.5" />
             <span>YOLO 自动放行 · 全量审计</span>
+          </button>
+
+          <button
+            v-if="activeConversation"
+            type="button"
+            class="h-7 px-2.5 rounded border border-slate-200 dark:border-[#323846] text-[12px] text-[#1476ff] dark:text-[#6ea8ff] hover:bg-[#1476ff]/8 inline-flex items-center gap-1"
+            title="以当前会话或告警为上下文发起多智能体协作任务"
+            @click="
+              emit('promote-swarm', {
+                action: 'create',
+                sourceType: activeConversation.source_type,
+                sourceId: activeConversation.source_id || undefined,
+                title: `协作研判 · ${activeConversation.title}`,
+                background: messages
+                  .filter((m) => m.event_type === 'text' && m.content)
+                  .slice(-4)
+                  .map((m) => `[${m.role}] ${(m.content || '').slice(0, 300)}`)
+                  .join('\n'),
+              })
+            "
+          >
+            <Network class="w-3.5 h-3.5" />
+            <span>转协作任务</span>
           </button>
 
           <button

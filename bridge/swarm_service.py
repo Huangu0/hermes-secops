@@ -1,0 +1,1319 @@
+"""
+Native Hermes Kanban Swarm Service (v2.2 — Plan C-Native).
+
+Thin business adapter over `hermes-agent v0.23.1` native Kanban Swarm:
+- Writes go through PYTHONPATH-isolated `<hermes-venv>/bin/hermes kanban --board <slug> ...`
+  with HERMES_HOME = HERMES_KANBAN_HOME = BRIDGE_DATA_DIR and HERMES_KANBAN_DISPATCH_IN_GATEWAY=0.
+- Reads query `<BRIDGE_DATA_DIR>/kanban/boards/<slug>/kanban.db` in SQLite read-only mode.
+- Bridge is the sole dispatch trigger (3s loop over active non-cancelled boards);
+  Hermes native dispatcher & on-demand `--idle-exit` Gateway execute cards.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import time
+import uuid
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from backend.errors import ErrorCode, raise_api_error
+from bridge.config import bridge_settings
+from bridge.storage import SLUG_RE, storage, validate_slug
+
+logger = logging.getLogger("bridge.swarm_service")
+
+TASK_ID_RE = re.compile(r"^t_[a-zA-Z0-9_-]{4,32}$")
+VALID_VERDICTS = frozenset({"compromised", "benign", "suspicious", "inconclusive"})
+VALID_CRITERIA_STATUSES = frozenset({"satisfied", "unsatisfied", "insufficient_evidence"})
+TERMINAL_ARCHIVE_STATES = frozenset({"completed", "failed", "cancelled"})
+
+DEFAULT_INCIDENT_TEMPLATE: Dict[str, Any] = {
+    "mission_type": "incident_triage",
+    "label": "事件研判",
+    "description": "由多智能体直接沿用各自已配置 Profile 权限并行查证身份/告警时间线与终端/安全产品策略，经合规复核后输出带证据引用的逐项验收研判报告。",
+    "default_workers": [
+        {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+        {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+    ],
+    "default_verifier": "biz-consult",
+    "default_synthesizer": "incident-triage",
+    "default_timeout_sec": 900,
+    "default_criteria": [
+        {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
+        {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
+        {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
+    ],
+}
+
+
+def _now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ts_to_iso(ts: Any) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return str(ts)
+
+
+def _pid_alive(pid: Optional[int]) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    # 1. Direct JSON
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    # 2. Fenced ```json ... ```
+    for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE):
+        try:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    # 3. Last balanced outer braces fallback
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    return None
+
+
+def validate_synthesizer_result(raw_text: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    """
+    Strictly validate Synthesizer structured output per v2.2 §4.2.
+    Plain-prose fallback is forbidden; valid `insufficient_evidence` entries are accepted.
+    """
+    parsed = _extract_json_object(raw_text)
+    if parsed is None:
+        return False, None, "未检测到合法 JSON 对象"
+
+    verdict = str(parsed.get("verdict") or "").strip().lower()
+    if verdict not in VALID_VERDICTS:
+        return False, None, f"verdict 非法（需为 {sorted(VALID_VERDICTS)} 之一）"
+
+    summary = str(parsed.get("summary") or "").strip()
+    if not summary:
+        return False, None, "缺少非空 summary 结论摘要"
+
+    raw_criteria = parsed.get("criteria_results")
+    if not isinstance(raw_criteria, list) or len(raw_criteria) == 0:
+        return False, None, "缺少非空 criteria_results 逐项验收数组"
+
+    normalized_criteria: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_criteria):
+        if not isinstance(item, dict):
+            return False, None, f"criteria_results[{idx}] 不是对象"
+        cid = str(item.get("id") or f"c{idx + 1}").strip()
+        title = str(item.get("title") or "").strip()
+        status = str(item.get("status") or "").strip().lower()
+        if not title:
+            return False, None, f"criteria_results[{idx}] 缺少 title"
+        if status not in VALID_CRITERIA_STATUSES:
+            return (
+                False,
+                None,
+                f"criteria_results[{idx}].status 非法（需为 {sorted(VALID_CRITERIA_STATUSES)}）",
+            )
+        refs = item.get("evidence_refs")
+        if refs is None:
+            refs = []
+        if not isinstance(refs, list):
+            return False, None, f"criteria_results[{idx}].evidence_refs 必须为数组"
+        gap_note = str(item.get("gap_note") or "").strip()
+        normalized_criteria.append(
+            {
+                "id": cid,
+                "title": title,
+                "status": status,
+                "evidence_refs": [str(r) for r in refs if str(r).strip()],
+                "gap_note": gap_note,
+            }
+        )
+
+    unresolved = parsed.get("unresolved_items")
+    if unresolved is None:
+        unresolved = []
+    if not isinstance(unresolved, list):
+        return False, None, "unresolved_items 必须为字符串数组"
+
+    raw_top_refs = parsed.get("evidence_refs")
+    if raw_top_refs is not None and not isinstance(raw_top_refs, list):
+        return False, None, "evidence_refs 必须为字符串数组"
+    agg_refs: List[str] = []
+    for ref in (raw_top_refs or []):
+        s = str(ref).strip()
+        if s and s not in agg_refs:
+            agg_refs.append(s)
+    for crit in normalized_criteria:
+        for ref in crit["evidence_refs"]:
+            if ref not in agg_refs:
+                agg_refs.append(ref)
+
+    normalized = {
+        "verdict": verdict,
+        "summary": summary,
+        "criteria_results": normalized_criteria,
+        "unresolved_items": [str(x).strip() for x in unresolved if str(x).strip()],
+        "evidence_refs": agg_refs,
+    }
+    return True, normalized, ""
+
+
+def _validate_source_url(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    if (
+        cleaned.startswith("http://")
+        or cleaned.startswith("https://")
+        or (cleaned.startswith("/") and not cleaned.startswith("//"))
+    ):
+        return cleaned
+    raise_api_error(
+        400,
+        ErrorCode.BAD_REQUEST,
+        "来源链接协议不合法，仅允许 http://、https:// 或站内相对路径",
+    )
+
+
+class SwarmService:
+    def __init__(self) -> None:
+        self._board_locks: Dict[str, asyncio.Lock] = {}
+        self._dispatch_task: Optional[asyncio.Task] = None
+        self._stopping = False
+
+    def _lock_for(self, board_slug: str) -> asyncio.Lock:
+        if board_slug not in self._board_locks:
+            self._board_locks[board_slug] = asyncio.Lock()
+        return self._board_locks[board_slug]
+
+    @property
+    def boards_root(self) -> Path:
+        return (bridge_settings.data_dir / "kanban" / "boards").resolve()
+
+    def _board_dir(self, board_slug: str) -> Path:
+        slug = validate_slug(board_slug, "协作任务标识")
+        root = self.boards_root
+        candidate = (root / slug).resolve()
+        if not str(candidate).startswith(str(root) + os.sep):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "非法的协作任务看板路径")
+        return candidate
+
+    def _kanban_db_path(self, board_slug: str) -> Path:
+        return self._board_dir(board_slug) / "kanban.db"
+
+    def _hermes_env(self) -> Dict[str, str]:
+        """Build clean Hermes CLI environment: strip outer PYTHONPATH, pin root & single dispatch."""
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["HERMES_HOME"] = str(bridge_settings.data_dir)
+        env["HERMES_KANBAN_HOME"] = str(bridge_settings.data_dir)
+        env["HERMES_KANBAN_DISPATCH_IN_GATEWAY"] = "0"
+        env["HERMES_YOLO_MODE"] = "1"
+        return env
+
+    def _run_kanban_cli_sync(
+        self,
+        args: List[str],
+        *,
+        stdin_text: Optional[str] = None,
+        timeout_sec: float = 45.0,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        cmd = [bridge_settings.hermes_bin, "kanban", *args]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_text,
+                env=self._hermes_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                shell=False,
+            )
+        except FileNotFoundError:
+            raise_api_error(
+                503,
+                ErrorCode.AGENT_UNAVAILABLE,
+                f"未找到 Hermes CLI 可执行文件：{bridge_settings.hermes_bin}",
+            )
+        except subprocess.TimeoutExpired:
+            raise_api_error(
+                504,
+                ErrorCode.EXECUTION_TIMEOUT,
+                f"调用 hermes kanban {' '.join(args[:3])} 超时（>{timeout_sec}s）",
+            )
+        if check and proc.returncode != 0:
+            detail_msg = (proc.stderr or proc.stdout or "").strip()[:400]
+            raise_api_error(
+                502,
+                ErrorCode.EXECUTION_FAILED,
+                f"Hermes Kanban 命令执行失败：{detail_msg or f'exit {proc.returncode}'}",
+                {"args": args[:4], "returncode": proc.returncode},
+            )
+        return proc
+
+    async def _run_kanban_cli(
+        self,
+        args: List[str],
+        *,
+        stdin_text: Optional[str] = None,
+        timeout_sec: float = 45.0,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        return await asyncio.to_thread(
+            self._run_kanban_cli_sync,
+            args,
+            stdin_text=stdin_text,
+            timeout_sec=timeout_sec,
+            check=check,
+        )
+
+    # ==================== Read-Only kanban.db Snapshot ====================
+
+    def _read_board_snapshot_sync(self, board_slug: str) -> Dict[str, Any]:
+        db_path = self._kanban_db_path(board_slug)
+        if not db_path.exists():
+            return {"tasks": [], "links": [], "comments": [], "runs": [], "events": []}
+        uri = f"{db_path.as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+            conn.row_factory = sqlite3.Row
+            tasks = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM tasks ORDER BY created_at ASC, id ASC"
+                ).fetchall()
+            ]
+            links = [
+                dict(r)
+                for r in conn.execute("SELECT parent_id, child_id FROM task_links").fetchall()
+            ]
+            comments = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, task_id, author, body, created_at FROM task_comments ORDER BY id ASC"
+                ).fetchall()
+            ]
+            runs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, task_id, profile, status, worker_pid, max_runtime_seconds, "
+                    "last_heartbeat_at, started_at, ended_at, outcome, summary, metadata, error "
+                    "FROM task_runs ORDER BY id ASC"
+                ).fetchall()
+            ]
+            events = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, task_id, run_id, kind, payload, created_at "
+                    "FROM task_events ORDER BY id DESC LIMIT 100"
+                ).fetchall()
+            ]
+        return {
+            "tasks": tasks,
+            "links": links,
+            "comments": comments,
+            "runs": runs,
+            "events": list(reversed(events)),
+        }
+
+    # ==================== Status & Criteria Aggregation ====================
+
+    def _classify_roles(
+        self,
+        index_row: Dict[str, Any],
+        tasks: List[Dict[str, Any]],
+        links: List[Dict[str, Any]],
+    ) -> Dict[str, str]:
+        root_id = index_row["root_task_id"]
+        verifier_id = index_row["verifier_task_id"]
+        synth_id = index_row["synthesizer_task_id"]
+        children_of_verifier = {
+            l["child_id"] for l in links if l["parent_id"] == verifier_id
+        }
+        roles: Dict[str, str] = {}
+        for t in tasks:
+            tid = t["id"]
+            if tid == root_id:
+                roles[tid] = "root"
+            elif tid == verifier_id:
+                roles[tid] = "verifier"
+            elif tid == synth_id or tid in children_of_verifier:
+                roles[tid] = "synthesizer"
+            else:
+                roles[tid] = "worker"
+        return roles
+
+    def _get_card_effective_result(
+        self, task: Dict[str, Any], card_runs: List[Dict[str, Any]]
+    ) -> str:
+        raw = str(task.get("result") or "").strip()
+        if raw:
+            return raw
+        for run in reversed(card_runs):
+            if run.get("summary"):
+                return str(run["summary"]).strip()
+        return ""
+
+    def _build_swarm_view(
+        self,
+        index_row: Dict[str, Any],
+        snapshot: Dict[str, Any],
+        *,
+        include_detail: bool = False,
+    ) -> Dict[str, Any]:
+        tasks = snapshot.get("tasks") or []
+        links = snapshot.get("links") or []
+        comments = snapshot.get("comments") or []
+        runs = snapshot.get("runs") or []
+        events = snapshot.get("events") or []
+
+        roles = self._classify_roles(index_row, tasks, links)
+        runs_by_task: Dict[str, List[Dict[str, Any]]] = {}
+        for r in runs:
+            runs_by_task.setdefault(r["task_id"], []).append(r)
+
+        tasks_by_id = {t["id"]: t for t in tasks}
+        synth_id = index_row["synthesizer_task_id"]
+        synth_card = tasks_by_id.get(synth_id)
+
+        # Validate Synthesizer output when Synthesizer is done
+        synth_valid = False
+        synth_parsed: Optional[Dict[str, Any]] = None
+        synth_err = ""
+        if synth_card and synth_card.get("status") == "done":
+            raw_res = self._get_card_effective_result(synth_card, runs_by_task.get(synth_id, []))
+            synth_valid, synth_parsed, synth_err = validate_synthesizer_result(raw_res)
+
+        # Inspect worker PIDs & failure/timeout signals
+        active_pids: List[int] = []
+        blocked_reasons: List[str] = []
+        failed_cards: List[str] = []
+        running_count = 0
+        done_workers = 0
+        worker_total = 0
+
+        for t in tasks:
+            tid = t["id"]
+            role = roles.get(tid, "worker")
+            st = str(t.get("status") or "")
+            if role == "worker":
+                worker_total += 1
+                if st == "done":
+                    done_workers += 1
+            if st == "running":
+                running_count += 1
+                pid = t.get("worker_pid")
+                if pid and _pid_alive(int(pid)):
+                    active_pids.append(int(pid))
+                for r in runs_by_task.get(tid, []):
+                    if r.get("status") == "running" and r.get("worker_pid"):
+                        rpid = int(r["worker_pid"])
+                        if _pid_alive(rpid) and rpid not in active_pids:
+                            active_pids.append(rpid)
+            if st == "blocked":
+                failed_cards.append(tid)
+                last_err = str(t.get("last_failure_error") or "").strip()
+                if last_err:
+                    blocked_reasons.append(f"{t.get('title')}: {last_err}")
+                else:
+                    blocked_reasons.append(f"{t.get('title')} 已阻塞")
+            elif int(t.get("consecutive_failures") or 0) >= 3 and st != "done":
+                failed_cards.append(tid)
+                blocked_reasons.append(
+                    f"{t.get('title')} 连续失败 {t.get('consecutive_failures')} 次"
+                )
+
+        # Derive single authoritative status per v2.2 §4.3
+        failure_reason = ""
+        queue_reason = ""
+        invalid_synthesizer_done = False
+
+        if index_row.get("archived_at"):
+            derived_status = "archived"
+        elif index_row.get("cancelled_at"):
+            derived_status = "cancelled"
+        elif synth_card and synth_card.get("status") == "done":
+            if synth_valid:
+                derived_status = "completed"
+            else:
+                derived_status = "failed"
+                invalid_synthesizer_done = True
+                failure_reason = f"汇总节点已完成，但结构化结果未通过 Schema 校验：{synth_err}"
+        elif failed_cards:
+            derived_status = "failed"
+            failure_reason = "；".join(blocked_reasons[:3]) or "存在阻塞或失败的执行节点"
+        elif running_count > 0 or done_workers > 0:
+            derived_status = "running"
+        else:
+            derived_status = "queued"
+            queue_reason = "等待原生调度器领取并拉起并行 Worker"
+
+        # Compute criteria progress
+        criteria_spec = index_row.get("criteria_spec") or []
+        criteria_results = (synth_parsed or {}).get("criteria_results") or []
+        total_criteria = len(criteria_results) if criteria_results else len(criteria_spec)
+        satisfied_count = sum(1 for c in criteria_results if c.get("status") == "satisfied")
+        insufficient_count = sum(
+            1 for c in criteria_results if c.get("status") == "insufficient_evidence"
+        )
+        unsatisfied_count = sum(
+            1 for c in criteria_results if c.get("status") == "unsatisfied"
+        )
+
+        # Last activity timestamp
+        latest_ts = 0
+        for ev in events:
+            latest_ts = max(latest_ts, int(ev.get("created_at") or 0))
+        for cm in comments:
+            latest_ts = max(latest_ts, int(cm.get("created_at") or 0))
+        last_activity_at = _ts_to_iso(latest_ts) if latest_ts else index_row["updated_at"]
+
+        base_view: Dict[str, Any] = {
+            "id": index_row["id"],
+            "title": index_row["title"],
+            "mission_type": index_row["mission_type"],
+            "source_type": index_row["source_type"],
+            "source_id": index_row["source_id"],
+            "source_url": index_row["source_url"],
+            "related_objects": index_row["related_objects"],
+            "original_goal": index_row["original_goal"],
+            "status": derived_status,
+            "queue_reason": queue_reason,
+            "failure_reason": failure_reason,
+            "invalid_synthesizer_done": invalid_synthesizer_done,
+            "running_workers": running_count,
+            "worker_total": worker_total,
+            "criteria_progress": {
+                "total": total_criteria,
+                "satisfied": satisfied_count,
+                "insufficient": insufficient_count,
+                "unsatisfied": unsatisfied_count,
+            },
+            "profiles": index_row["profiles"],
+            "creator_id": index_row["creator_id"],
+            "cancelled_at": index_row["cancelled_at"],
+            "archived_at": index_row["archived_at"],
+            "created_at": index_row["created_at"],
+            "updated_at": index_row["updated_at"],
+            "last_activity_at": last_activity_at,
+        }
+
+        if not include_detail:
+            return base_view
+
+        # Build detailed nodes, profile permissions snapshot, comments & final result
+        logs_dir = self._board_dir(index_row["id"]) / "logs"
+        nodes: List[Dict[str, Any]] = []
+        for t in tasks:
+            tid = t["id"]
+            t_runs = runs_by_task.get(tid, [])
+            log_file = logs_dir / f"{tid}.log"
+            nodes.append(
+                {
+                    "task_id": tid,
+                    "role": roles.get(tid, "worker"),
+                    "is_current_synthesizer": tid == synth_id,
+                    "title": t.get("title") or "",
+                    "assignee": t.get("assignee") or "default",
+                    "status": t.get("status") or "todo",
+                    "result": self._get_card_effective_result(t, t_runs),
+                    "consecutive_failures": int(t.get("consecutive_failures") or 0),
+                    "last_failure_error": t.get("last_failure_error"),
+                    "started_at": _ts_to_iso(t.get("started_at")),
+                    "completed_at": _ts_to_iso(t.get("completed_at")),
+                    "has_log": log_file.exists(),
+                    "runs": [
+                        {
+                            "id": r["id"],
+                            "profile": r.get("profile") or t.get("assignee") or "",
+                            "status": r.get("status") or "",
+                            "outcome": r.get("outcome") or "",
+                            "summary": r.get("summary") or "",
+                            "error": r.get("error") or "",
+                            "started_at": _ts_to_iso(r.get("started_at")),
+                            "ended_at": _ts_to_iso(r.get("ended_at")),
+                        }
+                        for r in t_runs
+                    ],
+                }
+            )
+
+        # Read-only tool permission snapshot for involved Profiles (separated from Agent prompt instructions)
+        profile_permissions: List[Dict[str, Any]] = []
+        for pname in index_row["profiles"]:
+            try:
+                pcfg = storage.get_profile_config(pname)
+                profile_permissions.append(
+                    {
+                        "name": pcfg["name"],
+                        "display_name": pcfg.get("display_name") or pcfg["name"],
+                        "enabled_toolsets": pcfg.get("enabled_toolsets") or [],
+                        "bound_kb_ids": pcfg.get("bound_kb_ids") or [],
+                        "mcp_names": [
+                            str(m.get("name") or m.get("id"))
+                            for m in (pcfg.get("mcp_servers") or [])
+                            if m.get("status") != "error"
+                        ],
+                        "read_only": not any(
+                            x in (pcfg.get("enabled_toolsets") or [])
+                            for x in ("terminal", "execute_code")
+                        ),
+                    }
+                )
+            except Exception:
+                continue
+
+        # Merge criteria spec + evaluated results for display
+        merged_criteria: List[Dict[str, Any]] = []
+        eval_by_id = {c["id"]: c for c in criteria_results}
+        if criteria_results and not criteria_spec:
+            merged_criteria = list(criteria_results)
+        else:
+            for idx, spec in enumerate(criteria_spec):
+                cid = str(spec.get("id") or f"c{idx + 1}")
+                ev = eval_by_id.get(cid)
+                if ev:
+                    merged_criteria.append(ev)
+                else:
+                    merged_criteria.append(
+                        {
+                            "id": cid,
+                            "title": str(spec.get("title") or ""),
+                            "status": "pending",
+                            "evidence_refs": [],
+                            "gap_note": "",
+                        }
+                    )
+
+        # Parent swarm references
+        parent_refs: List[Dict[str, Any]] = []
+        for pid in index_row.get("parent_swarm_ids") or []:
+            p_idx = storage.get_swarm_index(pid)
+            if p_idx:
+                parent_refs.append(
+                    {
+                        "id": p_idx["id"],
+                        "title": p_idx["title"],
+                        "source_id": p_idx.get("source_id"),
+                    }
+                )
+
+        base_view.update(
+            {
+                "root_task_id": index_row["root_task_id"],
+                "verifier_task_id": index_row["verifier_task_id"],
+                "synthesizer_task_id": synth_id,
+                "scope": index_row["scope"],
+                "criteria": merged_criteria,
+                "parent_swarms": parent_refs,
+                "timeout_sec": index_row["timeout_sec"],
+                "active_pids": active_pids,
+                "profile_permissions": profile_permissions,
+                "nodes": nodes,
+                "links": links,
+                "comments": [
+                    {
+                        "id": c["id"],
+                        "task_id": c["task_id"],
+                        "author": c["author"],
+                        "body": c["body"],
+                        "created_at": _ts_to_iso(c["created_at"]),
+                    }
+                    for c in comments
+                ],
+                "final_result": synth_parsed,
+                "synthesizer_validation_error": synth_err if invalid_synthesizer_done else "",
+            }
+        )
+        return base_view
+
+    # ==================== Public Service Operations ====================
+
+    def get_prefill(
+        self,
+        *,
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        source_url: Optional[str] = None,
+        alert_context: Optional[Dict[str, str]] = None,
+        parent_swarm_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        prefill: Dict[str, Any] = {
+            "template": DEFAULT_INCIDENT_TEMPLATE,
+            "title": "",
+            "goal": "",
+            "background": "",
+            "source_type": source_type or "manual",
+            "source_id": source_id or "",
+            "source_url": source_url or "",
+            "related_objects": [],
+            "parent_swarm_ids": [],
+            "criteria": [dict(c) for c in DEFAULT_INCIDENT_TEMPLATE["default_criteria"]],
+            "scope": {
+                "tenant": "default",
+                "targets": [],
+                "time_window": "近 24 小时",
+                "constraints_note": "",
+            },
+        }
+
+        if source_type == "alert" and source_id:
+            ctx = alert_context or {}
+            prefill["title"] = ctx.get("title") or f"事件协作研判 · {source_id}"
+            prefill["background"] = ctx.get("context_markdown") or f"关联告警编号：{source_id}"
+            prefill["goal"] = f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
+            # Extract likely objects (IP / host) from alert context
+            objs: List[str] = [source_id]
+            for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", prefill["background"]):
+                if m not in objs and len(objs) < 6:
+                    objs.append(m)
+            prefill["related_objects"] = objs
+            prefill["scope"]["targets"] = objs
+
+        if parent_swarm_id:
+            parent_idx = storage.get_swarm_index(parent_swarm_id)
+            if not parent_idx:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到来源协作任务 [{parent_swarm_id}]")
+            snap = self._read_board_snapshot_sync(parent_swarm_id)
+            pview = self._build_swarm_view(parent_idx, snap, include_detail=True)
+            prefill["parent_swarm_ids"] = [parent_swarm_id]
+            prefill["title"] = f"延续调查 · {parent_idx['title']}"[:60]
+            prefill["source_type"] = parent_idx.get("source_type") or "manual"
+            prefill["source_id"] = parent_idx.get("source_id") or ""
+            prefill["source_url"] = parent_idx.get("source_url") or ""
+            prefill["related_objects"] = list(parent_idx.get("related_objects") or [])
+            prefill["scope"] = dict(parent_idx.get("scope") or prefill["scope"])
+            final_res = pview.get("final_result") or {}
+            summary = final_res.get("summary") or pview.get("failure_reason") or "来源任务尚未产出最终结论"
+            unresolved = final_res.get("unresolved_items") or []
+            bg_lines = [
+                f"### 承接来源协作任务（{parent_swarm_id} · {parent_idx['title']}）",
+                f"- **原目标**：{parent_idx['original_goal']}",
+                f"- **原结论摘要**：{summary}",
+            ]
+            if unresolved:
+                bg_lines.append("- **原未确认事项**：" + "；".join(unresolved))
+            prefill["background"] = "\n".join(bg_lines)
+            prefill["goal"] = f"基于 {parent_swarm_id} 的已有结论与未确认缺口，进一步核查并补齐关键证据。"
+
+        return prefill
+
+    def _compose_swarm_goal_prompt(
+        self,
+        *,
+        goal: str,
+        background: str,
+        scope: Dict[str, Any],
+        criteria: List[Dict[str, str]],
+        parent_summaries: List[str],
+    ) -> str:
+        criteria_json = json.dumps(criteria, ensure_ascii=False)
+        parts = [
+            f"任务目标：{goal.strip()}",
+            f"调查范围：租户={scope.get('tenant') or 'default'}；对象={', '.join(scope.get('targets') or []) or '见背景'}；时间窗={scope.get('time_window') or '近 24 小时'}",
+        ]
+        if scope.get("constraints_note"):
+            parts.append(f"操作约束：{scope['constraints_note']}")
+        if background.strip():
+            parts.append(f"背景与资料：\n{background.strip()[:2000]}")
+        if parent_summaries:
+            parts.append("来源历史任务只读参考：\n" + "\n".join(parent_summaries[:8]))
+        parts.append(f"<!-- criteria_spec {criteria_json} -->")
+        parts.append(
+            "Synthesizer 最终结案必须严格输出合法 JSON（禁止纯散文兜底）："
+            '{"verdict":"compromised|benign|suspicious|inconclusive","summary":"...","criteria_results":[{"id":"c1","title":"...","status":"satisfied|unsatisfied|insufficient_evidence","evidence_refs":["..."],"gap_note":"..."}],"unresolved_items":["..."]}'
+        )
+        return "\n\n".join(parts)
+
+    async def create_swarm(
+        self,
+        *,
+        title: str,
+        goal: str,
+        background: str,
+        mission_type: str,
+        source_type: str,
+        source_id: Optional[str],
+        source_url: Optional[str],
+        related_objects: List[str],
+        scope: Dict[str, Any],
+        criteria: List[Dict[str, str]],
+        workers: List[Dict[str, str]],
+        verifier: str,
+        synthesizer: str,
+        parent_swarm_ids: List[str],
+        timeout_sec: int,
+        idempotency_key: Optional[str],
+        creator_id: str,
+        board_prefix: str = "msn",
+    ) -> Dict[str, Any]:
+        # Idempotency check
+        if idempotency_key:
+            existing = storage.get_swarm_index_by_idempotency(idempotency_key)
+            if existing:
+                snap = self._read_board_snapshot_sync(existing["id"])
+                view = self._build_swarm_view(existing, snap, include_detail=True)
+                view["deduplicated"] = True
+                return view
+
+        if not goal.strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "任务目标不能为空")
+        if not workers:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "至少需要配置 1 个并行 Worker 智能体")
+        if len(parent_swarm_ids) > 8:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "最多关联 8 个来源历史协作任务")
+        source_url = _validate_source_url(source_url)
+
+        # Validate all involved profiles exist & are enabled
+        involved_profiles: List[str] = []
+        worker_specs: List[Tuple[str, str]] = []
+        for w in workers:
+            p_slug = validate_slug(str(w.get("profile") or ""), "Worker Profile")
+            w_title = str(w.get("title") or f"{p_slug} 核查").strip()[:80]
+            cfg = storage.get_profile_config(p_slug)
+            if not cfg.get("enabled", True):
+                raise_api_error(
+                    503,
+                    ErrorCode.AGENT_UNAVAILABLE,
+                    f"智能体 [{p_slug}] 已停用，无法参与协作任务",
+                )
+            worker_specs.append((p_slug, w_title))
+            if p_slug not in involved_profiles:
+                involved_profiles.append(p_slug)
+
+        verifier_slug = validate_slug(verifier, "Verifier Profile")
+        synth_slug = validate_slug(synthesizer, "Synthesizer Profile")
+        for role_slug in (verifier_slug, synth_slug):
+            cfg = storage.get_profile_config(role_slug)
+            if not cfg.get("enabled", True):
+                raise_api_error(
+                    503,
+                    ErrorCode.AGENT_UNAVAILABLE,
+                    f"智能体 [{role_slug}] 已停用，无法参与协作任务",
+                )
+            if role_slug not in involved_profiles:
+                involved_profiles.append(role_slug)
+
+        # Normalize criteria
+        clean_criteria: List[Dict[str, str]] = []
+        for idx, c in enumerate(criteria or DEFAULT_INCIDENT_TEMPLATE["default_criteria"]):
+            ctitle = str(c.get("title") or "").strip()
+            if ctitle:
+                clean_criteria.append(
+                    {"id": str(c.get("id") or f"c{idx + 1}").strip(), "title": ctitle}
+                )
+        if not clean_criteria:
+            clean_criteria = [dict(c) for c in DEFAULT_INCIDENT_TEMPLATE["default_criteria"]]
+
+        # Collect parent swarm read-only summaries
+        parent_summaries: List[str] = []
+        clean_parents: List[str] = []
+        for pid in parent_swarm_ids:
+            p_idx = storage.get_swarm_index(pid)
+            if p_idx:
+                clean_parents.append(pid)
+                psnap = self._read_board_snapshot_sync(pid)
+                pview = self._build_swarm_view(p_idx, psnap, include_detail=True)
+                p_sum = (pview.get("final_result") or {}).get("summary") or p_idx["original_goal"]
+                parent_summaries.append(f"- [{pid}] {p_idx['title']}：{p_sum[:240]}")
+
+        # Validate source_url scheme if provided (prevent javascript:/data: injection)
+        clean_source_url = (source_url or "").strip()
+        if clean_source_url and not clean_source_url.startswith(("http://", "https://", "/")):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "来源链接仅允许 http/https 或站内相对路径")
+
+        prefix = validate_slug(board_prefix, "看板前缀")
+        board_slug = f"{prefix}-{uuid.uuid4().hex[:8]}"
+        composed_goal = self._compose_swarm_goal_prompt(
+            goal=goal,
+            background=background,
+            scope=scope,
+            criteria=clean_criteria,
+            parent_summaries=parent_summaries,
+        )
+
+        # 1. Create dedicated Board & Swarm DAG via native Hermes CLI
+        await self._run_kanban_cli(["boards", "create", board_slug])
+        swarm_args = ["--board", board_slug, "swarm", composed_goal]
+        for p_slug, w_title in worker_specs:
+            # Hermes CLI splits PROFILE:TITLE[:SKILLS] on ':' so sanitize colons in title
+            safe_title = w_title.replace(":", " - ")
+            swarm_args.extend(["--worker", f"{p_slug}:{safe_title}"])
+        swarm_args.extend(
+            [
+                "--verifier",
+                verifier_slug,
+                "--synthesizer",
+                synth_slug,
+                "--tenant",
+                str(scope.get("tenant") or "default"),
+                "--created-by",
+                creator_id,
+                "--json",
+            ]
+        )
+        if idempotency_key:
+            swarm_args.extend(["--idempotency-key", idempotency_key])
+
+        proc = await self._run_kanban_cli(swarm_args)
+        try:
+            created = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raise_api_error(
+                502,
+                ErrorCode.EXECUTION_FAILED,
+                f"解析 hermes kanban swarm 返回失败：{proc.stdout[:200]}",
+            )
+
+        clean_title = (title or "").strip() or f"事件研判 · {source_id or board_slug}"
+        index_row = storage.insert_swarm_index(
+            {
+                "id": board_slug,
+                "title": clean_title[:100],
+                "root_task_id": created["root_id"],
+                "verifier_task_id": created["verifier_id"],
+                "synthesizer_task_id": created["synthesizer_id"],
+                "mission_type": mission_type or "incident_triage",
+                "source_type": source_type or "manual",
+                "source_id": (source_id or "").strip() or None,
+                "source_url": clean_source_url or None,
+                "related_objects": [str(x).strip() for x in related_objects if str(x).strip()][:12],
+                "original_goal": goal.strip(),
+                "scope": scope or {},
+                "criteria_spec": clean_criteria,
+                "parent_swarm_ids": clean_parents,
+                "profiles": involved_profiles,
+                "timeout_sec": max(60, int(timeout_sec or bridge_settings.swarm_default_timeout_sec)),
+                "idempotency_key": idempotency_key,
+                "creator_id": creator_id,
+            }
+        )
+
+        # Fire an immediate non-blocking dispatch tick so workers launch right away
+        asyncio.create_task(self.dispatch_board_once(board_slug))
+
+        snap = self._read_board_snapshot_sync(board_slug)
+        return self._build_swarm_view(index_row, snap, include_detail=True)
+
+    def list_swarms(
+        self,
+        *,
+        view: str = "active",
+        q: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict[str, Any]:
+        rows = storage.list_swarm_indexes(view=view, q=q)
+        items: List[Dict[str, Any]] = []
+        for idx_row in rows:
+            snap = self._read_board_snapshot_sync(idx_row["id"])
+            item = self._build_swarm_view(idx_row, snap, include_detail=False)
+            if status_filter and status_filter != "all" and item["status"] != status_filter:
+                continue
+            items.append(item)
+
+        total = len(items)
+        p = max(1, page)
+        ps = max(1, min(100, page_size))
+        start = (p - 1) * ps
+        return {
+            "items": items[start : start + ps],
+            "total": total,
+            "page": p,
+            "page_size": ps,
+        }
+
+    def get_swarm_detail(self, swarm_id: str) -> Dict[str, Any]:
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        snap = self._read_board_snapshot_sync(swarm_id)
+        return self._build_swarm_view(idx_row, snap, include_detail=True)
+
+    def read_node_log(self, swarm_id: str, task_id: str, tail_bytes: int = 32000) -> Dict[str, Any]:
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        if not TASK_ID_RE.match(task_id or ""):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法的节点标识 [{task_id}]")
+
+        snap = self._read_board_snapshot_sync(swarm_id)
+        task_ids = {t["id"] for t in snap.get("tasks") or []}
+        if task_id not in task_ids:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"节点 [{task_id}] 不属于协作任务 [{swarm_id}]")
+
+        logs_dir = (self._board_dir(swarm_id) / "logs").resolve()
+        log_path = (logs_dir / f"{task_id}.log").resolve()
+        if not str(log_path).startswith(str(logs_dir) + os.sep):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "非法的节点日志路径")
+
+        if not log_path.exists():
+            return {"swarm_id": swarm_id, "task_id": task_id, "content": "", "truncated": False}
+
+        data = log_path.read_bytes()
+        truncated = len(data) > tail_bytes
+        if truncated:
+            data = data[-tail_bytes:]
+        return {
+            "swarm_id": swarm_id,
+            "task_id": task_id,
+            "content": data.decode("utf-8", errors="replace"),
+            "truncated": truncated,
+        }
+
+    async def add_comment(
+        self, swarm_id: str, content: str, author: str, task_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        if idx_row.get("archived_at"):
+            raise_api_error(409, ErrorCode.CONFLICT, "已归档任务不可补充信息，请先还原")
+        body = (content or "").strip()
+        if not body:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "补充信息内容不能为空")
+
+        target_tid = task_id or idx_row["root_task_id"]
+        if not TASK_ID_RE.match(target_tid):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法的目标卡片标识 [{target_tid}]")
+
+        await self._run_kanban_cli(
+            [
+                "--board",
+                swarm_id,
+                "comment",
+                "--author",
+                author,
+                target_tid,
+                f"[analyst:clue] {body}",
+            ]
+        )
+        storage.update_swarm_index(swarm_id, updated_at=_now_iso())
+        return self.get_swarm_detail(swarm_id)
+
+    async def cancel_swarm(self, swarm_id: str) -> Dict[str, Any]:
+        """
+        Strict cancel sequence per v2.2 §3.1 #4:
+        1) Set `cancelled_at` FIRST so Bridge's 3s dispatch loop immediately skips this board.
+        2) Terminate live worker PIDs, reclaim + block running/ready cards.
+        3) Wait/verify worker PIDs have exited before returning.
+        """
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        if idx_row.get("archived_at"):
+            raise_api_error(409, ErrorCode.CONFLICT, "已归档任务不可取消")
+
+        # Step 1: Lock board against any further dispatch FIRST
+        storage.update_swarm_index(swarm_id, cancelled_at=_now_iso())
+
+        stopped_pids: List[int] = []
+        async with self._lock_for(swarm_id):
+            snap = self._read_board_snapshot_sync(swarm_id)
+            running_cards = [t for t in snap["tasks"] if t.get("status") == "running"]
+            pids_to_stop: List[int] = []
+            for t in running_cards:
+                if t.get("worker_pid"):
+                    pids_to_stop.append(int(t["worker_pid"]))
+            for r in snap["runs"]:
+                if r.get("status") == "running" and r.get("worker_pid"):
+                    rpid = int(r["worker_pid"])
+                    if rpid not in pids_to_stop:
+                        pids_to_stop.append(rpid)
+
+            for pid in pids_to_stop:
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                        stopped_pids.append(pid)
+                    except OSError:
+                        pass
+
+            for t in running_cards:
+                tid = t["id"]
+                await self._run_kanban_cli(
+                    ["--board", swarm_id, "reclaim", "--reason", "用户已取消任务", tid],
+                    check=False,
+                )
+                await self._run_kanban_cli(
+                    ["--board", swarm_id, "block", tid, "用户已取消任务"],
+                    check=False,
+                )
+
+            # Step 3: Poll until recorded worker PIDs exit (escalate to SIGKILL after 2.5s)
+            deadline = time.monotonic() + 4.0
+            kill_at = time.monotonic() + 2.5
+            while pids_to_stop and time.monotonic() < deadline:
+                still = [p for p in pids_to_stop if _pid_alive(p)]
+                if not still:
+                    break
+                if time.monotonic() >= kill_at:
+                    for p in still:
+                        try:
+                            os.kill(p, signal.SIGKILL)
+                        except OSError:
+                            pass
+                await asyncio.sleep(0.2)
+
+        detail = self.get_swarm_detail(swarm_id)
+        detail["cancel_receipt"] = {
+            "stopped_pids": stopped_pids,
+            "remaining_alive": [p for p in stopped_pids if _pid_alive(p)],
+        }
+        return detail
+
+    async def retry_swarm(self, swarm_id: str, operator: str) -> Dict[str, Any]:
+        """
+        Dual-path retry per v2.2 §3.1 #4:
+        - Path A: Current Synthesizer is `done` with invalid schema -> create a fresh linked retry Synthesizer card.
+        - Path B: Cancelled / failed / blocked cards -> clear `cancelled_at` and `unblock` blocked cards.
+        Historical `task_runs` are strictly preserved.
+        """
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        if idx_row.get("archived_at"):
+            raise_api_error(409, ErrorCode.CONFLICT, "已归档任务请先还原后再重试")
+
+        async with self._lock_for(swarm_id):
+            snap = self._read_board_snapshot_sync(swarm_id)
+            view = self._build_swarm_view(idx_row, snap, include_detail=True)
+            if view["status"] == "completed":
+                raise_api_error(409, ErrorCode.CONFLICT, "任务已正常完成并通过校验，无需重试")
+            if view["status"] == "running":
+                raise_api_error(409, ErrorCode.CONFLICT, "任务仍在运行中，请先取消或等待结束")
+
+            # Path A: Synthesizer is `done` but failed structured schema validation -> create new linked card
+            if view.get("invalid_synthesizer_done"):
+                tasks_by_id = {t["id"]: t for t in snap["tasks"]}
+                old_synth = tasks_by_id.get(idx_row["synthesizer_task_id"]) or {}
+                synth_profile = str(old_synth.get("assignee") or DEFAULT_INCIDENT_TEMPLATE["default_synthesizer"])
+                criteria_json = json.dumps(idx_row.get("criteria_spec") or [], ensure_ascii=False)
+                retry_body = (
+                    f"## RETRY_SYNTHESIZER（由 {operator} 发起重试）\n"
+                    f"上次汇总卡片 `{idx_row['synthesizer_task_id']}` 输出未通过结构化校验："
+                    f"{view.get('synthesizer_validation_error')}\n\n"
+                    f"请综合父节点（Verifier `{idx_row['verifier_task_id']}`）与所有 Worker 的结论，"
+                    f"严格输出合法 JSON（禁止纯散文）：\n"
+                    f"<!-- criteria_spec {criteria_json} -->\n"
+                    '{"verdict":"compromised|benign|suspicious|inconclusive","summary":"...","criteria_results":[{"id":"c1","title":"...","status":"satisfied|unsatisfied|insufficient_evidence","evidence_refs":["..."],"gap_note":"..."}],"unresolved_items":["..."]}\n'
+                )
+                proc = await self._run_kanban_cli(
+                    [
+                        "--board",
+                        swarm_id,
+                        "create",
+                        "RETRY_SYNTHESIZER: 重新输出结构化验收报告",
+                        "--assignee",
+                        synth_profile,
+                        "--parent",
+                        idx_row["verifier_task_id"],
+                        "--body-file",
+                        "-",
+                        "--created-by",
+                        operator,
+                        "--json",
+                    ],
+                    stdin_text=retry_body,
+                )
+                try:
+                    new_card = json.loads(proc.stdout)
+                    new_synth_id = str(new_card.get("id") or new_card.get("task_id") or "")
+                except json.JSONDecodeError:
+                    new_synth_id = ""
+                if not new_synth_id:
+                    raise_api_error(
+                        502,
+                        ErrorCode.EXECUTION_FAILED,
+                        f"创建重试汇总卡失败：{proc.stdout[:200]}",
+                    )
+                storage.update_swarm_index(
+                    swarm_id,
+                    synthesizer_task_id=new_synth_id,
+                    cancelled_at=None,
+                )
+            else:
+                # Path B: Clear cancelled flag & unblock blocked cards
+                storage.update_swarm_index(swarm_id, cancelled_at=None)
+                blocked_ids = [
+                    t["id"]
+                    for t in snap["tasks"]
+                    if t.get("status") == "blocked" and t["id"] != idx_row["root_task_id"]
+                ]
+                if blocked_ids:
+                    await self._run_kanban_cli(
+                        [
+                            "--board",
+                            swarm_id,
+                            "unblock",
+                            "--reason",
+                            f"由 {operator} 发起重试",
+                            *blocked_ids,
+                        ]
+                    )
+
+        asyncio.create_task(self.dispatch_board_once(swarm_id))
+        return self.get_swarm_detail(swarm_id)
+
+    async def control_swarm(
+        self,
+        swarm_id: str,
+        *,
+        action: str,
+        operator: str,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+
+        if action == "rename":
+            new_title = (title or "").strip()
+            if not new_title:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "新任务名称不能为空")
+            storage.update_swarm_index(swarm_id, title=new_title[:100])
+            return self.get_swarm_detail(swarm_id)
+
+        if action == "cancel":
+            return await self.cancel_swarm(swarm_id)
+
+        if action == "retry":
+            return await self.retry_swarm(swarm_id, operator=operator)
+
+        if action == "archive":
+            snap = self._read_board_snapshot_sync(swarm_id)
+            view = self._build_swarm_view(idx_row, snap, include_detail=False)
+            if view["status"] not in TERMINAL_ARCHIVE_STATES:
+                raise_api_error(
+                    409,
+                    ErrorCode.CONFLICT,
+                    f"仅终态任务（已完成/失败/已取消）可归档，当前状态为 {view['status']}",
+                )
+            storage.update_swarm_index(swarm_id, archived_at=_now_iso())
+            return self.get_swarm_detail(swarm_id)
+
+        if action == "restore":
+            if not idx_row.get("archived_at"):
+                raise_api_error(409, ErrorCode.CONFLICT, "当前任务未归档，无需还原")
+            storage.update_swarm_index(swarm_id, archived_at=None)
+            return self.get_swarm_detail(swarm_id)
+
+        raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的协作任务控制动作 [{action}]")
+
+    def purge_swarm_for_cleanup(self, swarm_id: str) -> bool:
+        """Internal cleanup helper for `vrf-` verification boards only."""
+        bdir = self._board_dir(swarm_id)
+        if bdir.exists():
+            shutil.rmtree(bdir, ignore_errors=True)
+        return storage.delete_swarm_index(swarm_id)
+
+    # ==================== Single-Entry Background Dispatch Loop ====================
+
+    async def dispatch_board_once(self, swarm_id: str) -> None:
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row or idx_row.get("archived_at") or idx_row.get("cancelled_at"):
+            return
+        lock = self._lock_for(swarm_id)
+        if lock.locked():
+            return
+        async with lock:
+            # Re-check after acquiring lock in case cancel landed first
+            idx_row = storage.get_swarm_index(swarm_id)
+            if not idx_row or idx_row.get("archived_at") or idx_row.get("cancelled_at"):
+                return
+            snap = self._read_board_snapshot_sync(swarm_id)
+            view = self._build_swarm_view(idx_row, snap, include_detail=False)
+            if view["status"] in ("completed", "failed", "cancelled", "archived"):
+                return
+            try:
+                proc = await self._run_kanban_cli(
+                    ["--board", swarm_id, "dispatch"],
+                    timeout_sec=30.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    logger.warning(
+                        "Swarm dispatch [%s] returned rc=%s: %s",
+                        swarm_id,
+                        proc.returncode,
+                        (proc.stderr or proc.stdout or "").strip()[:200],
+                    )
+            except Exception as exc:
+                logger.warning("Swarm dispatch [%s] failed: %s", swarm_id, exc)
+
+    async def _dispatch_loop(self) -> None:
+        logger.info(
+            "Swarm dispatch loop started (interval=%.1fs)",
+            bridge_settings.swarm_dispatch_interval_sec,
+        )
+        while not self._stopping:
+            try:
+                active_rows = storage.list_swarm_indexes(view="active")
+                for row in active_rows:
+                    if self._stopping:
+                        break
+                    if row.get("cancelled_at") or row.get("archived_at"):
+                        continue
+                    await self.dispatch_board_once(row["id"])
+            except Exception as exc:
+                logger.warning("Swarm dispatch loop tick error: %s", exc)
+            await asyncio.sleep(bridge_settings.swarm_dispatch_interval_sec)
+
+    def start_background_dispatcher(self) -> None:
+        self._stopping = False
+        if self._dispatch_task is None or self._dispatch_task.done():
+            self._dispatch_task = asyncio.create_task(self._dispatch_loop())
+
+    async def stop_background_dispatcher(self) -> None:
+        self._stopping = True
+        if self._dispatch_task and not self._dispatch_task.done():
+            self._dispatch_task.cancel()
+            try:
+                await self._dispatch_task
+            except asyncio.CancelledError:
+                pass
+        self._dispatch_task = None
+
+
+swarm_service = SwarmService()

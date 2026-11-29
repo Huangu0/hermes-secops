@@ -19,6 +19,11 @@ import type {
   RecallHitItem,
   RuntimeProcessItem,
   SharedSkillItem,
+  SwarmCreatePayload,
+  SwarmDetail,
+  SwarmListItem,
+  SwarmNodeLogPayload,
+  SwarmPrefillPayload,
   TaskRunItem,
   ToolsetMetadataItem,
   WorkbenchAgentItem,
@@ -329,4 +334,73 @@ export const platformApi = {
     apiRequest<{ items: PermissionLogItem[] }>('/api/v1/audit/permissions'),
   listMgmtAudits: () =>
     apiRequest<{ items: MgmtAuditItem[] }>('/api/v1/audit/management'),
+
+  // 9. Multi-Agent Kanban Swarm Center (v2.2)
+  getSwarmPrefill: (params?: {
+    source_type?: string;
+    source_id?: string;
+    source_url?: string;
+    parent_swarm_id?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.source_type) qs.set('source_type', params.source_type);
+    if (params?.source_id) qs.set('source_id', params.source_id);
+    if (params?.source_url) qs.set('source_url', params.source_url);
+    if (params?.parent_swarm_id) qs.set('parent_swarm_id', params.parent_swarm_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<SwarmPrefillPayload>(`/api/v1/swarms/prefill${suffix}`);
+  },
+  listSwarms: (params?: {
+    view?: 'active' | 'archived';
+    q?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.view) qs.set('view', params.view);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.page_size) qs.set('page_size', String(params.page_size));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{
+      items: SwarmListItem[];
+      total: number;
+      page: number;
+      page_size: number;
+    }>(`/api/v1/swarms${suffix}`);
+  },
+  createSwarm: (payload: SwarmCreatePayload) =>
+    apiRequest<{ swarm: SwarmDetail }>('/api/v1/swarms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getSwarm: (swarmId: string) =>
+    apiRequest<{ swarm: SwarmDetail }>(
+      `/api/v1/swarms/${encodeURIComponent(swarmId)}`
+    ),
+  getSwarmNodeLog: (swarmId: string, taskId: string) =>
+    apiRequest<SwarmNodeLogPayload>(
+      `/api/v1/swarms/${encodeURIComponent(swarmId)}/nodes/${encodeURIComponent(taskId)}/log`
+    ),
+  postSwarmComment: (
+    swarmId: string,
+    payload: { content: string; task_id?: string }
+  ) =>
+    apiRequest<{ swarm: SwarmDetail }>(
+      `/api/v1/swarms/${encodeURIComponent(swarmId)}/comments`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  controlSwarm: (
+    swarmId: string,
+    payload: {
+      action: 'rename' | 'cancel' | 'retry' | 'archive' | 'restore';
+      title?: string;
+    }
+  ) =>
+    apiRequest<{ swarm: SwarmDetail }>(
+      `/api/v1/swarms/${encodeURIComponent(swarmId)}/control`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
 };

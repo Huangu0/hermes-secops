@@ -16,6 +16,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime
@@ -200,6 +201,33 @@ class BridgeStorage:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS swarm_index (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    root_task_id TEXT NOT NULL,
+                    verifier_task_id TEXT NOT NULL,
+                    synthesizer_task_id TEXT NOT NULL,
+                    mission_type TEXT NOT NULL DEFAULT 'incident_triage',
+                    source_type TEXT NOT NULL DEFAULT 'manual',
+                    source_id TEXT,
+                    source_url TEXT,
+                    related_objects_json TEXT NOT NULL DEFAULT '[]',
+                    original_goal TEXT NOT NULL,
+                    scope_json TEXT NOT NULL DEFAULT '{}',
+                    criteria_spec_json TEXT NOT NULL DEFAULT '[]',
+                    parent_swarm_ids_json TEXT NOT NULL DEFAULT '[]',
+                    profiles_json TEXT NOT NULL DEFAULT '[]',
+                    timeout_sec INTEGER NOT NULL DEFAULT 900,
+                    idempotency_key TEXT UNIQUE,
+                    creator_id TEXT NOT NULL,
+                    cancelled_at TEXT,
+                    archived_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_swarm_index_created
+                    ON swarm_index (created_at DESC);
                 """
             )
 
@@ -339,7 +367,8 @@ class BridgeStorage:
             encoding="utf-8",
         )
 
-        # Write real Hermes-compatible config.yaml so `hermes --yolo acp` enforces Profile toolsets
+        # Write real Hermes-compatible config.yaml so both `hermes --yolo acp` and
+        # native Kanban Gateway (`platform=cli`) enforce Profile toolsets, MCPs, and single dispatch
         providers = self.list_providers()
         prov = next((x for x in providers if x["id"] == p.get("provider_id")), None)
         env_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
@@ -347,14 +376,64 @@ class BridgeStorage:
         base_url = (prov or {}).get("base_url") or env_base_url or "http://127.0.0.1:18999/v1"
         model_name = p.get("model") or env_model or "qwen3-72b-secops"
 
-        acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(
-            p.get("enabled_toolsets") or []
-        )
+        enabled_list = p.get("enabled_toolsets") or []
+        acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(enabled_list)
         if acp_toolsets:
             acp_block = "  acp:\n" + "".join(f"    - {t}\n" for t in acp_toolsets)
         else:
             acp_block = "  acp: []\n"
+
+        # Build MCP servers config for native Gateway Kanban workers (secrets stay in 0600 .env via ${VAR})
+        cli_toolsets = list(acp_toolsets)
+        mcp_yaml_lines: List[str] = []
+        env_secret_updates: Dict[str, str] = {}
+
+        if "openviking_search" in enabled_list:
+            mcp_script = str(Path(__file__).resolve().parent / "openviking_mcp.py")
+            bound_ids = ",".join(str(x) for x in (p.get("bound_kb_ids") or []))
+            cli_toolsets.append("mcp-openviking_kb")
+            mcp_yaml_lines.extend(
+                [
+                    "  openviking_kb:",
+                    f"    command: {json.dumps(sys.executable)}",
+                    f"    args: [{json.dumps('-u')}, {json.dumps(mcp_script)}]",
+                    "    env:",
+                    f"      PROFILE_NAME: {json.dumps(slug)}",
+                    f"      BOUND_KB_IDS: {json.dumps(bound_ids)}",
+                    f"      BRIDGE_DATA_DIR: {json.dumps(str(bridge_settings.data_dir))}",
+                    f"      OPENVIKING_URL: {json.dumps(bridge_settings.openviking_url)}",
+                    f"      OPENVIKING_ACCOUNT: {json.dumps(bridge_settings.openviking_account)}",
+                    f"      OPENVIKING_STRICT_REMOTE: {json.dumps('true' if bridge_settings.openviking_strict_remote else 'false')}",
+                ]
+            )
+            if bridge_settings.openviking_api_key:
+                env_secret_updates["OPENVIKING_API_KEY"] = bridge_settings.openviking_api_key
+                mcp_yaml_lines.append('      OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"')
+
+        existing_env = self.read_profile_env(slug) if (pdir / ".env").exists() else {}
+        for srv in p.get("mcp_servers") or []:
+            if srv.get("status") == "error":
+                continue
+            transport = str(srv.get("transport") or "").lower()
+            target = str(srv.get("target") or "").strip()
+            if transport not in ("http", "sse") or not target.startswith(("http://", "https://")):
+                continue
+            mcp_id = str(srv.get("id") or srv.get("name") or "ext_mcp")
+            safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", mcp_id).strip("_") or "ext_mcp"
+            env_key = f"MCP_{re.sub(r'[^A-Z0-9]', '_', mcp_id.upper())}_SECRET"
+            cli_toolsets.append(f"mcp-{safe_name}")
+            mcp_yaml_lines.append(f"  {safe_name}:")
+            mcp_yaml_lines.append(f"    url: {json.dumps(target)}")
+            if existing_env.get(env_key):
+                mcp_yaml_lines.append("    headers:")
+                mcp_yaml_lines.append(f'      Authorization: "Bearer ${{{env_key}}}"')
+
+        if cli_toolsets:
+            cli_block = "  cli:\n" + "".join(f"    - {t}\n" for t in cli_toolsets)
+        else:
+            cli_block = "  cli: []\n"
         disabled_block = "".join(f"    - {t}\n" for t in disabled_toolsets)
+        mcp_block = ("mcp_servers:\n" + "\n".join(mcp_yaml_lines) + "\n") if mcp_yaml_lines else ""
 
         config_yaml = (
             "model:\n"
@@ -363,9 +442,15 @@ class BridgeStorage:
             f"  base_url: {base_url}\n"
             "platform_toolsets:\n"
             f"{acp_block}"
+            f"{cli_block}"
             "agent:\n"
             "  disabled_toolsets:\n"
             f"{disabled_block}"
+            "kanban:\n"
+            "  dispatch_in_gateway: false\n"
+            "  max_in_progress: 2\n"
+            "  max_in_progress_per_profile: 1\n"
+            f"{mcp_block}"
             "tools:\n"
             "  tool_search:\n"
             "    enabled: off\n"
@@ -377,11 +462,54 @@ class BridgeStorage:
         env_path = pdir / ".env"
         if not env_path.exists():
             default_key = os.getenv("OPENAI_API_KEY", "sk-stage2-local-dummy")
-            env_path.write_text(
-                f"OPENAI_API_KEY={default_key}\nOPENAI_BASE_URL={base_url}\n",
-                encoding="utf-8",
-            )
+            lines = [f"OPENAI_API_KEY={default_key}", f"OPENAI_BASE_URL={base_url}"]
+            for ek, ev in env_secret_updates.items():
+                lines.append(f"{ek}={ev}")
+            env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
             os.chmod(env_path, 0o600)
+        elif env_secret_updates:
+            self.write_profile_env_secret(slug, env_secret_updates)
+
+        self._ensure_swarm_builtin_skills(pdir)
+
+    def _ensure_swarm_builtin_skills(self, pdir: Path) -> bool:
+        """
+        Hermes v0.23.1 `kanban swarm create` preloads `requesting-code-review` on Verifier cards
+        and `humanizer` on Synthesizer cards. Ensure every Profile has SecOps-tailored SKILL.md
+        files so native Kanban Swarm workers never fail with `kanban_skills_unavailable`.
+        """
+        skills_root = pdir / "skills"
+        skills_root.mkdir(parents=True, exist_ok=True)
+        builtin_skills = {
+            "requesting-code-review": (
+                "---\n"
+                "name: requesting-code-review\n"
+                "description: SecOps Swarm Verifier cross-check gate for worker evidence and criteria.\n"
+                "---\n\n"
+                "# SecOps Swarm Verifier Gate\n\n"
+                "Review every worker handoff and blackboard update against the mission criteria.\n"
+                "Confirm evidence references are grounded and call `kanban_complete` with "
+                "`metadata={\"gate\": \"pass\"}` when ready for synthesis.\n"
+            ),
+            "humanizer": (
+                "---\n"
+                "name: humanizer\n"
+                "description: SecOps Swarm Synthesizer structured verdict and evidence report formatter.\n"
+                "---\n\n"
+                "# SecOps Swarm Synthesizer Formatter\n\n"
+                "Synthesize verified worker findings into clear, concise, evidence-backed JSON matching "
+                "the mission criteria schema (verdict, summary, criteria_results, unresolved_items, evidence_refs).\n"
+            ),
+        }
+        created_any = False
+        for sname, body in builtin_skills.items():
+            sdir = skills_root / sname
+            sfile = sdir / "SKILL.md"
+            if not sfile.exists():
+                sdir.mkdir(parents=True, exist_ok=True)
+                sfile.write_text(body, encoding="utf-8")
+                created_any = True
+        return created_any
 
     def _sync_deployment_provider_env(self) -> None:
         """
@@ -452,18 +580,22 @@ class BridgeStorage:
                     "tool_search:" not in text
                     or "platform_toolsets:" not in text
                     or "disabled_toolsets:" not in text
+                    or "  cli:" not in text
+                    or "dispatch_in_gateway: false" not in text
                     or "- write_file" in text
                 ):
                     cfg = self._read_profile_files(child.name)
                     if cfg:
                         self._write_profile_files(cfg)
                         updated = True
+            if self._ensure_swarm_builtin_skills(child):
+                updated = True
         if updated:
             self.commit_snapshot(
                 operator="system-migration",
                 profile="*",
                 endpoint="startup/acp-toolsets-migration",
-                summary="升级 Profile config.yaml（写入真实 Hermes platform_toolsets.acp 只读清单与禁用表）",
+                summary="升级 Profile config.yaml（同步 platform_toolsets.cli、dispatch_in_gateway=false 与只读 MCP）",
             )
 
     def _read_profile_files(self, slug: str) -> Optional[Dict[str, Any]]:
@@ -1655,6 +1787,143 @@ class BridgeStorage:
         with self._conn() as conn:
             conn.execute(f"UPDATE tasks SET {cols} WHERE task_id = ?", vals)
         return self.get_task(task_id)
+
+    # ==================== Kanban Swarm Index (v2.2) ====================
+
+    def _row_to_swarm_index(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "title": row["title"],
+            "root_task_id": row["root_task_id"],
+            "verifier_task_id": row["verifier_task_id"],
+            "synthesizer_task_id": row["synthesizer_task_id"],
+            "mission_type": row["mission_type"],
+            "source_type": row["source_type"],
+            "source_id": row["source_id"],
+            "source_url": row["source_url"],
+            "related_objects": json.loads(row["related_objects_json"] or "[]"),
+            "original_goal": row["original_goal"],
+            "scope": json.loads(row["scope_json"] or "{}"),
+            "criteria_spec": json.loads(row["criteria_spec_json"] or "[]"),
+            "parent_swarm_ids": json.loads(row["parent_swarm_ids_json"] or "[]"),
+            "profiles": json.loads(row["profiles_json"] or "[]"),
+            "timeout_sec": int(row["timeout_sec"] or 900),
+            "idempotency_key": row["idempotency_key"],
+            "creator_id": row["creator_id"],
+            "cancelled_at": row["cancelled_at"],
+            "archived_at": row["archived_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def insert_swarm_index(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        now = item.get("created_at") or _now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO swarm_index (
+                    id, title, root_task_id, verifier_task_id, synthesizer_task_id,
+                    mission_type, source_type, source_id, source_url, related_objects_json,
+                    original_goal, scope_json, criteria_spec_json, parent_swarm_ids_json,
+                    profiles_json, timeout_sec, idempotency_key, creator_id,
+                    cancelled_at, archived_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["id"],
+                    item["title"],
+                    item["root_task_id"],
+                    item["verifier_task_id"],
+                    item["synthesizer_task_id"],
+                    item.get("mission_type") or "incident_triage",
+                    item.get("source_type") or "manual",
+                    item.get("source_id"),
+                    item.get("source_url"),
+                    json.dumps(item.get("related_objects") or [], ensure_ascii=False),
+                    item["original_goal"],
+                    json.dumps(item.get("scope") or {}, ensure_ascii=False),
+                    json.dumps(item.get("criteria_spec") or [], ensure_ascii=False),
+                    json.dumps(item.get("parent_swarm_ids") or [], ensure_ascii=False),
+                    json.dumps(item.get("profiles") or [], ensure_ascii=False),
+                    int(item.get("timeout_sec") or 900),
+                    item.get("idempotency_key"),
+                    item["creator_id"],
+                    item.get("cancelled_at"),
+                    item.get("archived_at"),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_swarm_index(item["id"])  # type: ignore[return-value]
+
+    def get_swarm_index(self, swarm_id: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM swarm_index WHERE id = ?",
+                (swarm_id,),
+            ).fetchone()
+            return self._row_to_swarm_index(row) if row else None
+
+    def get_swarm_index_by_idempotency(self, key: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM swarm_index WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+            return self._row_to_swarm_index(row) if row else None
+
+    def list_swarm_indexes(
+        self,
+        *,
+        view: str = "active",
+        q: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if view == "archived":
+            clauses.append("archived_at IS NOT NULL")
+        elif view == "active":
+            clauses.append("archived_at IS NULL")
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append(
+                "(title LIKE ? OR COALESCE(source_id, '') LIKE ? OR related_objects_json LIKE ? OR original_goal LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM swarm_index {where_sql} ORDER BY updated_at DESC, created_at DESC",
+                params,
+            ).fetchall()
+            return [self._row_to_swarm_index(r) for r in rows]
+
+    _SWARM_MUTABLE_COLS = frozenset(
+        {
+            "title",
+            "synthesizer_task_id",
+            "cancelled_at",
+            "archived_at",
+            "updated_at",
+        }
+    )
+
+    def update_swarm_index(self, swarm_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        filtered = {k: v for k, v in fields.items() if k in self._SWARM_MUTABLE_COLS}
+        if not filtered:
+            return self.get_swarm_index(swarm_id)
+        filtered.setdefault("updated_at", _now_iso())
+        cols = ", ".join(f"{k} = ?" for k in filtered.keys())
+        vals = list(filtered.values()) + [swarm_id]
+        with self._conn() as conn:
+            conn.execute(f"UPDATE swarm_index SET {cols} WHERE id = ?", vals)
+        return self.get_swarm_index(swarm_id)
+
+    def delete_swarm_index(self, swarm_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM swarm_index WHERE id = ?", (swarm_id,))
+            return cur.rowcount > 0
 
 
 storage = BridgeStorage()

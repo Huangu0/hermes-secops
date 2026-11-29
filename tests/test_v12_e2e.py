@@ -1123,6 +1123,9 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/profiles/sec-product-ops/memories",
         "/api/v1/profiles/biz-consult/memories",
         "/api/v1/tasks",
+        "/api/v1/swarms?view=active",
+        "/api/v1/swarms?view=archived",
+        "/api/v1/swarms/prefill",
         "/api/v1/providers",
         "/api/v1/runtime/processes",
         "/api/v1/snapshots",
@@ -1135,7 +1138,244 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         if r.status_code >= 400:
             bad.append((ep, r.status_code))
     assert not bad, f"Page read endpoints returned 4xx/5xx: {bad}"
-    return f"all {len(endpoints)} read endpoints across 7 pages returned 200 (zero 400s)"
+    return f"all {len(endpoints)} read endpoints across 8 pages returned 200 (zero 400s)"
+
+
+# ==================== Suite J: Multi-Agent Kanban Swarm Workbench (v2.2) ====================
+
+
+async def _poll_swarm_until(
+    client: httpx.AsyncClient,
+    swarm_id: str,
+    target_statuses: set[str],
+    timeout_sec: float = 120.0,
+) -> Dict[str, Any]:
+    deadline = time.monotonic() + timeout_sec
+    last: Dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        r = await client.get(f"/api/v1/swarms/{swarm_id}")
+        assert r.status_code == 200, (r.status_code, r.text)
+        last = r.json()["swarm"]
+        if last["status"] in target_statuses:
+            return last
+        await asyncio.sleep(1.5)
+    raise AssertionError(
+        f"Swarm {swarm_id} timed out after {timeout_sec}s waiting for {target_statuses}; "
+        f"last_status={last.get('status')}, nodes={[(n['role'], n['status'], n.get('last_failure_error')) for n in last.get('nodes', [])]}"
+    )
+
+
+async def tc_j1_swarm_native_e2e_and_mcp_readonly(client: httpx.AsyncClient) -> str:
+    # 1. Alert prefill (no forced read-only constraints_note downgrade)
+    pf = await client.get(
+        "/api/v1/swarms/prefill",
+        params={"source_type": "alert", "source_id": "ALERT-20261129-SWARM"},
+    )
+    assert pf.status_code == 200, pf.text
+    pf_data = pf.json()
+    assert pf_data["source_id"] == "ALERT-20261129-SWARM" and len(pf_data["criteria"]) >= 3, pf_data
+    assert pf_data.get("scope", {}).get("constraints_note", "") == "", pf_data.get("scope")
+
+    # 2. All platform users (consistent across roles) can use every enabled Profile to create/comment on Swarms
+    ro_headers = {"X-Dev-User-Id": "vrf-operator", "X-Dev-Role": "readonly"}
+    cr = await client.post(
+        "/api/v1/swarms",
+        headers=ro_headers,
+        json={
+            "title": "vrf-事件协作研判-主链路",
+            "goal": "核查 ALERT-20261129-SWARM 是否涉及 PowerShell 失陷并给出证据引用与缺口说明",
+            "background": pf_data.get("background", "告警上下文"),
+            "source_type": "alert",
+            "source_id": "ALERT-20261129-SWARM",
+            "source_url": "/alerts/ALERT-20261129-SWARM",
+            "related_objects": ["ALERT-20261129-SWARM", "10.20.4.18"],
+            "criteria": [
+                {"id": "c1", "title": "核对知识库中 PowerShell 研判指引"},
+                {"id": "c2", "title": "对照终端与 VPN 记录确认受影响设备"},
+                {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
+            ],
+            "workers": [
+                {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+                {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+            ],
+            "verifier": "biz-consult",
+            "synthesizer": "incident-triage",
+            "timeout_sec": 300,
+            "idempotency_key": f"vrf-swarm-j1-{int(time.time())}",
+            "board_prefix": "vrf-msn",
+        },
+    )
+    assert cr.status_code == 201, (cr.status_code, cr.text)
+    swarm = cr.json()["swarm"]
+    sid = swarm["id"]
+    assert sid.startswith("vrf-msn-"), sid
+
+    # 3. Any authenticated user can post clue comments consistently
+    cm = await client.post(
+        f"/api/v1/swarms/{sid}/comments",
+        headers=ro_headers,
+        json={"content": "补充线索：源主机 10.20.4.18 近期无变更窗口"},
+    )
+    assert cm.status_code == 200 and len(cm.json()["swarm"]["comments"]) >= 1
+
+    # 4. Poll until native Hermes kanban dispatch finishes full DAG
+    final = await _poll_swarm_until(client, sid, {"completed", "failed"}, timeout_sec=150.0)
+    assert final["status"] == "completed", (
+        final["status"],
+        final.get("failure_reason"),
+        [(n["role"], n["status"], n["result"][:120]) for n in final["nodes"]],
+    )
+
+    # 5. Verify profile_permissions inherits the configured Profile toolsets cleanly (no forced read-only downgrade)
+    profiles_by_name = {
+        p["name"]: p for p in (await client.get("/api/v1/profiles")).json()["items"]
+    }
+    assert len(final["profile_permissions"]) >= 3, final["profile_permissions"]
+    for pp in final["profile_permissions"]:
+        expected_tools = profiles_by_name[pp["name"]]["enabled_toolsets"]
+        assert pp["enabled_toolsets"] == expected_tools, (pp, expected_tools)
+
+    worker_nodes = [n for n in final["nodes"] if n["role"] == "worker"]
+    assert len(worker_nodes) == 2 and all(n["status"] == "done" for n in worker_nodes), worker_nodes
+    worker_texts = " ".join(n["result"] for n in worker_nodes)
+    assert "viking://" in worker_texts or "kb_find" in worker_texts or "kb-" in worker_texts, worker_texts[:300]
+
+    # Verify persistent node log is readable
+    w_with_log = next((n for n in worker_nodes if n["has_log"]), worker_nodes[0])
+    log_res = await client.get(f"/api/v1/swarms/{sid}/nodes/{w_with_log['task_id']}/log")
+    assert log_res.status_code == 200 and len(log_res.json().get("content", "")) > 0, log_res.text
+
+    # Verify structured Synthesizer result includes satisfied + insufficient_evidence
+    fr = final["final_result"]
+    assert fr and fr.get("verdict") and fr.get("summary"), fr
+    statuses = {c["status"] for c in fr["criteria_results"]}
+    assert "satisfied" in statuses and "insufficient_evidence" in statuses, fr["criteria_results"]
+
+    # Detail readable across roles
+    ro_get = await client.get(f"/api/v1/swarms/{sid}", headers=ro_headers)
+    assert ro_get.status_code == 200
+    return f"native Swarm {sid} completed across roles (2 workers->verifier->synthesizer), Profile permissions inherited & kb_find MCP verified"
+
+
+async def tc_j2_swarm_cancel_lock_and_retry(client: httpx.AsyncClient) -> str:
+    cr = await client.post(
+        "/api/v1/swarms",
+        json={
+            "title": "vrf-慢任务取消与重试测试",
+            "goal": "[sim:swarm_slow] 验证取消后不再重新派发且重试保留历史记录",
+            "workers": [
+                {"profile": "incident-triage", "title": "慢速核查节点 A"},
+                {"profile": "sec-product-ops", "title": "慢速核查节点 B"},
+            ],
+            "verifier": "biz-consult",
+            "synthesizer": "incident-triage",
+            "timeout_sec": 300,
+            "idempotency_key": f"vrf-swarm-j2-{int(time.time())}",
+            "board_prefix": "vrf-msn",
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    sid = cr.json()["swarm"]["id"]
+
+    # Wait until at least one worker is running
+    running_state = await _poll_swarm_until(client, sid, {"running", "completed", "failed"}, timeout_sec=45.0)
+    assert running_state["status"] == "running", running_state["status"]
+
+    # Cancel -> must set cancelled_at, terminate live worker PIDs, and prevent re-dispatch
+    cancel_res = await client.post(
+        f"/api/v1/swarms/{sid}/control",
+        json={"action": "cancel"},
+    )
+    assert cancel_res.status_code == 200, cancel_res.text
+    cancelled = cancel_res.json()["swarm"]
+    assert cancelled["status"] == "cancelled" and cancelled["cancelled_at"], cancelled
+    assert cancelled["active_pids"] == [], cancelled["active_pids"]
+
+    # Wait past one 3s background dispatch interval to prove NO re-dispatch occurred
+    await asyncio.sleep(4.2)
+    after_wait = (await client.get(f"/api/v1/swarms/{sid}")).json()["swarm"]
+    assert after_wait["status"] == "cancelled" and after_wait["active_pids"] == [], (
+        after_wait["status"],
+        after_wait["active_pids"],
+    )
+
+    # Retry -> clears cancelled_at, unblocks cards, and runs again while preserving prior runs
+    retry_res = await client.post(
+        f"/api/v1/swarms/{sid}/control",
+        json={"action": "retry"},
+    )
+    assert retry_res.status_code == 200, retry_res.text
+    retried = retry_res.json()["swarm"]
+    assert retried["cancelled_at"] is None and retried["status"] in ("queued", "running"), retried
+
+    # Cancel again cleanly so the slow swarm doesn't linger during subsequent tests
+    await asyncio.sleep(1.5)
+    await client.post(f"/api/v1/swarms/{sid}/control", json={"action": "cancel"})
+    return f"Swarm {sid} cancel locked dispatch (0 live PIDs after 4.2s) & retry reactivated cleanly"
+
+
+async def tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore(client: httpx.AsyncClient) -> str:
+    cr = await client.post(
+        "/api/v1/swarms",
+        json={
+            "title": "vrf-非法汇总重试与归档还原测试",
+            "goal": "[sim:bad_swarm_json] 验证非法汇总输出不会误判 completed 且支持新建汇总卡片重试",
+            "workers": [
+                {"profile": "incident-triage", "title": "身份核查"},
+                {"profile": "sec-product-ops", "title": "策略核查"},
+            ],
+            "verifier": "biz-consult",
+            "synthesizer": "incident-triage",
+            "timeout_sec": 300,
+            "idempotency_key": f"vrf-swarm-j3-{int(time.time())}",
+            "board_prefix": "vrf-msn",
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    sid = cr.json()["swarm"]["id"]
+    orig_synth_id = cr.json()["swarm"]["synthesizer_task_id"]
+
+    # Poll until Synthesizer completes with invalid prose -> MUST be derived as `failed`
+    failed_state = await _poll_swarm_until(client, sid, {"failed", "completed"}, timeout_sec=150.0)
+    assert failed_state["status"] == "failed", (failed_state["status"], failed_state.get("final_result"))
+    assert failed_state["invalid_synthesizer_done"] is True, failed_state
+
+    # Retry -> creates a NEW Synthesizer card linked to Verifier and updates synthesizer_task_id
+    retry_res = await client.post(
+        f"/api/v1/swarms/{sid}/control",
+        json={"action": "retry"},
+    )
+    assert retry_res.status_code == 200, retry_res.text
+    retried = retry_res.json()["swarm"]
+    new_synth_id = retried["synthesizer_task_id"]
+    assert new_synth_id != orig_synth_id, (orig_synth_id, new_synth_id)
+
+    # Poll until new Synthesizer card completes with valid JSON -> `completed`
+    completed = await _poll_swarm_until(client, sid, {"completed", "failed"}, timeout_sec=90.0)
+    assert completed["status"] == "completed" and completed["final_result"] is not None, (
+        completed["status"],
+        completed.get("failure_reason"),
+    )
+    synth_nodes = [n for n in completed["nodes"] if n["role"] == "synthesizer"]
+    assert len(synth_nodes) >= 2, f"Expected both historical and new synthesizer cards, got {len(synth_nodes)}"
+
+    # Rename, Archive, verify view=archived, then Restore without mutating native cards
+    rn = await client.post(
+        f"/api/v1/swarms/{sid}/control",
+        json={"action": "rename", "title": "vrf-已重命名协作任务"},
+    )
+    assert rn.status_code == 200 and rn.json()["swarm"]["title"] == "vrf-已重命名协作任务"
+
+    arch = await client.post(f"/api/v1/swarms/{sid}/control", json={"action": "archive"})
+    assert arch.status_code == 200 and arch.json()["swarm"]["status"] == "archived"
+
+    arch_list = (await client.get("/api/v1/swarms?view=archived")).json()["items"]
+    assert any(i["id"] == sid for i in arch_list), arch_list
+
+    rest = await client.post(f"/api/v1/swarms/{sid}/control", json={"action": "restore"})
+    assert rest.status_code == 200 and rest.json()["swarm"]["status"] == "completed"
+    assert len(rest.json()["swarm"]["nodes"]) == len(completed["nodes"])
+    return f"invalid done Synthesizer -> failed -> new synth card {new_synth_id} -> completed -> archive/restore ok"
 
 
 async def main(argv: Optional[List[str]] = None) -> int:
@@ -1192,7 +1432,10 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-I2", "preview", "前端与预览网关", "Preview 域名 Host 放行与全量 Vite 模块无报错加载", tc_i2_preview_host_and_vite_crawl),
         ("TC-I3", "preview", "前端与预览网关", "/@vite/client 无死链 HMR WebSocket 建连校验", tc_i3_vite_client_ws_disabled),
         ("TC-I4", "preview", "前端与预览网关", "反代逐跳头剥离与非 /ws/ 升级 404 防挂起", tc_i4_proxy_headers_and_ws_404_guard),
-        ("TC-I5", "preview", "前端与预览网关", "全部 7 个页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
+        ("TC-I5", "preview", "前端与预览网关", "全部 8 个页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
+        ("TC-J1", "swarms", "多智能体协作任务", "原生 Kanban Swarm 全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
+        ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
+        ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}

@@ -32,7 +32,7 @@
 ### 2.1 产品定位：「协作任务中心」
 - 现有 **「对话」**（`ChatWorkspace.vue`）与 **「任务调试」**（`TaskDebugView.vue`，`/api/v1/tasks`）继续承接单 Agent 研判与 SOAR 单次结构化任务，零破坏改动。
 - 新增一级页面 **「协作任务」**（`SwarmCenterView.vue`）**仅管理多 Agent Kanban Swarm 协作任务**。
-- **首版业务口径**：**从告警发起（复用 `ALERT_API_URL` 预填）→ 2 个只读 Profile 并行查证 → Verifier 复核 → Synthesizer 输出带证据引用的逐项验收结论 → 结果页一键回链原告警/事件**（暂不做外部工单/事件系统写回）。
+- **首版业务口径**：**从告警发起（复用 `ALERT_API_URL` 预填）→ 多智能体按各自已配置 Profile 权限并行查证 → Verifier 复核 → Synthesizer 输出带证据引用的逐项验收结论 → 结果页一键回链原告警/事件**（暂不做外部工单/事件系统写回）。
 
 ### 2.2 首版保留 vs 明确后置
 
@@ -78,12 +78,12 @@ Hermes 原生 Kanban Dispatcher + 按需 `--idle-exit` Gateway（dispatch_in_gat
 ### 3.1 源码对齐的 5 项硬约束
 1. **目录路径对齐**：`HERMES_KANBAN_HOME=${BRIDGE_DATA_DIR}`（不加 `/kanban` 后缀），CLI 写入与 Bridge 只读路径统一为 `${BRIDGE_DATA_DIR}/kanban/boards/<board_slug>/kanban.db`，日志统一为 `${BRIDGE_DATA_DIR}/kanban/boards/<board_slug>/logs/<task_id>.log`。
 2. **卡片状态枚举对齐**：统一使用原生状态 `triage / todo / scheduled / ready / running / blocked / review / done / archived`（`running` 而非 `in_progress`）。
-3. **只读工具与 MCP 统一收口到 Profile `config.yaml`**：
+3. **工具与 MCP 权限直接沿用 Profile 既有配置（不做协作降级）**：
    - `bridge/storage.py` 生成 Profile `config.yaml` 时同步写入：
-     - `platform_toolsets.cli`：与 `platform_toolsets.acp` 保持一致的只读白名单（匹配 `gateway/session_kanban.py:61` 的 `platform='cli'`）；
-     - `agent.disabled_toolsets`：持续封禁 `terminal`、`file`、`code_execution`；
+     - `platform_toolsets.cli`：与 `platform_toolsets.acp` 保持一致的工具白名单（匹配 `gateway/session_kanban.py:61` 的 `platform='cli'`，已有 Profile 配好什么权限即沿用什么权限）；
+     - `agent.disabled_toolsets`：与对应 Profile 配置一致；
      - `kanban:\n  dispatch_in_gateway: false`：禁止 Gateway 抢跑调度；
-     - `mcp_servers:`：写入内置 `openviking_kb`（stdio）及 Profile 已配置的外接只读 HTTP/SSE MCP。
+     - `mcp_servers:`：写入内置 `openviking_kb`（stdio）及 Profile 已配置的外接 HTTP/SSE MCP。
    - **零明文凭据红线**：`OPENVIKING_API_KEY` 与外接 MCP Secret 仅写入 `0600` 权限的 Profile `.env`（已被排除在 Git 快照之外），`config.yaml` 仅使用 Hermes `tools/mcp_tool_config.py` 原生支持的 `${VAR_NAME}` 插值引用。
    - **防 ACP 双重注册**：在 Step 0 核实 `acp_adapter` 是否同时读取 `config.yaml` 的 `mcp_servers` 与 `session/new` 的 `mcpServers`；若会重复注册，则 `bridge/main.py` 在 `session/new` 不再重复传递已在 `config.yaml` 定义的同名 MCP，统一单源维护。
    - **审计口径清晰划分**：对话/单次任务工具审计看 `permission_logs`；协作任务执行轨迹、尝试历史与工具记录看原生 `kanban.db`（`task_runs` / `task_events`）与 worker log。
@@ -155,17 +155,17 @@ Hermes 原生 Kanban Dispatcher + 按需 `--idle-exit` Gateway（dispatch_in_gat
 
 ## 5. 极简 API 契约（6 个核心 REST 接口 + 1 个节点日志接口，无首版 WS）
 
-所有接口由 `backend/main.py` 校验 RBAC 与跨 Profile 权限后转发至 `bridge/`：
+所有接口校验平台登录态并保证全平台用户对各启用 Profile 权限一致，由 `backend/main.py` 转发至 `bridge/`：
 
 | 接口 | 权限 | 用途 |
 | :--- | :--- | :--- |
-| `GET /api/v1/swarms/prefill` | `readonly+` | 返回「事件研判」模板与默认 3 条验收标准；支持 `?source_type=alert&source_id=xxx` 或 `?parent_swarm_id=xxx` 预填 |
-| `GET /api/v1/swarms` | `readonly+` | 列表查询（`view=active\|archived`、`q`、`status`、`page`、`page_size`），聚合派生状态与验收进度 |
-| `POST /api/v1/swarms` | `agent_admin+` | 校验所有参与 Profile 启用且已授权 + `parent_swarm_ids <= 8` → `boards create` + `swarm --json` → 写 `swarm_index` 并触发首次 `dispatch`（支持 `idempotency_key`） |
-| `GET /api/v1/swarms/{id}` | `readonly+` | 聚合作业详情三页签全量数据：元数据、原始目标、范围与 Profile 实际可用工具清单、验收清单及核对状态、4 阶段节点卡片（含 `task_runs`）、黑板评论与最终结构化结果 |
-| `GET /api/v1/swarms/{id}/nodes/{task_id}/log` | `readonly+` | 校验 `task_id` 归属该 Board 且调用者有读权限，读取持久化 worker 日志用于历史尝试回看 |
-| `POST /api/v1/swarms/{id}/comments` | `agent_admin+` | 补充信息：调用 `hermes kanban --board <id> comment <root_id>` 写 Root 黑板评论 |
-| `POST /api/v1/swarms/{id}/control` | `agent_admin+` | 统一控制：`rename` / `cancel`（先写 `cancelled_at` 再停进程并确认退出）/ `retry`（区分 `unblock` 与无效 `done` Synthesizer 建新卡）/ `archive`（仅终态写 `archived_at`）/ `restore`（清 `archived_at`） |
+| `GET /api/v1/swarms/prefill` | 已登录用户 | 返回「事件研判」模板与默认 3 条验收标准；支持 `?source_type=alert&source_id=xxx` 或 `?parent_swarm_id=xxx` 预填 |
+| `GET /api/v1/swarms` | 已登录用户 | 列表查询（`view=active\|archived`、`q`、`status`、`page`、`page_size`），聚合派生状态与验收进度 |
+| `POST /api/v1/swarms` | 已登录用户 | 校验所有参与 Profile 存在且已启用 + `parent_swarm_ids <= 8` → `boards create` + `swarm --json` → 写 `swarm_index` 并触发首次 `dispatch`（支持 `idempotency_key`） |
+| `GET /api/v1/swarms/{id}` | 已登录用户 | 聚合作业详情三页签全量数据：元数据、原始目标、范围与 Profile 既有权限清单、验收清单及核对状态、4 阶段节点卡片（含 `task_runs`）、黑板评论与最终结构化结果 |
+| `GET /api/v1/swarms/{id}/nodes/{task_id}/log` | 已登录用户 | 校验 `task_id` 归属该 Board，读取持久化 worker 日志用于历史尝试回看 |
+| `POST /api/v1/swarms/{id}/comments` | 已登录用户 | 补充信息：调用 `hermes kanban --board <id> comment <root_id>` 写 Root 黑板评论 |
+| `POST /api/v1/swarms/{id}/control` | 已登录用户 | 统一控制：`rename` / `cancel`（先写 `cancelled_at` 再停进程并确认退出）/ `retry`（区分 `unblock` 与无效 `done` Synthesizer 建新卡）/ `archive`（仅终态写 `archived_at`）/ `restore`（清 `archived_at`） |
 
 ---
 

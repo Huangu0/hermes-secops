@@ -24,6 +24,23 @@ class BridgeSettings:
     openviking_account: str
     openviking_locked_version: str = "0.5.6.2"
     openviking_strict_remote: bool = False
+    hermes_bin: str = ""
+    swarm_dispatch_interval_sec: float = 3.0
+    swarm_default_timeout_sec: int = 900
+
+
+def _resolve_hermes_bin(raw_acp_cmd: str) -> str:
+    explicit = os.getenv("HERMES_BIN", "").strip()
+    if explicit:
+        return explicit
+    if raw_acp_cmd:
+        first_token = raw_acp_cmd.split()[0]
+        if "hermes" in Path(first_token).name:
+            return first_token
+    for candidate in ("/tmp/hermes-venv/bin/hermes", "/opt/hermes-venv/bin/hermes"):
+        if Path(candidate).exists():
+            return candidate
+    return "hermes"
 
 
 def load_bridge_settings() -> BridgeSettings:
@@ -60,6 +77,13 @@ def load_bridge_settings() -> BridgeSettings:
         "yes",
         "on",
     )
+    hermes_bin = _resolve_hermes_bin(raw_acp_cmd)
+    swarm_dispatch_interval_sec = max(
+        1.0, float(os.getenv("SWARM_DISPATCH_INTERVAL_SEC", "3.0"))
+    )
+    swarm_default_timeout_sec = max(
+        60, int(os.getenv("SWARM_DEFAULT_TIMEOUT_SEC", "900"))
+    )
 
     return BridgeSettings(
         host=host,
@@ -80,6 +104,9 @@ def load_bridge_settings() -> BridgeSettings:
         openviking_account=openviking_account,
         openviking_locked_version=openviking_locked_version,
         openviking_strict_remote=openviking_strict_remote,
+        hermes_bin=hermes_bin,
+        swarm_dispatch_interval_sec=swarm_dispatch_interval_sec,
+        swarm_default_timeout_sec=swarm_default_timeout_sec,
     )
 
 

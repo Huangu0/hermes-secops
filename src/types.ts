@@ -1,5 +1,6 @@
 export type ViewId =
   | 'chat'
+  | 'swarms'
   | 'agents'
   | 'skills'
   | 'tools'
@@ -17,6 +18,7 @@ export type CoreErrorCode =
   | 'UNAUTHORIZED'
   | 'FORBIDDEN'
   | 'NOT_FOUND'
+  | 'CONFLICT'
   | 'BAD_REQUEST'
   | 'FILE_TOO_LARGE'
   | 'BRIDGE_UNREACHABLE';
@@ -352,4 +354,195 @@ export interface ToastItem {
   id: string;
   message: string;
   type: 'info' | 'success' | 'warn';
+}
+
+// ==================== Multi-Agent Kanban Swarm Workbench (v2.2) ====================
+
+export type SwarmStatus =
+  | 'queued'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'archived';
+
+export interface SwarmCriteriaProgress {
+  total: number;
+  satisfied: number;
+  insufficient: number;
+  unsatisfied: number;
+}
+
+export interface SwarmListItem {
+  id: string;
+  title: string;
+  mission_type: string;
+  source_type: string;
+  source_id: string | null;
+  source_url: string | null;
+  related_objects: string[];
+  original_goal: string;
+  status: SwarmStatus;
+  queue_reason: string;
+  failure_reason: string;
+  invalid_synthesizer_done: boolean;
+  running_workers: number;
+  worker_total: number;
+  criteria_progress: SwarmCriteriaProgress;
+  profiles: string[];
+  creator_id: string;
+  cancelled_at: string | null;
+  archived_at: string | null;
+  created_at: string;
+  updated_at: string;
+  last_activity_at: string;
+}
+
+export interface SwarmScopeConfig {
+  tenant?: string;
+  targets?: string[];
+  time_window?: string;
+  constraints_note?: string;
+}
+
+export interface SwarmCriterionItem {
+  id: string;
+  title: string;
+  status: 'satisfied' | 'unsatisfied' | 'insufficient_evidence' | 'pending';
+  evidence_refs: string[];
+  gap_note: string;
+}
+
+export interface SwarmNodeRunItem {
+  id: string;
+  profile: string;
+  status: string;
+  outcome: string;
+  summary: string;
+  error: string;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface SwarmNodeItem {
+  task_id: string;
+  role: 'root' | 'worker' | 'verifier' | 'synthesizer';
+  is_current_synthesizer: boolean;
+  title: string;
+  assignee: string;
+  status: string;
+  result: string;
+  consecutive_failures: number;
+  last_failure_error: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  has_log: boolean;
+  runs: SwarmNodeRunItem[];
+}
+
+export interface SwarmProfilePermissionItem {
+  name: string;
+  display_name: string;
+  enabled_toolsets: string[];
+  bound_kb_ids: string[];
+  mcp_names: string[];
+  read_only: boolean;
+}
+
+export interface SwarmCommentItem {
+  id: string;
+  task_id: string;
+  author: string;
+  body: string;
+  created_at: string | null;
+}
+
+export interface SwarmParentRef {
+  id: string;
+  title: string;
+  source_id?: string | null;
+}
+
+export interface SwarmSynthesizerResult {
+  verdict: string;
+  summary: string;
+  criteria_results: SwarmCriterionItem[];
+  unresolved_items: string[];
+  evidence_refs: string[];
+}
+
+export interface SwarmDetail extends SwarmListItem {
+  root_task_id: string;
+  verifier_task_id: string;
+  synthesizer_task_id: string;
+  scope: SwarmScopeConfig;
+  criteria: SwarmCriterionItem[];
+  parent_swarms: SwarmParentRef[];
+  timeout_sec: number;
+  active_pids: number[];
+  profile_permissions: SwarmProfilePermissionItem[];
+  nodes: SwarmNodeItem[];
+  links: Array<{ from_task_id: string; to_task_id: string; link_type: string }>;
+  comments: SwarmCommentItem[];
+  final_result: SwarmSynthesizerResult | null;
+  synthesizer_validation_error: string;
+}
+
+export interface SwarmPrefillPayload {
+  template: {
+    mission_type: string;
+    label: string;
+    default_workers: Array<{ profile: string; title: string }>;
+    default_verifier: string;
+    default_synthesizer: string;
+    default_timeout_sec: number;
+    default_criteria: Array<{ id: string; title: string }>;
+  };
+  title: string;
+  goal: string;
+  background: string;
+  source_type: string;
+  source_id: string;
+  source_url: string;
+  related_objects: string[];
+  parent_swarm_ids: string[];
+  criteria: Array<{ id: string; title: string }>;
+  scope: SwarmScopeConfig;
+}
+
+export interface SwarmCreatePayload {
+  title?: string;
+  goal: string;
+  background?: string;
+  mission_type?: string;
+  source_type?: string;
+  source_id?: string | null;
+  source_url?: string | null;
+  related_objects?: string[];
+  scope?: SwarmScopeConfig;
+  criteria: Array<{ id: string; title: string }>;
+  workers: Array<{ profile: string; title: string }>;
+  verifier: string;
+  synthesizer: string;
+  parent_swarm_ids?: string[];
+  timeout_sec?: number;
+  idempotency_key?: string;
+}
+
+export interface SwarmNodeLogPayload {
+  swarm_id: string;
+  task_id: string;
+  content: string;
+  truncated: boolean;
+}
+
+export interface PendingSwarmLaunch {
+  action?: 'create' | 'detail';
+  swarmId?: string;
+  sourceType?: string;
+  sourceId?: string;
+  sourceUrl?: string;
+  parentSwarmId?: string;
+  title?: string;
+  background?: string;
 }

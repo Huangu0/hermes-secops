@@ -33,6 +33,7 @@ from bridge.config import bridge_settings
 from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
 from bridge.storage import storage, validate_slug
+from bridge.swarm_service import swarm_service
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,9 +58,11 @@ async def lifespan(_app: FastAPI):
     )
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
+    swarm_service.start_background_dispatcher()
     try:
         yield
     finally:
+        await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
         await openviking_client.close()
 
@@ -153,16 +156,19 @@ def _build_session_mcp_servers(
 class CallerContext(BaseModel):
     user_id: str
     role: str
+    allowed_profiles: List[str] = []
 
 
 async def verify_bridge_caller(
     x_bridge_token: Optional[str] = Header(default=None),
     x_user_id: str = Header(default="analyst-zhang"),
     x_user_role: str = Header(default="platform_admin"),
+    x_allowed_profiles: str = Header(default=""),
 ) -> CallerContext:
     if x_bridge_token != bridge_settings.service_token:
         raise_api_error(401, ErrorCode.UNAUTHORIZED, "无效的 Bridge 服务间鉴权令牌")
-    return CallerContext(user_id=x_user_id, role=x_user_role)
+    allowed = [p.strip() for p in (x_allowed_profiles or "").split(",") if p.strip()]
+    return CallerContext(user_id=x_user_id, role=x_user_role, allowed_profiles=allowed)
 
 
 # ==================== Request Models ====================
@@ -1569,3 +1575,147 @@ async def list_permission_audit(_caller: CallerContext = Depends(verify_bridge_c
 @app.get("/api/v1/audit/management")
 async def list_mgmt_audit(_caller: CallerContext = Depends(verify_bridge_caller)):
     return {"items": storage.list_mgmt_audits()}
+
+
+# ==================== 9. Multi-Agent Kanban Swarm Center (v2.2) ====================
+
+
+class BridgeCreateSwarmBody(BaseModel):
+    title: str = ""
+    goal: str
+    background: str = ""
+    mission_type: str = "incident_triage"
+    source_type: str = "manual"
+    source_id: Optional[str] = None
+    source_url: Optional[str] = None
+    related_objects: List[str] = []
+    scope: Dict[str, Any] = {}
+    criteria: List[Dict[str, str]] = []
+    workers: List[Dict[str, str]] = []
+    verifier: str = "biz-consult"
+    synthesizer: str = "incident-triage"
+    parent_swarm_ids: List[str] = []
+    timeout_sec: int = 900
+    idempotency_key: Optional[str] = None
+    board_prefix: str = "msn"
+
+
+class BridgeSwarmCommentBody(BaseModel):
+    content: str
+    task_id: Optional[str] = None
+
+
+class BridgeSwarmControlBody(BaseModel):
+    action: str  # rename | cancel | retry | archive | restore
+    title: Optional[str] = None
+
+
+@app.get("/api/v1/swarms/prefill")
+async def get_swarm_prefill(
+    source_type: Optional[str] = None,
+    source_id: Optional[str] = None,
+    source_url: Optional[str] = None,
+    parent_swarm_id: Optional[str] = None,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return swarm_service.get_prefill(
+        source_type=source_type,
+        source_id=source_id,
+        source_url=source_url,
+        parent_swarm_id=parent_swarm_id,
+    )
+
+
+@app.get("/api/v1/swarms")
+async def list_swarms(
+    view: str = "active",
+    q: Optional[str] = None,
+    status: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 20,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return swarm_service.list_swarms(
+        view=view,
+        q=q,
+        status_filter=status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.post("/api/v1/swarms")
+async def create_swarm(
+    body: BridgeCreateSwarmBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    workers = body.workers or [
+        {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+        {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+    ]
+    item = await swarm_service.create_swarm(
+        title=body.title,
+        goal=body.goal,
+        background=body.background,
+        mission_type=body.mission_type,
+        source_type=body.source_type,
+        source_id=body.source_id,
+        source_url=body.source_url,
+        related_objects=body.related_objects,
+        scope=body.scope,
+        criteria=body.criteria,
+        workers=workers,
+        verifier=body.verifier,
+        synthesizer=body.synthesizer,
+        parent_swarm_ids=body.parent_swarm_ids,
+        timeout_sec=body.timeout_sec,
+        idempotency_key=body.idempotency_key,
+        creator_id=caller.user_id,
+        board_prefix=body.board_prefix,
+    )
+    return JSONResponse(status_code=201, content={"swarm": item})
+
+
+@app.get("/api/v1/swarms/{swarm_id}")
+async def get_swarm_detail(
+    swarm_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    detail = swarm_service.get_swarm_detail(swarm_id)
+    return {"swarm": detail}
+
+
+@app.get("/api/v1/swarms/{swarm_id}/nodes/{task_id}/log")
+async def get_swarm_node_log(
+    swarm_id: str,
+    task_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return swarm_service.read_node_log(swarm_id, task_id)
+
+
+@app.post("/api/v1/swarms/{swarm_id}/comments")
+async def post_swarm_comment(
+    swarm_id: str,
+    body: BridgeSwarmCommentBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    detail = await swarm_service.add_comment(
+        swarm_id, body.content, author=caller.user_id, task_id=body.task_id
+    )
+    return {"swarm": detail}
+
+
+@app.post("/api/v1/swarms/{swarm_id}/control")
+async def control_swarm(
+    swarm_id: str,
+    body: BridgeSwarmControlBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    detail = await swarm_service.control_swarm(
+        swarm_id,
+        action=body.action,
+        operator=caller.user_id,
+        title=body.title,
+    )
+    return {"swarm": detail}

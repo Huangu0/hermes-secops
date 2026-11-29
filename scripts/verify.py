@@ -99,6 +99,19 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
         ["L0", "L1", "L3", "L4"],
     ),
     (
+        "swarms",
+        [
+            "backend/main.py",
+            "bridge/main.py",
+            "bridge/swarm_service.py",
+            "bridge/storage.py",
+            "bridge/config.py",
+            "bridge/fake_openai_server.py",
+            "src/components/swarms/",
+        ],
+        ["L0", "L1", "L3", "L4"],
+    ),
+    (
         "task",
         [
             "backend/main.py",
@@ -450,6 +463,7 @@ def cmd_cleanup() -> int:
         "profiles": 0,
         "conversations": 0,
         "tasks": 0,
+        "swarms": 0,
         "shared_skills": 0,
         "kbs": 0,
         "kb_docs": 0,
@@ -462,6 +476,14 @@ def cmd_cleanup() -> int:
             if d.is_dir() and d.name.startswith("vrf-"):
                 shutil.rmtree(d, ignore_errors=True)
                 removed["profiles"] += 1
+
+    # 1b. Remove leftover vrf- Kanban Swarm board directories
+    boards_dir = BRIDGE_DATA_DIR / "kanban" / "boards"
+    if boards_dir.exists():
+        for d in boards_dir.iterdir():
+            if d.is_dir() and d.name.startswith("vrf-"):
+                shutil.rmtree(d, ignore_errors=True)
+                removed["swarms"] += 1
 
     # 2. Remove leftover vrf- shared skills
     shared_dir = BRIDGE_DATA_DIR / "shared_skills"
@@ -490,6 +512,16 @@ def cmd_cleanup() -> int:
             # Clean vrf- tasks
             cur.execute("DELETE FROM tasks WHERE idempotency_key LIKE 'vrf-%'")
             removed["tasks"] = cur.rowcount
+
+            # Clean vrf- swarm_index rows (table may not exist on older DBs)
+            has_swarm_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_index'"
+            ).fetchone()
+            if has_swarm_tbl:
+                cur.execute(
+                    "DELETE FROM swarm_index WHERE id LIKE 'vrf-%' OR title LIKE 'vrf-%'"
+                )
+                removed["swarms"] = max(removed["swarms"], cur.rowcount)
 
             # Scrub any vrf- custom KBs & documents from kv_state knowledge_bases JSON (never delete the row!)
             row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()

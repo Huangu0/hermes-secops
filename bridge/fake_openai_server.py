@@ -117,13 +117,221 @@ async def list_models():
     }
 
 
-def _find_kb_tool_name(tools: List[Dict[str, Any]], target: str = "kb_find") -> str:
+def _find_tool_name(tools: List[Dict[str, Any]], target: str) -> str:
     for item in tools or []:
         fn = item.get("function") if isinstance(item, dict) else None
         name = str((fn or {}).get("name") or "")
         if name == target or name.endswith(f"_{target}") or target in name:
             return name
     return ""
+
+
+def _find_kb_tool_name(tools: List[Dict[str, Any]], target: str = "kb_find") -> str:
+    return _find_tool_name(tools, target)
+
+
+def _extract_all_user_text(messages: List[Dict[str, Any]]) -> str:
+    parts: List[str] = []
+    for msg in messages:
+        if msg.get("role") in ("user", "system"):
+            c = msg.get("content", "")
+            if isinstance(c, str):
+                parts.append(c)
+            elif isinstance(c, list):
+                parts.append(" ".join(str(p.get("text", "")) for p in c if isinstance(p, dict)))
+    return "\n".join(parts)
+
+
+def _tool_calls_made(messages: List[Dict[str, Any]]) -> List[str]:
+    names: List[str] = []
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                if fn.get("name"):
+                    names.append(str(fn["name"]))
+    return names
+
+
+def _build_tool_call_response(
+    *,
+    comp_id: str,
+    created: int,
+    model: str,
+    stream: bool,
+    call_id: str,
+    tool_name: str,
+    tool_args: str,
+):
+    if not stream:
+        return JSONResponse(
+            {
+                "id": comp_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {"name": tool_name, "arguments": tool_args},
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+        )
+
+    async def tool_sse_gen():
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": call_id,
+                                        "type": "function",
+                                        "function": {"name": tool_name, "arguments": ""},
+                                    }
+                                ],
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        )
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": tool_args}}
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        )
+        yield (
+            "data: "
+            + json.dumps(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                },
+                ensure_ascii=False,
+            )
+            + "\n\n"
+        )
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(tool_sse_gen(), media_type="text/event-stream")
+
+
+def _build_swarm_synthesizer_result(all_text: str) -> str:
+    criteria: List[Dict[str, Any]] = []
+    m = re.search(r"<!--\s*criteria_spec\s*(\[.*?\])\s*-->", all_text, re.DOTALL)
+    if m:
+        try:
+            raw = json.loads(m.group(1))
+            if isinstance(raw, list):
+                for idx, item in enumerate(raw):
+                    cid = str(item.get("id") or f"c{idx + 1}")
+                    title = str(item.get("title") or f"验收项 {idx + 1}")
+                    if idx == 1:
+                        criteria.append(
+                            {
+                                "id": cid,
+                                "title": title,
+                                "status": "insufficient_evidence",
+                                "evidence_refs": ["kb:viking://resources/kb-soc-runbooks/"],
+                                "gap_note": "终端 EDR 近 24 小时登录日志未接入，暂无法确认目标终端历史会话",
+                            }
+                        )
+                    else:
+                        criteria.append(
+                            {
+                                "id": cid,
+                                "title": title,
+                                "status": "satisfied",
+                                "evidence_refs": [
+                                    "kb:viking://resources/kb-soc-runbooks/",
+                                    "tool:openviking_kb.kb_find",
+                                ],
+                                "gap_note": "",
+                            }
+                        )
+        except Exception:
+            criteria = []
+
+    if not criteria:
+        criteria = [
+            {
+                "id": "c1",
+                "title": "核对身份系统中的登录与 MFA 记录",
+                "status": "satisfied",
+                "evidence_refs": ["kb:viking://resources/kb-soc-runbooks/"],
+                "gap_note": "",
+            },
+            {
+                "id": "c2",
+                "title": "对照终端或 VPN 记录确认涉及的设备与账号",
+                "status": "insufficient_evidence",
+                "evidence_refs": ["tool:openviking_kb.kb_find"],
+                "gap_note": "缺少终端 VPN 会话原始日志，建议值班分析师补充接入",
+            },
+            {
+                "id": "c3",
+                "title": "给出结论、原始证据引用与未确认事项",
+                "status": "satisfied",
+                "evidence_refs": ["kb:viking://resources/kb-soc-runbooks/"],
+                "gap_note": "",
+            },
+        ]
+
+    payload = {
+        "verdict": "suspicious",
+        "summary": "经双只读智能体并行查证与合规复核，判定该告警存在异常登录与外联特征；身份与告警知识库证据已命中，但终端 VPN 侧存在日志缺口，建议优先人工复核 MFA 与终端会话。",
+        "criteria_results": criteria,
+        "unresolved_items": ["待补充终端 EDR/VPN 近 24 小时原始会话日志以确认是否存在横向移动"],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 @app.post("/v1/chat/completions")
@@ -134,6 +342,7 @@ async def chat_completions(request: Request):
     messages = body.get("messages") or []
     tools = body.get("tools") or []
     user_text = _extract_last_user_prompt(messages)
+    all_text = _extract_all_user_text(messages)
 
     if "[simulate_timeout]" in user_text:
         await asyncio.sleep(12.0)
@@ -142,6 +351,133 @@ async def chat_completions(request: Request):
     created = int(time.time())
     last_msg = messages[-1] if messages else {}
     kb_find_tool = _find_kb_tool_name(tools, "kb_find")
+    kanban_complete_tool = _find_tool_name(tools, "kanban_complete")
+    called_tools = _tool_calls_made(messages)
+
+    # Native Hermes Kanban Swarm worker flow (when kanban_complete tool is exposed by gateway)
+    if kanban_complete_tool and (
+        "## Swarm protocol" in all_text
+        or "HERMES_KANBAN" in all_text
+        or "Synthesize swarm outputs" in all_text
+        or "Verify swarm outputs" in all_text
+        or "RETRY_SYNTHESIZER" in all_text
+    ):
+        if "[sim:swarm_slow]" in all_text and not called_tools:
+            await asyncio.sleep(15.0)
+
+        is_synthesizer = (
+            "Synthesize swarm outputs" in all_text
+            or "Synthesize the verified worker outputs" in all_text
+            or "RETRY_SYNTHESIZER" in all_text
+        )
+        is_verifier = "Verify swarm outputs" in all_text and not is_synthesizer
+
+        # Step 1: On worker turns, invoke real OpenViking MCP kb_find first when available
+        if (
+            kb_find_tool
+            and not is_synthesizer
+            and not is_verifier
+            and not any(t == kb_find_tool for t in called_tools)
+        ):
+            return _build_tool_call_response(
+                comp_id=comp_id,
+                created=created,
+                model=model,
+                stream=stream,
+                call_id=f"call_swarm_kb_{uuid.uuid4().hex[:6]}",
+                tool_name=kb_find_tool,
+                tool_args=json.dumps({"query": "powershell c2", "limit": 2}, ensure_ascii=False),
+            )
+
+        # Step 2: Complete the Kanban card via native kanban_complete
+        if not any(t == kanban_complete_tool for t in called_tools):
+            if is_synthesizer:
+                if "[sim:bad_swarm_json]" in all_text and "RETRY_SYNTHESIZER" not in all_text:
+                    result_str = "非结构化汇总文本：本次模拟未按 JSON Schema 输出（用于验证无效 done 重试路径）。"
+                    summary_str = "非结构化输出（待校验拦截）"
+                else:
+                    result_str = _build_swarm_synthesizer_result(all_text)
+                    summary_str = "已完成结构化综合研判与逐条验收核对"
+            elif is_verifier:
+                result_str = (
+                    "复核结论：已交叉核对两路只读 Worker 产出与 OpenViking 知识库检索证据；"
+                    "身份登录证据充分，终端侧日志存在数据缺口，请在最终汇总中如实标注 insufficient_evidence。"
+                )
+                summary_str = "Verifier 已完成证据复核与缺口确认"
+            else:
+                raw_tool_out = str(last_msg.get("content") or "") if last_msg.get("role") == "tool" else ""
+                uris = re.findall(r"viking://[^\s\"'<>\\]+", raw_tool_out)
+                uri_note = f"命中知识库 URI：{', '.join(uris[:3])}" if uris else "已核对知识库基线与运行手册"
+                result_str = (
+                    f"只读核查完成（已调用 {kb_find_tool or '只读上下文'}）。{uri_note}。"
+                )
+                summary_str = "只读 Worker 查证完成并提交证据摘要"
+
+            complete_args = json.dumps(
+                {"result": result_str, "summary": summary_str},
+                ensure_ascii=False,
+            )
+            return _build_tool_call_response(
+                comp_id=comp_id,
+                created=created,
+                model=model,
+                stream=stream,
+                call_id=f"call_swarm_done_{uuid.uuid4().hex[:6]}",
+                tool_name=kanban_complete_tool,
+                tool_args=complete_args,
+            )
+
+        # Step 3: After kanban_complete succeeded, end turn cleanly
+        reply_text = "已完成当前 Kanban 协作任务卡片并提交结果。"
+        if not stream:
+            return JSONResponse(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply_text},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            )
+
+        async def done_sse():
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {"content": reply_text}, "finish_reason": None}],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(done_sse(), media_type="text/event-stream")
 
     # Turn 1 of [kb_probe]: trigger real Hermes ACP -> MCP stdio tool call (kb_find)
     if "[kb_probe]" in user_text and last_msg.get("role") != "tool" and kb_find_tool:

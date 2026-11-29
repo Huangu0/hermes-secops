@@ -11,6 +11,7 @@ import {
   Layers,
   MessageSquare,
   Moon,
+  Network,
   Shield,
   Sliders,
   Sun,
@@ -18,8 +19,14 @@ import {
   Wrench,
 } from 'lucide-vue-next';
 import { platformApi } from './api/endpoints';
-import type { PlatformMePayload, ToastItem, ViewId } from './types';
+import type {
+  PendingSwarmLaunch,
+  PlatformMePayload,
+  ToastItem,
+  ViewId,
+} from './types';
 import ChatWorkspace from './components/ChatWorkspace.vue';
+import SwarmCenterView from './components/swarms/SwarmCenterView.vue';
 import AgentsView from './components/AgentsView.vue';
 import SkillsLibrary from './components/SkillsLibrary.vue';
 import ToolsMcpView from './components/ToolsMcpView.vue';
@@ -38,6 +45,7 @@ const knowledgeTab = ref<'kb' | 'memory'>('kb');
 const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
 const pendingChatProfile = ref<string | null>(null);
+const pendingSwarmLaunch = ref<PendingSwarmLaunch | null>(null);
 
 watch(
   theme,
@@ -71,10 +79,30 @@ async function loadMe() {
 
 onMounted(() => {
   loadMe();
+  const params = new URLSearchParams(window.location.search);
+  const viewParam = params.get('view');
+  if (viewParam === 'swarms') {
+    activeView.value = 'swarms';
+    const swarmId = params.get('swarm_id');
+    const actionParam = params.get('action');
+    if (swarmId) {
+      pendingSwarmLaunch.value = { action: 'detail', swarmId };
+    } else if (actionParam === 'create') {
+      pendingSwarmLaunch.value = {
+        action: 'create',
+        sourceType: params.get('source_type') || 'manual',
+        sourceId: params.get('source_id') || undefined,
+        sourceUrl: params.get('source_url') || undefined,
+        parentSwarmId: params.get('parent_swarm_id') || undefined,
+      };
+    }
+    window.history.replaceState({}, '', window.location.pathname);
+  }
 });
 
 const navItems = [
   { id: 'chat' as ViewId, label: '对话', icon: MessageSquare },
+  { id: 'swarms' as ViewId, label: '协作任务', icon: Network },
   { id: 'agents' as ViewId, label: '智能体', icon: Bot },
   { id: 'skills' as ViewId, label: '技能库', icon: Layers },
   { id: 'tools' as ViewId, label: '工具库', icon: Wrench },
@@ -83,13 +111,25 @@ const navItems = [
   { id: 'models' as ViewId, label: '模型运维', icon: Sliders },
 ];
 
+const canManageSwarms = computed(() => true);
+
 const visibleNavItems = computed(() => {
   const role = me.value?.user.role;
   if (role === 'readonly') {
-    return navItems.filter((item) => item.id === 'chat' || item.id === 'knowledge');
+    return navItems.filter(
+      (item) =>
+        item.id === 'chat' ||
+        item.id === 'swarms' ||
+        item.id === 'knowledge'
+    );
   }
   return navItems;
 });
+
+function handlePromoteSwarm(launch: PendingSwarmLaunch) {
+  pendingSwarmLaunch.value = { ...launch, action: 'create' };
+  activeView.value = 'swarms';
+}
 
 function handleStartChat(profileName: string) {
   pendingChatProfile.value = profileName;
@@ -197,6 +237,14 @@ function handleOpenAudit() {
             @consumed-initial-profile="pendingChatProfile = null"
             @toast="showToast"
             @open-audit="handleOpenAudit"
+            @promote-swarm="handlePromoteSwarm"
+          />
+          <SwarmCenterView
+            v-else-if="activeView === 'swarms'"
+            :can-manage="canManageSwarms"
+            :pending-launch="pendingSwarmLaunch"
+            @consumed-launch="pendingSwarmLaunch = null"
+            @toast="showToast"
           />
           <AgentsView
             v-else-if="activeView === 'agents'"

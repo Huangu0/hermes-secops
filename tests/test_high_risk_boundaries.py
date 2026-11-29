@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -939,6 +940,227 @@ async def b14_alert_api_deeplink_resolver() -> str:
     return "verified ALERT_API_URL 200 structured summary, 403/404 upstream propagation, & 503 unconfigured guard"
 
 
+async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
+    with tempfile.TemporaryDirectory(prefix="vrf-swarm-cfg-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            # Add an external HTTP MCP with secret to incident-triage
+            secret_val = "vrf-super-secret-mcp-token-7788"
+            mcp_id = "mcp-vrf-siem"
+            env_key = "MCP_MCP_VRF_SIEM_SECRET"
+            st.write_profile_env_secret("incident-triage", {env_key: secret_val})
+            cfg = st.get_profile_config("incident-triage")
+            cfg.setdefault("mcp_servers", []).insert(
+                0,
+                {
+                    "id": mcp_id,
+                    "name": "vrf-siem-readonly",
+                    "category": "SIEM",
+                    "transport": "http",
+                    "target": "http://127.0.0.1:19999/mcp",
+                    "status": "connected",
+                    "secret_configured": True,
+                    "secret_masked": "••••7788",
+                    "tools": ["search_alerts"],
+                },
+            )
+            st._write_profile_files(cfg)
+
+            cfg_path = tmp_root / "profiles" / "incident-triage" / "config.yaml"
+            env_path = tmp_root / "profiles" / "incident-triage" / ".env"
+            raw_yaml = cfg_path.read_text(encoding="utf-8")
+
+            # 1. Single dispatch entry: kanban.dispatch_in_gateway must be false
+            assert "dispatch_in_gateway: false" in raw_yaml, raw_yaml
+
+            # Extract platform_toolsets acp and cli blocks
+            m_pt = re.search(r"platform_toolsets:\n(.*?)\nagent:", raw_yaml, re.DOTALL)
+            assert m_pt, raw_yaml
+            pt_block = m_pt.group(1)
+            acp_part, cli_part = pt_block.split("  cli:", 1)
+
+            # 2. platform_toolsets.cli inherits Profile toolsets + mcp-openviking_kb & external mcp (no downgrade)
+            assert "mcp-openviking_kb" in cli_part, cli_part
+            assert "mcp-openviking_kb" not in acp_part, acp_part
+            assert f"mcp-{mcp_id}" in cli_part, cli_part
+            for danger in ("terminal", "file", "execute_code", "code_execution"):
+                assert f"- {danger}" not in cli_part, (danger, cli_part)
+
+            # 2b. When a Profile ALREADY configures terminal/execute_code, CLI mode inherits them directly (no read-only downgrade)
+            cfg_exec = dict(cfg)
+            cfg_exec["enabled_toolsets"] = ["openviking_search", "terminal", "execute_code"]
+            st._write_profile_files(cfg_exec)
+            exec_yaml = cfg_path.read_text(encoding="utf-8")
+            m_pt_exec = re.search(r"platform_toolsets:\n(.*?)\nagent:", exec_yaml, re.DOTALL)
+            assert m_pt_exec, exec_yaml
+            _, cli_exec_part = m_pt_exec.group(1).split("  cli:", 1)
+            assert "- terminal" in cli_exec_part and "- code_execution" in cli_exec_part, cli_exec_part
+            assert "mcp-openviking_kb" in cli_exec_part, cli_exec_part
+
+            # 3. mcp_servers contains openviking_kb & external HTTP MCP with ${VAR} (never plaintext secret)
+            assert "mcp_servers:" in raw_yaml and "openviking_kb:" in raw_yaml, raw_yaml
+            assert f"  {mcp_id}:" in raw_yaml, raw_yaml
+            assert secret_val not in raw_yaml, "Plaintext MCP secret leaked into config.yaml!"
+            assert f"${{{env_key}}}" in raw_yaml, raw_yaml
+            assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
+    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets (including exec when configured) + mcp, & ${VAR} 0600 secret"
+
+
+async def b16_swarm_synthesizer_schema_and_path_url_guards() -> str:
+    from backend.errors import PlatformApiError
+    from bridge.swarm_service import SwarmService, validate_synthesizer_result, _validate_source_url
+
+    # 1. Invalid prose or missing required fields must fail validation
+    ok1, _, err1 = validate_synthesizer_result("Just free-form prose without JSON")
+    assert not ok1 and err1, (ok1, err1)
+
+    ok2, _, err2 = validate_synthesizer_result(json.dumps({"verdict": "suspicious"}))
+    assert not ok2 and "summary" in err2, (ok2, err2)
+
+    ok3, _, err3 = validate_synthesizer_result(
+        json.dumps(
+            {
+                "verdict": "suspicious",
+                "summary": "bad status",
+                "criteria_results": [{"id": "c1", "title": "t", "status": "maybe"}],
+                "unresolved_items": [],
+                "evidence_refs": [],
+            }
+        )
+    )
+    assert not ok3, (ok3, err3)
+
+    # 2. Valid structured JSON with satisfied + insufficient_evidence must pass
+    valid_payload = {
+        "verdict": "suspicious",
+        "summary": "已确认异常登录与知识库处置建议。",
+        "criteria_results": [
+            {
+                "id": "c1",
+                "title": "核对登录记录",
+                "status": "satisfied",
+                "evidence_refs": ["viking://resources/kb-soc-runbooks/powershell-c2-sop.md"],
+                "gap_note": "",
+            },
+            {
+                "id": "c2",
+                "title": "核对 VPN 设备",
+                "status": "insufficient_evidence",
+                "evidence_refs": [],
+                "gap_note": "缺少 VPN 侧原始日志",
+            },
+        ],
+        "unresolved_items": ["待补充 VPN 日志"],
+        "evidence_refs": ["viking://resources/kb-soc-runbooks/powershell-c2-sop.md"],
+    }
+    ok4, parsed4, err4 = validate_synthesizer_result(
+        f"```json\n{json.dumps(valid_payload, ensure_ascii=False)}\n```"
+    )
+    assert ok4 and parsed4 and not err4, (ok4, err4)
+    assert parsed4["criteria_results"][1]["status"] == "insufficient_evidence"
+
+    # 3. source_url scheme guard rejects javascript: / data:
+    for bad_url in ("javascript:alert(1)", "data:text/html,hi", "//evil.com/x"):
+        rejected = False
+        try:
+            _validate_source_url(bad_url)
+        except PlatformApiError as exc:
+            rejected = exc.status_code == 400
+        assert rejected, f"Expected 400 for unsafe URL: {bad_url}"
+    assert _validate_source_url("https://soc.internal/alerts/ALT-1") == "https://soc.internal/alerts/ALT-1"
+    assert _validate_source_url("/alerts/ALT-1") == "/alerts/ALT-1"
+
+    # 4. Log path confinement rejects traversal task_id / swarm_id
+    svc = SwarmService()
+    for bad_tid in ("../bridge", "../../etc/passwd", "a/b"):
+        blocked = False
+        try:
+            svc.read_node_log("vrf-msn-test01", bad_tid)
+        except PlatformApiError as exc:
+            blocked = exc.status_code in (400, 404)
+        assert blocked, f"Expected rejection for path traversal task_id={bad_tid}"
+    return "verified strict Synthesizer Schema, safe URL scheme guard, & log path traversal confinement"
+
+
+async def b17_swarm_archive_terminal_and_restore_guard() -> str:
+    from backend.errors import PlatformApiError
+    import bridge.swarm_service as swarm_mod
+
+    with tempfile.TemporaryDirectory(prefix="vrf-swarm-arch-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with (
+            patch.object(storage_mod, "bridge_settings", tmp_settings),
+            patch.object(swarm_mod, "bridge_settings", tmp_settings),
+        ):
+            st = BridgeStorage()
+            with patch.object(swarm_mod, "storage", st):
+                svc = swarm_mod.SwarmService()
+                st.insert_swarm_index(
+                    {
+                        "id": "vrf-msn-arch01",
+                        "title": "vrf-archive-guard",
+                        "mission_type": "incident_triage",
+                        "source_type": "manual",
+                        "related_objects": [],
+                        "original_goal": "Test archive guard",
+                        "scope": {},
+                        "criteria_spec": [{"id": "c1", "title": "c1"}],
+                        "root_task_id": "t-root",
+                        "verifier_task_id": "t-ver",
+                        "synthesizer_task_id": "t-syn",
+                        "profiles": ["incident-triage", "sec-product-ops", "biz-consult"],
+                        "parent_swarm_ids": [],
+                        "creator_id": "dev-admin",
+                        "timeout_sec": 900,
+                    }
+                )
+
+                # Mock running board snapshot -> archive must fail with 409 CONFLICT
+                running_snap = {
+                    "tasks": [
+                        {"id": "t-root", "title": "root", "status": "done", "assignee": "incident-triage"},
+                        {"id": "t-w1", "title": "w1", "status": "running", "assignee": "incident-triage"},
+                        {"id": "t-ver", "title": "ver", "status": "todo", "assignee": "biz-consult"},
+                        {"id": "t-syn", "title": "syn", "status": "todo", "assignee": "incident-triage"},
+                    ],
+                    "links": [],
+                    "comments": [],
+                    "runs": [],
+                    "events": [],
+                }
+                with patch.object(svc, "_read_board_snapshot_sync", return_value=running_snap):
+                    got_409 = False
+                    try:
+                        await svc.control_swarm("vrf-msn-arch01", action="archive", operator="dev-admin")
+                    except PlatformApiError as exc:
+                        got_409 = exc.status_code == 409 and exc.code == "CONFLICT"
+                    assert got_409, "Expected 409 CONFLICT when archiving running swarm"
+
+                # Mock terminal (cancelled) -> archive succeeds without mutating snapshot, restore clears archived_at
+                st.update_swarm_index("vrf-msn-arch01", cancelled_at="2026-11-29T00:00:00Z")
+                with patch.object(svc, "_read_board_snapshot_sync", return_value=running_snap):
+                    archived = await svc.control_swarm("vrf-msn-arch01", action="archive", operator="dev-admin")
+                    assert archived["status"] == "archived" and archived["archived_at"] is not None, archived
+                    restored = await svc.control_swarm("vrf-msn-arch01", action="restore", operator="dev-admin")
+                    assert restored["status"] == "cancelled" and restored["archived_at"] is None, restored
+    return "verified running swarm archive=409 CONFLICT, terminal archive sets archived_at, restore returns prior state"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -959,6 +1181,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B12", "Hermes ACP 只读 Profile 工具白名单与危险工具禁用校验", b12_hermes_acp_readonly_toolset_enforcement),
         ("L4-B13", "生产网关鉴权边界、UUID 会话 ID 与工具全文归属隔离校验", b13_production_auth_boundary_and_tool_ownership),
         ("L4-B14", "真实告警深链 API 解析与 403/404/503 错误透传校验", b14_alert_api_deeplink_resolver),
+        ("L4-B15", "Swarm 原生 CLI Profile 权限继承、MCP 配置与单调度入口校验", b15_swarm_profile_cli_mcp_and_single_dispatcher),
+        ("L4-B16", "Swarm Synthesizer Schema 校验、安全 URL 协议与日志路径隔离", b16_swarm_synthesizer_schema_and_path_url_guards),
+        ("L4-B17", "Swarm 终态归档守卫(运行中 409)与无损还原状态机校验", b17_swarm_archive_terminal_and_restore_guard),
     ]
 
     results: List[BoundaryResult] = []

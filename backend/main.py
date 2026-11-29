@@ -1,3 +1,5 @@
+import json
+import re
 import sys
 from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket
@@ -151,6 +153,36 @@ class SubmitTaskBody(BaseModel):
     output_schema: Optional[Dict[str, Any]] = None
     idempotency_key: Optional[str] = None
     timeout_sec: int = 600
+
+
+class CreateSwarmBody(BaseModel):
+    title: str = ""
+    goal: str
+    background: str = ""
+    mission_type: str = "incident_triage"
+    source_type: str = "manual"
+    source_id: Optional[str] = None
+    source_url: Optional[str] = None
+    related_objects: List[str] = []
+    scope: Dict[str, Any] = {}
+    criteria: List[Dict[str, str]] = []
+    workers: List[Dict[str, str]] = []
+    verifier: str = "biz-consult"
+    synthesizer: str = "incident-triage"
+    parent_swarm_ids: List[str] = []
+    timeout_sec: int = 900
+    idempotency_key: Optional[str] = None
+    board_prefix: str = "msn"
+
+
+class SwarmCommentBody(BaseModel):
+    content: str
+    task_id: Optional[str] = None
+
+
+class SwarmControlBody(BaseModel):
+    action: str  # rename | cancel | retry | archive | restore
+    title: Optional[str] = None
 
 
 # ==================== Health & Platform Meta ====================
@@ -851,3 +883,149 @@ async def list_mgmt_audit(
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/audit/management", user)
     return {"items": mock_bridge.mgmt_audits}
+
+
+# ==================== 9. Multi-Agent Kanban Swarm Center (v2.2) ====================
+
+
+@app.get("/api/v1/swarms/prefill")
+async def get_swarm_prefill(
+    request: Request,
+    source_type: Optional[str] = None,
+    source_id: Optional[str] = None,
+    source_url: Optional[str] = None,
+    parent_swarm_id: Optional[str] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    alert_ctx: Optional[Dict[str, str]] = None
+    if source_type == "alert" and source_id:
+        alert_ctx = await resolve_deeplink_context("alert", source_id, user=user)
+
+    if settings.bridge_mode == "remote":
+        res = await proxy_rest(request, "/api/v1/swarms/prefill", user)
+        if res.status_code != 200:
+            return res
+        data = json.loads(res.body.decode("utf-8"))
+    else:
+        data = {
+            "template": {
+                "mission_type": "incident_triage",
+                "label": "事件研判",
+                "default_workers": [
+                    {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+                    {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+                ],
+                "default_verifier": "biz-consult",
+                "default_synthesizer": "incident-triage",
+                "default_timeout_sec": 900,
+                "default_criteria": [
+                    {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
+                    {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
+                    {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
+                ],
+            },
+            "title": "",
+            "goal": "",
+            "background": "",
+            "source_type": source_type or "manual",
+            "source_id": source_id or "",
+            "source_url": source_url or "",
+            "related_objects": [],
+            "parent_swarm_ids": [parent_swarm_id] if parent_swarm_id else [],
+            "criteria": [
+                {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
+                {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
+                {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
+            ],
+            "scope": {
+                "tenant": "default",
+                "targets": [],
+                "time_window": "近 24 小时",
+                "constraints_note": "",
+            },
+        }
+
+    if alert_ctx and source_id:
+        data["title"] = alert_ctx.get("title") or f"事件协作研判 · {source_id}"
+        data["background"] = alert_ctx.get("context_markdown") or data.get("background", "")
+        data["goal"] = (
+            f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
+        )
+        objs = [source_id]
+        for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", data["background"]):
+            if m not in objs and len(objs) < 6:
+                objs.append(m)
+        data["related_objects"] = objs
+        if isinstance(data.get("scope"), dict):
+            data["scope"]["targets"] = objs
+    return data
+
+
+@app.get("/api/v1/swarms")
+async def list_swarms(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/swarms", user)
+    return {"items": [], "total": 0, "page": 1, "page_size": 20}
+
+
+@app.post("/api/v1/swarms")
+async def create_swarm(
+    request: Request,
+    body: CreateSwarmBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/swarms", user)
+    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")
+
+
+@app.get("/api/v1/swarms/{swarm_id}")
+async def get_swarm_detail(
+    request: Request,
+    swarm_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}", user)
+    raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+
+
+@app.get("/api/v1/swarms/{swarm_id}/nodes/{task_id}/log")
+async def get_swarm_node_log(
+    request: Request,
+    swarm_id: str,
+    task_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(
+            request, f"/api/v1/swarms/{swarm_id}/nodes/{task_id}/log", user
+        )
+    raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到节点日志 [{task_id}]")
+
+
+@app.post("/api/v1/swarms/{swarm_id}/comments")
+async def post_swarm_comment(
+    request: Request,
+    swarm_id: str,
+    _body: SwarmCommentBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}/comments", user)
+    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")
+
+
+@app.post("/api/v1/swarms/{swarm_id}/control")
+async def control_swarm(
+    request: Request,
+    swarm_id: str,
+    _body: SwarmControlBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}/control", user)
+    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")

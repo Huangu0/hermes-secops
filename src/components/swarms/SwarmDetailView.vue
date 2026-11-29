@@ -1,0 +1,1278 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  Archive,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Clock,
+  ExternalLink,
+  FileText,
+  GitBranch,
+  Loader2,
+  Pencil,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  Square,
+  Terminal,
+  XCircle,
+} from 'lucide-vue-next';
+import { platformApi } from '../../api/endpoints';
+import type { SwarmDetail, SwarmNodeItem, SwarmStatus } from '../../types';
+
+const props = defineProps<{
+  swarmId: string;
+  canManage: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: 'back'): void;
+  (e: 'open-swarm', swarmId: string): void;
+  (e: 'continue-swarm', swarm: SwarmDetail): void;
+  (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
+}>();
+
+const activeTab = ref<'overview' | 'execution' | 'result'>('execution');
+const swarm = ref<SwarmDetail | null>(null);
+const loading = ref(true);
+const loadError = ref('');
+const actionBusy = ref<string | null>(null);
+const confirmCancel = ref(false);
+
+// Inline rename
+const editingTitle = ref(false);
+const titleDraft = ref('');
+
+// Selected node + log viewer
+const selectedNodeId = ref<string>('');
+const nodeLogContent = ref('');
+const nodeLogTruncated = ref(false);
+const loadingNodeLog = ref(false);
+const loadedLogTaskId = ref('');
+
+// Clue comment composer
+const clueText = ref('');
+const clueTargetMode = ref<'root' | 'selected'>('root');
+const postingClue = ref(false);
+
+let pollTimer: number | null = null;
+
+function isSafeExternalUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  return (
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    (trimmed.startsWith('/') && !trimmed.startsWith('//'))
+  );
+}
+
+function statusLabel(status: SwarmStatus): string {
+  const map: Record<SwarmStatus, string> = {
+    queued: '排队中',
+    running: '运行中',
+    completed: '已完成',
+    failed: '执行失败',
+    cancelled: '已取消',
+    archived: '已归档',
+  };
+  return map[status] || status;
+}
+
+function statusTone(status: SwarmStatus): string {
+  switch (status) {
+    case 'completed':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60';
+    case 'running':
+      return 'bg-blue-50 text-[#1476ff] border-blue-200/80 dark:bg-blue-950/40 dark:text-[#6ea8ff] dark:border-blue-800/60';
+    case 'queued':
+      return 'bg-amber-50 text-amber-700 border-amber-200/80 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60';
+    case 'failed':
+      return 'bg-rose-50 text-rose-700 border-rose-200/80 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/60';
+    case 'cancelled':
+      return 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-[#232836] dark:text-slate-300 dark:border-[#343b4d]';
+    case 'archived':
+      return 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-[#1e222e] dark:text-slate-400 dark:border-[#2e3445]';
+  }
+}
+
+function nodeStatusLabel(status: string): string {
+  const map: Record<string, string> = {
+    todo: '待就绪',
+    ready: '待派发',
+    running: '执行中',
+    done: '已完成',
+    blocked: '已阻塞',
+    review: '待核验',
+    archived: '已归档',
+  };
+  return map[status] || status;
+}
+
+function criterionStatusText(status: string): { label: string; cls: string } {
+  if (status === 'satisfied') {
+    return {
+      label: '满足',
+      cls: 'text-emerald-700 dark:text-emerald-400',
+    };
+  }
+  if (status === 'unsatisfied') {
+    return {
+      label: '未满足',
+      cls: 'text-rose-600 dark:text-rose-400',
+    };
+  }
+  if (status === 'insufficient_evidence') {
+    return {
+      label: '证据不足',
+      cls: 'text-amber-600 dark:text-amber-400',
+    };
+  }
+  return {
+    label: '待评估',
+    cls: 'text-slate-400 dark:text-slate-500',
+  };
+}
+
+function formatTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
+const groupedNodes = computed(() => {
+  const all = swarm.value?.nodes || [];
+  return {
+    root: all.filter((n) => n.role === 'root'),
+    workers: all.filter((n) => n.role === 'worker'),
+    verifiers: all.filter((n) => n.role === 'verifier'),
+    synthesizers: all.filter((n) => n.role === 'synthesizer'),
+  };
+});
+
+const selectedNode = computed<SwarmNodeItem | null>(() => {
+  const all = swarm.value?.nodes || [];
+  if (!all.length) return null;
+  return (
+    all.find((n) => n.task_id === selectedNodeId.value) ||
+    all.find((n) => n.role === 'worker') ||
+    all[0]
+  );
+});
+
+const isActivePolling = computed(
+  () => swarm.value?.status === 'queued' || swarm.value?.status === 'running'
+);
+
+const isTerminal = computed(() =>
+  ['completed', 'failed', 'cancelled'].includes(swarm.value?.status || '')
+);
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function syncPolling() {
+  if (isActivePolling.value) {
+    if (pollTimer === null) {
+      pollTimer = window.setInterval(() => {
+        fetchDetail(true);
+      }, 3000);
+    }
+  } else {
+    stopPolling();
+  }
+}
+
+async function fetchDetail(silent = false) {
+  if (!silent) {
+    loading.value = true;
+    loadError.value = '';
+  }
+  try {
+    const res = await platformApi.getSwarm(props.swarmId);
+    const prevStatus = swarm.value?.status;
+    swarm.value = res.swarm;
+    if (!selectedNodeId.value && res.swarm.nodes.length > 0) {
+      const firstWorker = res.swarm.nodes.find((n) => n.role === 'worker');
+      selectedNodeId.value = firstWorker?.task_id || res.swarm.nodes[0].task_id;
+    }
+    if (!prevStatus && res.swarm.status === 'completed') {
+      activeTab.value = 'result';
+    }
+    syncPolling();
+  } catch (err) {
+    if (!silent) {
+      loadError.value =
+        err instanceof Error ? err.message : '加载协作任务详情失败';
+    }
+  } finally {
+    if (!silent) loading.value = false;
+  }
+}
+
+async function loadSelectedNodeLog(taskId: string) {
+  loadingNodeLog.value = true;
+  loadedLogTaskId.value = taskId;
+  nodeLogContent.value = '';
+  nodeLogTruncated.value = false;
+  try {
+    const res = await platformApi.getSwarmNodeLog(props.swarmId, taskId);
+    if (loadedLogTaskId.value === taskId) {
+      nodeLogContent.value = res.content || '';
+      nodeLogTruncated.value = res.truncated;
+    }
+  } catch (err) {
+    emit(
+      'toast',
+      err instanceof Error ? err.message : '读取节点执行日志失败',
+      'warn'
+    );
+  } finally {
+    loadingNodeLog.value = false;
+  }
+}
+
+function selectNode(node: SwarmNodeItem) {
+  selectedNodeId.value = node.task_id;
+  if (node.has_log) {
+    loadSelectedNodeLog(node.task_id);
+  } else {
+    loadedLogTaskId.value = '';
+    nodeLogContent.value = '';
+  }
+}
+
+function startRename() {
+  if (!swarm.value) return;
+  titleDraft.value = swarm.value.title;
+  editingTitle.value = true;
+}
+
+async function submitRename() {
+  const next = titleDraft.value.trim();
+  if (!next || !swarm.value || next === swarm.value.title) {
+    editingTitle.value = false;
+    return;
+  }
+  actionBusy.value = 'rename';
+  try {
+    const res = await platformApi.controlSwarm(props.swarmId, {
+      action: 'rename',
+      title: next,
+    });
+    swarm.value = res.swarm;
+    editingTitle.value = false;
+    emit('toast', '任务名称已更新', 'success');
+  } catch (err) {
+    emit(
+      'toast',
+      err instanceof Error ? err.message : '重命名失败',
+      'warn'
+    );
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
+async function runControl(action: 'cancel' | 'retry' | 'archive' | 'restore') {
+  actionBusy.value = action;
+  confirmCancel.value = false;
+  try {
+    const res = await platformApi.controlSwarm(props.swarmId, { action });
+    swarm.value = res.swarm;
+    syncPolling();
+    const msgMap: Record<typeof action, string> = {
+      cancel: '已终止执行并锁定后续派发',
+      retry: '已重新激活任务并等待原生调度器执行',
+      archive: '协作任务已归档（历史节点记录保持不变）',
+      restore: '协作任务已还原至当前任务视图',
+    };
+    emit('toast', msgMap[action], 'success');
+  } catch (err) {
+    emit(
+      'toast',
+      err instanceof Error ? err.message : '执行控制操作失败',
+      'warn'
+    );
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
+async function submitClue() {
+  const text = clueText.value.trim();
+  if (!text || !swarm.value) return;
+  postingClue.value = true;
+  try {
+    const targetTaskId =
+      clueTargetMode.value === 'selected' && selectedNode.value
+        ? selectedNode.value.task_id
+        : undefined;
+    const res = await platformApi.postSwarmComment(props.swarmId, {
+      content: text,
+      task_id: targetTaskId,
+    });
+    swarm.value = res.swarm;
+    clueText.value = '';
+    emit('toast', '已写入看板补充信息', 'success');
+  } catch (err) {
+    emit(
+      'toast',
+      err instanceof Error ? err.message : '发送补充信息失败',
+      'warn'
+    );
+  } finally {
+    postingClue.value = false;
+  }
+}
+
+watch(
+  () => props.swarmId,
+  () => {
+    stopPolling();
+    selectedNodeId.value = '';
+    loadedLogTaskId.value = '';
+    nodeLogContent.value = '';
+    confirmCancel.value = false;
+    fetchDetail(false);
+  }
+);
+
+onMounted(() => {
+  fetchDetail(false);
+});
+
+onUnmounted(() => {
+  stopPolling();
+});
+</script>
+
+<template>
+  <div class="flex-1 min-w-0 min-h-0 flex flex-col bg-[#f5f7fb] dark:bg-[#111318]">
+    <!-- Top Detail Bar -->
+    <div
+      class="shrink-0 px-5 py-3 bg-white dark:bg-[#181b22] border-b border-slate-200 dark:border-[#2a2f3c] flex flex-wrap items-center justify-between gap-3"
+    >
+      <div class="flex items-center gap-3 min-w-0">
+        <button
+          type="button"
+          class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12.5px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1.5 shrink-0"
+          @click="emit('back')"
+        >
+          <ArrowLeft class="w-3.5 h-3.5" />
+          <span>列表</span>
+        </button>
+
+        <div v-if="swarm" class="min-w-0 flex items-center gap-2.5">
+          <div v-if="editingTitle" class="flex items-center gap-1.5">
+            <input
+              v-model="titleDraft"
+              type="text"
+              maxlength="100"
+              class="h-8 w-64 px-2.5 rounded-md border border-[#1476ff] bg-white dark:bg-[#12151c] text-[13.5px] font-medium focus:outline-none"
+              @keyup.enter="submitRename"
+              @keyup.escape="editingTitle = false"
+            />
+            <button
+              type="button"
+              :disabled="actionBusy === 'rename'"
+              class="h-8 px-2.5 rounded-md bg-[#1476ff] text-white text-[12px]"
+              @click="submitRename"
+            >
+              <Check class="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div v-else class="flex items-center gap-1.5 min-w-0">
+            <h1
+              class="text-[15px] font-semibold text-slate-900 dark:text-slate-100 truncate"
+            >
+              {{ swarm.title }}
+            </h1>
+            <button
+              v-if="canManage && swarm.status !== 'archived'"
+              type="button"
+              class="w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#222733]"
+              title="重命名任务"
+              @click="startRename"
+            >
+              <Pencil class="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <span
+            :class="[
+              'px-2 py-0.5 rounded border text-[11.5px] font-medium shrink-0',
+              statusTone(swarm.status),
+            ]"
+          >
+            {{ statusLabel(swarm.status) }}
+          </span>
+
+          <span class="hidden md:inline text-[11.5px] font-mono text-slate-400 shrink-0">
+            {{ swarm.id }}
+          </span>
+        </div>
+      </div>
+
+      <!-- Control Actions -->
+      <div v-if="swarm" class="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1"
+          title="手动刷新状态"
+          @click="fetchDetail(false)"
+        >
+          <RefreshCw class="w-3.5 h-3.5" />
+          <span class="hidden sm:inline">刷新</span>
+        </button>
+
+        <template v-if="canManage">
+          <!-- Cancel with inline confirmation -->
+          <template v-if="swarm.status === 'queued' || swarm.status === 'running'">
+            <div v-if="confirmCancel" class="flex items-center gap-1.5">
+              <button
+                type="button"
+                :disabled="actionBusy !== null"
+                class="h-8 px-2.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[12px] font-medium"
+                @click="runControl('cancel')"
+              >
+                确认取消
+              </button>
+              <button
+                type="button"
+                class="h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-500"
+                @click="confirmCancel = false"
+              >
+                返回
+              </button>
+            </div>
+            <button
+              v-else
+              type="button"
+              :disabled="actionBusy !== null"
+              class="h-8 px-3 rounded-md border border-rose-200 dark:border-rose-800/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[12px] font-medium inline-flex items-center gap-1.5"
+              @click="confirmCancel = true"
+            >
+              <Square class="w-3 h-3" />
+              <span>取消任务</span>
+            </button>
+          </template>
+
+          <!-- Retry -->
+          <button
+            v-if="swarm.status === 'failed' || swarm.status === 'cancelled'"
+            type="button"
+            :disabled="actionBusy !== null"
+            class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64db] text-white text-[12px] font-medium inline-flex items-center gap-1.5"
+            @click="runControl('retry')"
+          >
+            <Loader2 v-if="actionBusy === 'retry'" class="w-3.5 h-3.5 animate-spin" />
+            <RotateCcw v-else class="w-3.5 h-3.5" />
+            <span>{{ swarm.invalid_synthesizer_done ? '重新汇总' : '重试执行' }}</span>
+          </button>
+
+          <!-- Continue investigation -->
+          <button
+            v-if="isTerminal"
+            type="button"
+            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
+            @click="emit('continue-swarm', swarm)"
+          >
+            <GitBranch class="w-3.5 h-3.5 text-[#1476ff]" />
+            <span>继续调查</span>
+          </button>
+
+          <!-- Archive / Restore -->
+          <button
+            v-if="isTerminal"
+            type="button"
+            :disabled="actionBusy !== null"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1"
+            @click="runControl('archive')"
+          >
+            <Archive class="w-3.5 h-3.5" />
+            <span>归档</span>
+          </button>
+          <button
+            v-else-if="swarm.status === 'archived'"
+            type="button"
+            :disabled="actionBusy !== null"
+            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1"
+            @click="runControl('restore')"
+          >
+            <RotateCcw class="w-3.5 h-3.5" />
+            <span>还原任务</span>
+          </button>
+        </template>
+      </div>
+    </div>
+
+    <!-- 3-Tab Switcher -->
+    <div
+      v-if="swarm"
+      class="shrink-0 px-5 bg-white dark:bg-[#181b22] border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-4"
+    >
+      <div class="flex items-center gap-6">
+        <button
+          v-for="tab in [
+            { id: 'overview', label: '概览' },
+            { id: 'execution', label: '执行' },
+            { id: 'result', label: '结果' },
+          ]"
+          :key="tab.id"
+          type="button"
+          :class="[
+            'py-2.5 text-[13px] font-medium border-b-2 transition-colors',
+            activeTab === tab.id
+              ? 'border-[#1476ff] text-[#1476ff] dark:text-[#6ea8ff]'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200',
+          ]"
+          @click="activeTab = tab.id as 'overview' | 'execution' | 'result'"
+        >
+          {{ tab.label }}
+        </button>
+      </div>
+      <div class="text-[11.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+        验收 {{ swarm.criteria_progress.satisfied }}/{{ swarm.criteria_progress.total }}
+        <span v-if="swarm.criteria_progress.insufficient > 0">
+          · 证据不足 {{ swarm.criteria_progress.insufficient }}
+        </span>
+        · 最近活动 {{ formatTime(swarm.last_activity_at) }}
+      </div>
+    </div>
+
+    <!-- Loading / Error Stage -->
+    <div
+      v-if="loading && !swarm"
+      class="flex-1 flex items-center justify-center gap-2 text-[13px] text-slate-500"
+    >
+      <Loader2 class="w-4 h-4 animate-spin text-[#1476ff]" />
+      <span>正在读取协作任务状态...</span>
+    </div>
+
+    <div
+      v-else-if="loadError && !swarm"
+      class="flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+      <AlertTriangle class="w-7 h-7 text-amber-500" />
+      <p class="text-[13px] text-slate-700 dark:text-slate-300">{{ loadError }}</p>
+      <button
+        type="button"
+        class="h-8 px-3 rounded-md bg-[#1476ff] text-white text-[12.5px]"
+        @click="fetchDetail(false)"
+      >
+        重新加载
+      </button>
+    </div>
+
+    <!-- Main Tab Content -->
+    <div v-else-if="swarm" class="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+      <!-- Failure / Queue Reason Banner -->
+      <div
+        v-if="swarm.failure_reason"
+        class="p-3.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 text-[12.5px] text-rose-700 dark:text-rose-300 flex items-start gap-2.5"
+      >
+        <XCircle class="w-4 h-4 shrink-0 mt-0.5" />
+        <div class="min-w-0">
+          <div class="font-medium">执行异常说明</div>
+          <p class="mt-0.5 leading-relaxed">{{ swarm.failure_reason }}</p>
+        </div>
+      </div>
+      <div
+        v-else-if="swarm.queue_reason && swarm.status === 'queued'"
+        class="p-3 rounded-lg bg-amber-50/80 dark:bg-amber-950/25 border border-amber-200/80 dark:border-amber-800/50 text-[12.5px] text-amber-800 dark:text-amber-300 flex items-center gap-2"
+      >
+        <Clock class="w-4 h-4 shrink-0" />
+        <span>{{ swarm.queue_reason }}</span>
+      </div>
+
+      <!-- TAB 1: OVERVIEW -->
+      <div v-if="activeTab === 'overview'" class="max-w-5xl space-y-4">
+        <div
+          class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-3"
+        >
+          <div class="text-[12px] font-medium text-slate-500">原始目标（创建时留档，只读）</div>
+          <p class="text-[14px] text-slate-900 dark:text-slate-100 leading-relaxed">
+            {{ swarm.original_goal }}
+          </p>
+          <div class="pt-2 border-t border-slate-100 dark:border-[#242936] flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px] text-slate-500">
+            <span>类型：事件研判</span>
+            <span>发起人：{{ swarm.creator_id }}</span>
+            <span>超时阈值：<span class="tabular-nums">{{ swarm.timeout_sec }}s</span></span>
+            <span>创建时间：{{ formatTime(swarm.created_at) }}</span>
+            <a
+              v-if="isSafeExternalUrl(swarm.source_url)"
+              :href="swarm.source_url || '#'"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 text-[#1476ff] hover:underline"
+            >
+              <span>返回来源告警 {{ swarm.source_id || '' }}</span>
+              <ExternalLink class="w-3 h-3" />
+            </a>
+            <span v-else-if="swarm.source_id" class="font-mono">
+              关联来源：{{ swarm.source_type }} / {{ swarm.source_id }}
+            </span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <!-- Scope -->
+          <div
+            class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2.5"
+          >
+            <div class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+              范围与操作要求（Agent 指令）
+            </div>
+            <dl class="space-y-1.5 text-[12.5px]">
+              <div class="flex gap-2">
+                <dt class="w-20 text-slate-400 shrink-0">租户/环境</dt>
+                <dd class="text-slate-700 dark:text-slate-200 font-mono">
+                  {{ swarm.scope?.tenant || 'default' }}
+                </dd>
+              </div>
+              <div class="flex gap-2">
+                <dt class="w-20 text-slate-400 shrink-0">核查对象</dt>
+                <dd class="text-slate-700 dark:text-slate-200 font-mono break-all">
+                  {{
+                    (swarm.scope?.targets?.length
+                      ? swarm.scope.targets
+                      : swarm.related_objects
+                    ).join(' · ') || '未指定'
+                  }}
+                </dd>
+              </div>
+              <div class="flex gap-2">
+                <dt class="w-20 text-slate-400 shrink-0">时间窗</dt>
+                <dd class="text-slate-700 dark:text-slate-200">
+                  {{ swarm.scope?.time_window || '近 24 小时' }}
+                </dd>
+              </div>
+              <div class="flex gap-2">
+                <dt class="w-20 text-slate-400 shrink-0">补充约束</dt>
+                <dd class="text-slate-700 dark:text-slate-200 leading-relaxed">
+                  {{ swarm.scope?.constraints_note || '未附加额外任务限制（直接沿用所选 Profile 已配置权限）' }}
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <!-- Inherited Profile Permissions -->
+          <div
+            class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2.5"
+          >
+            <div class="flex items-center justify-between">
+              <span class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                参与 Profile 已确认权限（沿用既有配置）
+              </span>
+              <ShieldCheck class="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            </div>
+            <div class="divide-y divide-slate-100 dark:divide-[#242936]">
+              <div
+                v-for="pp in swarm.profile_permissions"
+                :key="pp.name"
+                class="py-2 first:pt-0 last:pb-0 text-[12px]"
+              >
+                <div class="flex items-center justify-between">
+                  <span class="font-medium text-slate-800 dark:text-slate-200">
+                    {{ pp.display_name }}
+                    <span class="font-mono text-slate-400 font-normal ml-1">{{ pp.name }}</span>
+                  </span>
+                  <span class="text-emerald-600 dark:text-emerald-400 text-[11px]">
+                    沿用 Profile 配置
+                  </span>
+                </div>
+                <div class="text-[11.5px] text-slate-500 mt-0.5">
+                  工具集：{{ pp.enabled_toolsets.join(' · ') || '沿用 Profile 默认配置' }}
+                  <span v-if="pp.bound_kb_ids.length">
+                    · 知识库：{{ pp.bound_kb_ids.join(', ') }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Criteria Spec Table -->
+        <div
+          class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2.5"
+        >
+          <div class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+            验收标准清单
+          </div>
+          <div class="divide-y divide-slate-100 dark:divide-[#242936]">
+            <div
+              v-for="c in swarm.criteria"
+              :key="c.id"
+              class="py-2 flex items-center justify-between gap-4 text-[12.5px]"
+            >
+              <div class="flex items-center gap-2.5 min-w-0">
+                <span class="font-mono text-[11.5px] text-slate-400">{{ c.id }}</span>
+                <span class="text-slate-800 dark:text-slate-200">{{ c.title }}</span>
+              </div>
+              <span :class="['text-[12px] font-medium shrink-0', criterionStatusText(c.status).cls]">
+                {{ criterionStatusText(c.status).label }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Parent Swarms -->
+        <div
+          v-if="swarm.parent_swarms.length > 0"
+          class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+        >
+          <div class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+            关联前序协作任务
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button
+              v-for="ps in swarm.parent_swarms"
+              :key="ps.id"
+              type="button"
+              class="px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#323846] hover:border-[#1476ff] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
+              @click="emit('open-swarm', ps.id)"
+            >
+              <GitBranch class="w-3.5 h-3.5 text-[#1476ff]" />
+              <span>{{ ps.title }}</span>
+              <span class="font-mono text-[11px] text-slate-400">{{ ps.id }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: EXECUTION -->
+      <div v-else-if="activeTab === 'execution'" class="space-y-4">
+        <!-- 4-Stage Kanban Flow -->
+        <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <!-- Stage 1: Root Blackboard -->
+          <div
+            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+          >
+            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
+              1 · 黑板目标
+            </div>
+            <button
+              v-for="node in groupedNodes.root"
+              :key="node.task_id"
+              type="button"
+              :class="[
+                'w-full text-left p-2.5 rounded-md border transition-colors',
+                selectedNode?.task_id === node.task_id
+                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
+                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
+              ]"
+              @click="selectNode(node)"
+            >
+              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                {{ node.title }}
+              </div>
+              <div class="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+                <span class="font-mono">{{ node.assignee }}</span>
+                <span>{{ nodeStatusLabel(node.status) }}</span>
+              </div>
+            </button>
+          </div>
+
+          <!-- Stage 2: Parallel Workers -->
+          <div
+            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+          >
+            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
+              2 · 并行查证 ({{ groupedNodes.workers.length }})
+            </div>
+            <button
+              v-for="node in groupedNodes.workers"
+              :key="node.task_id"
+              type="button"
+              :class="[
+                'w-full text-left p-2.5 rounded-md border transition-colors',
+                selectedNode?.task_id === node.task_id
+                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
+                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
+              ]"
+              @click="selectNode(node)"
+            >
+              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                {{ node.title }}
+              </div>
+              <div class="mt-1.5 flex items-center justify-between text-[11px]">
+                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
+                <span
+                  :class="
+                    node.status === 'done'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : node.status === 'running'
+                        ? 'text-[#1476ff]'
+                        : node.status === 'blocked'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-500'
+                  "
+                >
+                  {{ nodeStatusLabel(node.status) }}
+                </span>
+              </div>
+            </button>
+          </div>
+
+          <!-- Stage 3: Verifier -->
+          <div
+            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+          >
+            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
+              3 · 交叉核验
+            </div>
+            <button
+              v-for="node in groupedNodes.verifiers"
+              :key="node.task_id"
+              type="button"
+              :class="[
+                'w-full text-left p-2.5 rounded-md border transition-colors',
+                selectedNode?.task_id === node.task_id
+                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
+                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
+              ]"
+              @click="selectNode(node)"
+            >
+              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                {{ node.title }}
+              </div>
+              <div class="mt-1.5 flex items-center justify-between text-[11px]">
+                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
+                <span
+                  :class="
+                    node.status === 'done'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : node.status === 'running'
+                        ? 'text-[#1476ff]'
+                        : node.status === 'blocked'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-500'
+                  "
+                >
+                  {{ nodeStatusLabel(node.status) }}
+                </span>
+              </div>
+            </button>
+          </div>
+
+          <!-- Stage 4: Synthesizer -->
+          <div
+            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+          >
+            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
+              4 · 最终汇总
+            </div>
+            <button
+              v-for="node in groupedNodes.synthesizers"
+              :key="node.task_id"
+              type="button"
+              :class="[
+                'w-full text-left p-2.5 rounded-md border transition-colors',
+                selectedNode?.task_id === node.task_id
+                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
+                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
+              ]"
+              @click="selectNode(node)"
+            >
+              <div class="flex items-start justify-between gap-1">
+                <span class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                  {{ node.title }}
+                </span>
+                <span
+                  v-if="!node.is_current_synthesizer"
+                  class="text-[10.5px] text-slate-400 shrink-0"
+                >
+                  历史尝试
+                </span>
+              </div>
+              <div class="mt-1.5 flex items-center justify-between text-[11px]">
+                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
+                <span
+                  :class="
+                    node.status === 'done'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : node.status === 'running'
+                        ? 'text-[#1476ff]'
+                        : node.status === 'blocked'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-500'
+                  "
+                >
+                  {{ nodeStatusLabel(node.status) }}
+                </span>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <!-- Selected Node Inspector + Comments Split -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <!-- Node Inspector -->
+          <div
+            v-if="selectedNode"
+            class="lg:col-span-7 p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-3"
+          >
+            <div class="flex items-start justify-between gap-3">
+              <div class="min-w-0">
+                <div class="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
+                  {{ selectedNode.title }}
+                </div>
+                <div class="text-[11.5px] text-slate-500 mt-0.5 font-mono">
+                  {{ selectedNode.task_id }} · Profile: {{ selectedNode.assignee }} ·
+                  状态: {{ nodeStatusLabel(selectedNode.status) }}
+                </div>
+              </div>
+              <button
+                v-if="selectedNode.has_log"
+                type="button"
+                class="h-7 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[11.5px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 shrink-0"
+                @click="loadSelectedNodeLog(selectedNode.task_id)"
+              >
+                <Terminal class="w-3.5 h-3.5" />
+                <span>查看执行日志</span>
+              </button>
+            </div>
+
+            <div
+              v-if="selectedNode.last_failure_error"
+              class="p-2.5 rounded bg-rose-50 dark:bg-rose-950/30 text-[12px] text-rose-700 dark:text-rose-300"
+            >
+              最近失败：{{ selectedNode.last_failure_error }}
+            </div>
+
+            <div>
+              <div class="text-[11.5px] font-medium text-slate-500 mb-1">节点输出摘要</div>
+              <pre
+                v-if="selectedNode.result"
+                class="p-3 rounded-md bg-slate-50 dark:bg-[#12151c] border border-slate-200/80 dark:border-[#272c3a] text-[12px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words max-h-56 overflow-y-auto font-mono leading-relaxed"
+              >{{ selectedNode.result }}</pre>
+              <div v-else class="text-[12px] text-slate-400 py-2">
+                尚无已完成输出。
+              </div>
+            </div>
+
+            <!-- Run Attempts -->
+            <div>
+              <div class="text-[11.5px] font-medium text-slate-500 mb-1.5">
+                历史执行尝试 ({{ selectedNode.runs.length }})
+              </div>
+              <div
+                v-if="selectedNode.runs.length === 0"
+                class="text-[12px] text-slate-400"
+              >
+                尚未产生 Worker 执行记录。
+              </div>
+              <div v-else class="space-y-1.5">
+                <div
+                  v-for="(run, idx) in selectedNode.runs"
+                  :key="run.id"
+                  class="px-2.5 py-2 rounded-md bg-slate-50/80 dark:bg-[#14171f] border border-slate-200/70 dark:border-[#262b38] text-[11.5px]"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-medium text-slate-700 dark:text-slate-200 tabular-nums">
+                      尝试 #{{ idx + 1 }} · {{ run.profile }}
+                    </span>
+                    <span class="text-slate-500 tabular-nums">
+                      {{ run.status }} · {{ formatTime(run.started_at) }}
+                    </span>
+                  </div>
+                  <div v-if="run.error" class="text-rose-600 dark:text-rose-400 mt-1">
+                    {{ run.error }}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Persistent Log Output -->
+            <div v-if="loadingNodeLog || loadedLogTaskId === selectedNode.task_id">
+              <div class="flex items-center justify-between mb-1">
+                <span class="text-[11.5px] font-medium text-slate-500">
+                  持久化 Worker 日志
+                </span>
+                <span v-if="nodeLogTruncated" class="text-[11px] text-amber-600">
+                  已截取尾部 64KB
+                </span>
+              </div>
+              <div
+                v-if="loadingNodeLog"
+                class="py-4 text-[12px] text-slate-400 flex items-center gap-2"
+              >
+                <Loader2 class="w-3.5 h-3.5 animate-spin" />
+                <span>正在读取日志文件...</span>
+              </div>
+              <pre
+                v-else
+                class="p-3 rounded-md bg-[#0f131a] text-slate-200 text-[11.5px] whitespace-pre-wrap break-all max-h-52 overflow-y-auto font-mono leading-relaxed"
+              >{{ nodeLogContent || '（日志文件为空）' }}</pre>
+            </div>
+          </div>
+
+          <!-- Clue Comments & Composer -->
+          <div
+            class="lg:col-span-5 p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] flex flex-col justify-between gap-3"
+          >
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+                  线索与协作留言 ({{ swarm.comments.length }})
+                </span>
+              </div>
+              <div
+                v-if="swarm.comments.length === 0"
+                class="py-6 text-center text-[12px] text-slate-400"
+              >
+                暂无补充线索。可在下方写入最新核查信息。
+              </div>
+              <div v-else class="space-y-2 max-h-72 overflow-y-auto pr-1">
+                <div
+                  v-for="cm in swarm.comments"
+                  :key="cm.id"
+                  class="p-2.5 rounded-md bg-slate-50 dark:bg-[#14171f] border border-slate-200/70 dark:border-[#262b38] text-[12px]"
+                >
+                  <div class="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                    <span class="font-medium text-slate-600 dark:text-slate-300">
+                      {{ cm.author }}
+                    </span>
+                    <span class="tabular-nums">{{ formatTime(cm.created_at) }}</span>
+                  </div>
+                  <p class="text-slate-700 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {{ cm.body }}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="canManage && swarm.status !== 'archived'"
+              class="pt-3 border-t border-slate-100 dark:border-[#242936] space-y-2"
+            >
+              <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>补充信息对后续待执行节点或重试生效，不会打断当前运行中 Worker</span>
+                <select
+                  v-model="clueTargetMode"
+                  class="h-6 px-1.5 rounded border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[11px] shrink-0"
+                >
+                  <option value="root">写入任务黑板</option>
+                  <option v-if="selectedNode" value="selected">写入当前节点</option>
+                </select>
+              </div>
+              <div class="flex gap-2">
+                <textarea
+                  v-model="clueText"
+                  rows="2"
+                  placeholder="补充新的 IOC、账号说明或排查重点..."
+                  class="flex-1 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12.5px] focus:outline-none focus:border-[#1476ff]"
+                />
+                <button
+                  type="button"
+                  :disabled="!clueText.trim() || postingClue"
+                  class="px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64db] disabled:opacity-40 text-white text-[12px] font-medium inline-flex items-center justify-center gap-1 shrink-0"
+                  @click="submitClue"
+                >
+                  <Loader2 v-if="postingClue" class="w-3.5 h-3.5 animate-spin" />
+                  <Send v-else class="w-3.5 h-3.5" />
+                  <span>发送</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: RESULT -->
+      <div v-else class="max-w-5xl space-y-4">
+        <div
+          v-if="!swarm.final_result"
+          class="p-8 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] text-center space-y-2.5"
+        >
+          <FileText class="w-7 h-7 text-slate-400 mx-auto" />
+          <div class="text-[14px] font-medium text-slate-800 dark:text-slate-200">
+            {{
+              swarm.invalid_synthesizer_done
+                ? '汇总节点返回格式未通过结构化校验'
+                : '尚未生成最终结构化结论'
+            }}
+          </div>
+          <p class="text-[12.5px] text-slate-500 max-w-md mx-auto">
+            {{
+              swarm.invalid_synthesizer_done
+                ? swarm.synthesizer_validation_error
+                : '当并行查证、交叉核验与汇总节点完成后，将在此展示结论、逐条验收评估与原始证据引用。'
+            }}
+          </p>
+          <button
+            v-if="swarm.invalid_synthesizer_done && canManage"
+            type="button"
+            class="mt-1 h-8 px-4 rounded-md bg-[#1476ff] text-white text-[12.5px] font-medium"
+            @click="runControl('retry')"
+          >
+            创建新的汇总尝试
+          </button>
+        </div>
+
+        <template v-else>
+          <!-- Verdict Summary -->
+          <div
+            class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2.5"
+          >
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-2">
+                <CheckCircle2 class="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span class="text-[14px] font-semibold text-slate-900 dark:text-slate-100">
+                  研判结论：{{ swarm.final_result.verdict }}
+                </span>
+              </div>
+              <div class="flex items-center gap-2">
+                <a
+                  v-if="isSafeExternalUrl(swarm.source_url)"
+                  :href="swarm.source_url || '#'"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="h-7 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:border-[#1476ff] text-[12px] text-[#1476ff] inline-flex items-center gap-1"
+                >
+                  <span>回到来源告警</span>
+                  <ExternalLink class="w-3 h-3" />
+                </a>
+                <button
+                  v-if="canManage && isTerminal"
+                  type="button"
+                  class="h-7 px-2.5 rounded-md bg-[#1476ff] text-white text-[12px] font-medium inline-flex items-center gap-1"
+                  @click="emit('continue-swarm', swarm)"
+                >
+                  <GitBranch class="w-3 h-3" />
+                  <span>基于此任务继续调查</span>
+                </button>
+              </div>
+            </div>
+            <p class="text-[13px] text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
+              {{ swarm.final_result.summary }}
+            </p>
+          </div>
+
+          <!-- Per-Criterion Verification Table -->
+          <div
+            class="rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] overflow-hidden"
+          >
+            <div
+              class="px-4 py-2.5 border-b border-slate-200 dark:border-[#2a2f3c] text-[12.5px] font-semibold text-slate-800 dark:text-slate-100"
+            >
+              逐条验收标准核验结果
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-[12.5px]">
+                <thead>
+                  <tr
+                    class="border-b border-slate-200 dark:border-[#2a2f3c] text-[11.5px] text-slate-500 bg-slate-50/70 dark:bg-[#14171f]"
+                  >
+                    <th class="py-2 px-4 font-medium w-16">编号</th>
+                    <th class="py-2 px-4 font-medium">验收项</th>
+                    <th class="py-2 px-4 font-medium w-24">判定</th>
+                    <th class="py-2 px-4 font-medium">证据引用</th>
+                    <th class="py-2 px-4 font-medium">缺口说明</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 dark:divide-[#242936]">
+                  <tr
+                    v-for="item in swarm.final_result.criteria_results"
+                    :key="item.id"
+                  >
+                    <td class="py-2.5 px-4 font-mono text-slate-400 align-top">
+                      {{ item.id }}
+                    </td>
+                    <td class="py-2.5 px-4 text-slate-800 dark:text-slate-200 align-top">
+                      {{ item.title }}
+                    </td>
+                    <td class="py-2.5 px-4 align-top">
+                      <span
+                        :class="[
+                          'font-medium',
+                          criterionStatusText(item.status).cls,
+                        ]"
+                      >
+                        {{ criterionStatusText(item.status).label }}
+                      </span>
+                    </td>
+                    <td class="py-2.5 px-4 font-mono text-[11.5px] text-slate-600 dark:text-slate-300 align-top">
+                      <div v-if="item.evidence_refs.length === 0" class="text-slate-400">—</div>
+                      <ul v-else class="space-y-0.5">
+                        <li v-for="(refItem, rIdx) in item.evidence_refs" :key="rIdx">
+                          {{ refItem }}
+                        </li>
+                      </ul>
+                    </td>
+                    <td class="py-2.5 px-4 text-slate-600 dark:text-slate-300 align-top">
+                      {{ item.gap_note || '—' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Unresolved & Evidence Refs -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div
+              class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+            >
+              <div class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                未确认事项 ({{ swarm.final_result.unresolved_items.length }})
+              </div>
+              <div
+                v-if="swarm.final_result.unresolved_items.length === 0"
+                class="text-[12px] text-slate-400"
+              >
+                无待补充项。
+              </div>
+              <ul v-else class="list-disc pl-4 space-y-1 text-[12.5px] text-slate-700 dark:text-slate-300">
+                <li
+                  v-for="(u, idx) in swarm.final_result.unresolved_items"
+                  :key="idx"
+                >
+                  {{ u }}
+                </li>
+              </ul>
+            </div>
+
+            <div
+              class="p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
+            >
+              <div class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                原始证据引用 ({{ swarm.final_result.evidence_refs.length }})
+              </div>
+              <div
+                v-if="swarm.final_result.evidence_refs.length === 0"
+                class="text-[12px] text-slate-400"
+              >
+                无附加证据 URI。
+              </div>
+              <ul v-else class="space-y-1 text-[12px] font-mono text-slate-600 dark:text-slate-300 break-all">
+                <li
+                  v-for="(ev, idx) in swarm.final_result.evidence_refs"
+                  :key="idx"
+                >
+                  {{ ev }}
+                </li>
+              </ul>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+  </div>
+</template>
