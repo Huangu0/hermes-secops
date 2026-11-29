@@ -39,11 +39,19 @@ const memories = ref<OpenVikingMemoryItem[]>([]);
 const memoryVikingUri = ref('');
 const loadingMemories = ref(false);
 
-// Recall debugger
+// Recall debugger & L1/L2 progressive drill-down
 const recallQuery = ref('PowerShell 异常外联 处置手册');
 const recallProfileFilter = ref<string>('incident-triage');
 const recallHits = ref<RecallHitItem[]>([]);
 const recalling = ref(false);
+const drillLoading = ref(false);
+const drillPreview = ref<{
+  uri: string;
+  layer: 'L1_overview' | 'L2_detail';
+  title: string;
+  body: string;
+  source: string;
+} | null>(null);
 
 // Upload state
 const fileInputRef = ref<HTMLInputElement | null>(null);
@@ -212,6 +220,39 @@ async function handleRecall() {
     emit('toast', err instanceof Error ? err.message : '检索失败', 'warn');
   } finally {
     recalling.value = false;
+  }
+}
+
+async function handleInspectLayer(
+  uri: string,
+  layer: 'L1' | 'L2',
+  profile?: string
+) {
+  drillLoading.value = true;
+  try {
+    if (layer === 'L1') {
+      const res = await platformApi.overviewKbDoc({ uri, profile });
+      drillPreview.value = {
+        uri: res.uri,
+        layer: res.layer,
+        title: `L1 概览 · ${res.filename}`,
+        body: res.overview,
+        source: res.source,
+      };
+    } else {
+      const res = await platformApi.readKbDoc({ uri, profile });
+      drillPreview.value = {
+        uri: res.uri,
+        layer: res.layer,
+        title: `L2 原文 · ${res.filename}${res.truncated ? '（已截断）' : ''}`,
+        body: res.content,
+        source: res.source,
+      };
+    }
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '读取 L1/L2 内容失败', 'warn');
+  } finally {
+    drillLoading.value = false;
   }
 }
 
@@ -386,6 +427,32 @@ onMounted(() => {
                 </div>
               </div>
               <div class="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  :disabled="drillLoading"
+                  class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836]"
+                  @click="
+                    handleInspectLayer(
+                      `viking://resources/${activeKb.id}/${doc.filename}`,
+                      'L1'
+                    )
+                  "
+                >
+                  L1 概览
+                </button>
+                <button
+                  type="button"
+                  :disabled="drillLoading"
+                  class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836]"
+                  @click="
+                    handleInspectLayer(
+                      `viking://resources/${activeKb.id}/${doc.filename}`,
+                      'L2'
+                    )
+                  "
+                >
+                  L2 原文
+                </button>
                 <span class="px-2 py-0.5 rounded text-[11px] bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                   {{ doc.status === 'indexed' ? '已索引' : '解析中' }}
                 </span>
@@ -438,18 +505,64 @@ onMounted(() => {
             <div
               v-for="(hit, idx) in recallHits"
               :key="idx"
-              class="p-3 rounded-lg bg-slate-50 dark:bg-[#14171d] border border-slate-200 dark:border-[#2a2f3c] text-[12.5px] space-y-1"
+              class="p-3 rounded-lg bg-slate-50 dark:bg-[#14171d] border border-slate-200 dark:border-[#2a2f3c] text-[12.5px] space-y-1.5"
             >
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center justify-between gap-2 flex-wrap">
                 <span class="font-medium text-slate-800 dark:text-slate-100">
                   {{ hit.kb_name }} / {{ hit.filename }}
                 </span>
-                <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 font-mono text-[11px]">
-                  score {{ hit.score }}
-                </span>
+                <div class="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    :disabled="drillLoading"
+                    class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] hover:bg-white dark:hover:bg-[#1e232e]"
+                    @click="handleInspectLayer(hit.viking_uri, 'L1', recallProfileFilter || undefined)"
+                  >
+                    L1 概览
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="drillLoading"
+                    class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] hover:bg-white dark:hover:bg-[#1e232e]"
+                    @click="handleInspectLayer(hit.viking_uri, 'L2', recallProfileFilter || undefined)"
+                  >
+                    L2 原文
+                  </button>
+                  <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 font-mono text-[11px]">
+                    score {{ hit.score }}
+                  </span>
+                </div>
               </div>
+              <div class="font-mono text-[11px] text-slate-400">{{ hit.viking_uri }}</div>
               <p class="text-slate-600 dark:text-slate-300">{{ hit.snippet }}</p>
             </div>
+          </div>
+
+          <!-- Progressive L1 / L2 Preview -->
+          <div
+            v-if="drillPreview"
+            class="mt-3 rounded-lg border border-[#1476ff]/40 bg-[#1476ff]/4 dark:bg-[#14171d] p-4 space-y-2"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-[13px] font-semibold text-slate-800 dark:text-slate-100">
+                  {{ drillPreview.title }}
+                </div>
+                <div class="font-mono text-[11px] text-slate-400">
+                  {{ drillPreview.uri }} · {{ drillPreview.source }}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="p-1 text-slate-400 hover:text-slate-600"
+                @click="drillPreview = null"
+              >
+                <X class="w-4 h-4" />
+              </button>
+            </div>
+            <pre
+              class="text-[12px] leading-5 whitespace-pre-wrap break-words font-mono bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded p-3 max-h-64 overflow-y-auto text-slate-700 dark:text-slate-200"
+            >{{ drillPreview.body }}</pre>
           </div>
         </div>
       </div>

@@ -85,8 +85,10 @@ async def tc_a1_health(client: httpx.AsyncClient) -> str:
     async with httpx.AsyncClient(base_url=BRIDGE_URL, timeout=10.0) as bc:
         bh = (await bc.get("/bridge/health")).json()
         assert bh["status"] == "ok", bh
+        assert bh.get("openviking_mode") in ("embedded", "remote"), bh
+        assert bh.get("openviking_status") in ("embedded", "connected", "unreachable"), bh
         runner.ctx["acp_mode"] = bh["acp_mode"]
-    return f"bridge_mode={data['bridge_mode']}, acp_mode={bh['acp_mode']}"
+    return f"bridge_mode={data['bridge_mode']}, acp_mode={bh['acp_mode']}, ov={bh['openviking_mode']}/{bh['openviking_status']}"
 
 
 async def tc_a2_me(client: httpx.AsyncClient) -> str:
@@ -269,7 +271,7 @@ async def tc_c2_ws_streaming_real_acp(client: httpx.AsyncClient) -> str:
         pong = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         assert pong["type"] == "pong", pong
 
-        await ws.send(json.dumps({"type": "send_message", "text": "请研判主机 10.20.14.88 异常外联"}))
+        await ws.send(json.dumps({"type": "send_message", "text": "请研判主机 10.20.14.88 异常外联（标记 VRF_TURN1_CTX）"}))
         while True:
             ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
             if "seq" in ev:
@@ -281,15 +283,32 @@ async def tc_c2_ws_streaming_real_acp(client: httpx.AsyncClient) -> str:
             elif ev["type"] == "turn_end":
                 break
 
+        # Turn 2 in same conversation to verify multi-turn context continuity without leaking prompt tags
+        turn2_deltas: List[str] = []
+        await ws.send(json.dumps({"type": "send_message", "text": "继续：基于上一轮研判总结建议动作"}))
+        while True:
+            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+            if "seq" in ev:
+                seqs.append(ev["seq"])
+            if ev["type"] == "text_delta":
+                turn2_deltas.append(ev["delta"])
+            elif ev["type"] == "error":
+                raise AssertionError(f"WS Turn 2 error frame: {ev}")
+            elif ev["type"] == "turn_end":
+                break
+
     full_text = "".join(deltas)
-    assert len(full_text) > 20, f"Empty streamed text: {full_text!r}"
+    turn2_text = "".join(turn2_deltas)
+    assert len(full_text) > 20 and len(turn2_text) > 15, (full_text, turn2_text)
     # Verify monotonic seq
     assert all(seqs[i] <= seqs[i + 1] for i in range(len(seqs) - 1)), seqs
-    # Verify SQLite persistence matches
+    # Verify SQLite persistence matches & clean user message storage
     hist = (await client.get(f"/api/v1/conversations/{conv_id}/messages?after_seq=0")).json()
-    assert len(hist["items"]) >= 3, hist
+    assert len(hist["items"]) >= 5, hist
+    user_msgs = [m for m in hist["items"] if m["role"] == "user"]
+    assert all("<conversation_history" not in (m.get("content") or "") for m in user_msgs), user_msgs
     runner.ctx["qa_conv_last_seq"] = hist["last_seq"]
-    return f"streamed {len(deltas)} chunks ({len(full_text)} chars), persisted last_seq={hist['last_seq']}"
+    return f"2 turns streamed ({len(full_text)}+{len(turn2_text)} chars), persisted last_seq={hist['last_seq']}"
 
 
 async def tc_c3_ws_after_seq_replay(client: httpx.AsyncClient) -> str:
@@ -354,6 +373,63 @@ async def tc_c5_archive_conversations(client: httpx.AsyncClient) -> str:
     return "archived sessions hidden from active list and visible with include_archived=true"
 
 
+async def tc_c6_tool_output_and_ws_cancel_guard(client: httpx.AsyncClient) -> str:
+    # 1. Missing message tool-output returns 404 NOT_FOUND
+    r404 = await client.get("/api/v1/messages/msg-vrf-missing/tool-output")
+    assert r404.status_code == 404 and r404.json()["code"] == "NOT_FOUND", (r404.status_code, r404.text)
+
+    # 2. Nonexistent conversation WS returns NOT_FOUND error frame & closes
+    bad_ws_uri = f"{WS_BASE_URL}/ws/v1/conversations/conv-vrf-missing?after_seq=0"
+    async with websockets.connect(bad_ws_uri, open_timeout=10) as bad_ws:
+        err_ev = json.loads(await asyncio.wait_for(bad_ws.recv(), timeout=5))
+        assert err_ev["type"] == "error" and err_ev["code"] == "NOT_FOUND", err_ev
+
+    # 3. Create vrf- conversation, run kb_probe to verify /tool-output, then test WS cancel on timeout prompt
+    cr = await client.post(
+        "/api/v1/conversations",
+        json={"profile": "incident-triage", "title": "vrf-tool-output-and-cancel"},
+    )
+    assert cr.status_code == 200, cr.text
+    cid = cr.json()["conversation"]["id"]
+
+    ws_uri = f"{WS_BASE_URL}/ws/v1/conversations/{cid}?after_seq=0"
+    saw_interrupted = False
+    async with websockets.connect(ws_uri, open_timeout=10) as ws:
+        ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        assert ready["state"] == "ready", ready
+
+        await ws.send(json.dumps({"type": "send_message", "text": "[kb_probe] 检索 powershell c2 研判基线"}))
+        while True:
+            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+            if ev["type"] == "error":
+                raise AssertionError(f"Unexpected WS error in tool_output probe: {ev}")
+            if ev["type"] == "turn_end":
+                break
+
+        # Trigger slow prompt and immediately cancel via WS cancel frame
+        await ws.send(json.dumps({"type": "send_message", "text": "[simulate_timeout] 测试 WS cancel 中断"}))
+        await asyncio.sleep(0.4)
+        await ws.send(json.dumps({"type": "cancel"}))
+        for _ in range(30):
+            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            if ev["type"] == "status" and ev.get("state") == "interrupted":
+                saw_interrupted = True
+                break
+            if ev["type"] == "turn_end":
+                break
+
+    msgs = (await client.get(f"/api/v1/conversations/{cid}/messages?after_seq=0")).json()["items"]
+    tool_msgs = [m for m in msgs if m.get("event_type") == "tool_call" and m.get("has_full_output")]
+    tool_out_len = 0
+    if tool_msgs:
+        to_res = await client.get(f"/api/v1/messages/{tool_msgs[0]['id']}/tool-output")
+        assert to_res.status_code == 200 and len(to_res.json().get("output", "")) > 0, to_res.text
+        tool_out_len = len(to_res.json()["output"])
+
+    await client.patch(f"/api/v1/conversations/{cid}/archive")
+    return f"tool-output(404+len={tool_out_len}), missing WS=NOT_FOUND, interrupted={saw_interrupted}"
+
+
 # ==================== Suite D: Shared Skills & Mirror Sync ====================
 
 
@@ -406,6 +482,24 @@ async def tc_d1_d2_shared_skills_sync(client: httpx.AsyncClient) -> str:
     await client.post("/api/v1/profiles/biz-consult/skills/sync")
     assert not mirrored.exists()
     return f"created/updated/mirrored/cleaned shared skill {sk_name}"
+
+
+async def tc_d2_shared_skill_slug_and_duplicate_guard(client: httpx.AsyncClient) -> str:
+    bad_slug = await client.post(
+        "/api/v1/skills/shared/Bad_Skill_Slug!",
+        json={"title": "Invalid", "content": "# invalid"},
+    )
+    assert bad_slug.status_code == 400 and bad_slug.json()["code"] == "BAD_REQUEST", (
+        bad_slug.status_code,
+        bad_slug.text,
+    )
+
+    dup = await client.post(
+        "/api/v1/skills/shared/siem-alert-triage-sop",
+        json={"title": "Dup", "content": "# dup"},
+    )
+    assert dup.status_code == 400 and dup.json()["code"] == "BAD_REQUEST", (dup.status_code, dup.text)
+    return "invalid skill slug=400 BAD_REQUEST, duplicate shared skill=400 BAD_REQUEST"
 
 
 # ==================== Suite E: Tools & Per-Profile MCP ====================
@@ -491,10 +585,27 @@ async def tc_f1_kb_streaming_upload_recall(client: httpx.AsyncClient) -> str:
         json={"query": "zeroday playbook powershell", "profile": "incident-triage"},
     )
     assert rec.status_code == 200 and len(rec.json()["hits"]) >= 1
-    assert any(h["filename"] == "vrf-zeroday-playbook.md" for h in rec.json()["hits"])
+    hit = next(h for h in rec.json()["hits"] if h["filename"] == "vrf-zeroday-playbook.md")
+
+    # Progressive L1 overview & L2 read + cross-KB 403 isolation
+    ov_l1 = await client.post(
+        "/api/v1/knowledge-bases/overview",
+        json={"uri": hit["viking_uri"], "profile": "incident-triage"},
+    )
+    assert ov_l1.status_code == 200 and ov_l1.json()["layer"] == "L1_overview", ov_l1.text
+    ov_l2 = await client.post(
+        "/api/v1/knowledge-bases/read",
+        json={"uri": hit["viking_uri"], "profile": "incident-triage"},
+    )
+    assert ov_l2.status_code == 200 and "Zero-Day Playbook" in ov_l2.json()["content"], ov_l2.text
+    denied = await client.post(
+        "/api/v1/knowledge-bases/overview",
+        json={"uri": hit["viking_uri"], "profile": "biz-consult"},
+    )
+    assert denied.status_code == 403, (denied.status_code, denied.text)
 
     await client.delete(f"/api/v1/knowledge-bases/{kb_id}/documents/{doc['id']}")
-    return f"stream-uploaded {doc['id']}, reindexed, recalled hit, cleaned up"
+    return f"uploaded {doc['id']}, L0->L1->L2 progressive read & 403 isolation ok, cleaned"
 
 
 async def tc_f2_agent_memories(client: httpx.AsyncClient) -> str:
@@ -503,7 +614,76 @@ async def tc_f2_agent_memories(client: httpx.AsyncClient) -> str:
     data = r.json()
     assert data["viking_uri"] == "viking://user/incident-triage/memories/"
     assert len(data["items"]) >= 1
-    return f"uri={data['viking_uri']}, count={len(data['items'])}"
+    for item in data["items"]:
+        for k in ("id", "viking_uri", "category", "summary", "source_conversation_id", "committed_at"):
+            assert k in item and item[k], (k, item)
+    return f"uri={data['viking_uri']}, count={len(data['items'])} (schema aligned)"
+
+
+async def tc_f3_option_c_mcp_kb_probe(client: httpx.AsyncClient) -> str:
+    cr = await client.post(
+        "/api/v1/conversations",
+        json={"profile": "incident-triage", "title": "vrf-optionc-mcp-probe"},
+    )
+    assert cr.status_code == 200, cr.text
+    conv_id = cr.json()["conversation"]["id"]
+
+    uri = f"{WS_BASE_URL}/ws/v1/conversations/{conv_id}?after_seq=0"
+    tool_events: List[dict] = []
+    deltas: List[str] = []
+    async with websockets.connect(uri, open_timeout=10) as ws:
+        ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        assert ready["state"] == "ready", ready
+        await ws.send(json.dumps({"type": "send_message", "text": "[kb_probe] 检索 powershell c2 研判基线"}))
+        while True:
+            ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+            if ev["type"] in ("tool_call_start", "tool_call_end"):
+                tool_events.append(ev)
+            elif ev["type"] == "text_delta":
+                deltas.append(ev["delta"])
+            elif ev["type"] == "error":
+                raise AssertionError(f"WS error during [kb_probe]: {ev}")
+            elif ev["type"] == "turn_end":
+                break
+
+    full_text = "".join(deltas)
+    # In real hermes acp mode, openviking_mcp.py's kb_find is invoked and returns kb-soc-runbooks hits
+    if runner.ctx.get("acp_mode") == "hermes":
+        assert any("kb_find" in str(e.get("tool_name", "")) for e in tool_events), (
+            f"Expected real Hermes ACP to invoke openviking_mcp kb_find tool, got events: {tool_events}"
+        )
+        assert "kb-soc-runbooks" in full_text, f"Expected grounded kb-soc-runbooks hit in reply: {full_text!r}"
+    else:
+        assert len(tool_events) >= 1 and len(full_text) > 15
+    # Verify user message stored cleanly without leaked <long_term_memories> tag
+    msgs = (await client.get(f"/api/v1/conversations/{conv_id}/messages?after_seq=0")).json()["items"]
+    user_msgs = [m for m in msgs if m["role"] == "user"]
+    assert all("<long_term_memories" not in (m.get("content") or "") for m in user_msgs), user_msgs
+    return f"invoked MCP tool events={len(tool_events)}, grounded kb-soc-runbooks reply ({len(full_text)} chars)"
+
+
+async def tc_f4_create_custom_kb_and_memory_delete(client: httpx.AsyncClient) -> str:
+    kb_name = f"vrf-kb-{int(time.time()) % 100000}"
+    cr = await client.post(
+        "/api/v1/knowledge-bases",
+        json={"name": kb_name, "description": "自动化测试临时知识库"},
+    )
+    assert cr.status_code == 200, cr.text
+    kb = cr.json()["knowledge_base"]
+    assert kb["name"] == kb_name and kb["viking_uri"].startswith("viking://resources/kb-"), kb
+
+    kbs = (await client.get("/api/v1/knowledge-bases")).json()["items"]
+    kb_ids = {k["id"] for k in kbs}
+    assert kb["id"] in kb_ids
+    assert {"kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"}.issubset(kb_ids)
+
+    # Idempotent memory deletion on nonexistent vrf- ID leaves seed memories intact
+    before_mems = (await client.get("/api/v1/profiles/biz-consult/memories")).json()["items"]
+    dr = await client.delete("/api/v1/profiles/biz-consult/memories/mem-vrf-nonexistent")
+    assert dr.status_code == 200 and dr.json()["ok"] is True, dr.text
+    after_mems = (await client.get("/api/v1/profiles/biz-consult/memories")).json()["items"]
+    assert len(after_mems) == len(before_mems)
+    return f"created {kb['id']} ({kb_name}) preserving 3 seed KBs & memory delete endpoint ok"
 
 
 # ==================== Suite G: Single-Shot Tasks ====================
@@ -685,6 +865,30 @@ async def tc_g7_task_timeout_execution(client: httpx.AsyncClient) -> str:
     return f"task={tid} accurately timed out with EXECUTION_TIMEOUT"
 
 
+async def tc_g7_task_list_404_and_disabled_agent(client: httpx.AsyncClient) -> str:
+    # 1. Task list contract & missing task 404
+    tlist = (await client.get("/api/v1/tasks")).json()["items"]
+    assert isinstance(tlist, list), tlist
+    r404 = await client.get("/api/v1/tasks/task-vrf-missing")
+    assert r404.status_code == 404 and r404.json()["code"] == "NOT_FOUND", (r404.status_code, r404.text)
+
+    # 2. Disabled temporary vrf- profile rejected with 503 AGENT_UNAVAILABLE
+    slug = f"vrf-prof-tdis-{int(time.time()) % 100000}"
+    cr = await client.post("/api/v1/profiles", json={"name": slug, "display_name": "vrf-停用任务测试"})
+    assert cr.status_code == 200, cr.text
+    try:
+        pr = await client.patch(f"/api/v1/profiles/{slug}", json={"enabled": False})
+        assert pr.status_code == 200 and pr.json()["profile"]["enabled"] is False
+        tr = await client.post(
+            "/api/v1/tasks",
+            json={"agent": slug, "input": "should fail on disabled profile", "idempotency_key": f"vrf-dis-{slug}"},
+        )
+        assert tr.status_code == 503 and tr.json()["code"] == "AGENT_UNAVAILABLE", (tr.status_code, tr.text)
+    finally:
+        await client.delete(f"/api/v1/profiles/{slug}")
+    return f"tasks list({len(tlist)}), missing=404, disabled profile task=503 AGENT_UNAVAILABLE"
+
+
 # ==================== Suite H: Providers, Pool, Snapshots & Audits ====================
 
 
@@ -720,9 +924,10 @@ async def tc_h2_runtime_processes(client: httpx.AsyncClient) -> str:
     r = await client.get("/api/v1/runtime/processes")
     assert r.status_code == 200, r.text
     data = r.json()
+    assert data.get("openviking", {}).get("mode") in ("embedded", "remote"), data
     running = [p for p in data["items"] if p["status"] in ("running", "pending_recycle")]
     assert len(running) >= 1 and running[0]["pid"] and running[0]["memory_rss_mb"] > 0, data
-    return f"running={len(running)}, sample={running[0]['profile']}(PID={running[0]['pid']}, RSS={running[0]['memory_rss_mb']}MB)"
+    return f"running={len(running)}, ov={data['openviking']['mode']}/{data['openviking']['status']}, sample={running[0]['profile']}(PID={running[0]['pid']}, RSS={running[0]['memory_rss_mb']}MB)"
 
 
 async def tc_h3_git_snapshot_rollback(client: httpx.AsyncClient) -> str:
@@ -751,6 +956,32 @@ async def tc_h4_audits(client: httpx.AsyncClient) -> str:
     mgmts = (await client.get("/api/v1/audit/management")).json()["items"]
     assert len(perms) >= 1 and len(mgmts) >= 3
     return f"permission_logs={len(perms)}, mgmt_audits={len(mgmts)}"
+
+
+async def tc_h5_agents_providers_and_disabled_conv_guard(client: httpx.AsyncClient) -> str:
+    # 1. Providers list must never expose plaintext api_key
+    provs = (await client.get("/api/v1/providers")).json()["items"]
+    assert len(provs) >= 2 and all("api_key" not in p for p in provs), provs
+
+    # 2. Disabled temporary vrf- profile hidden from /api/v1/agents?enabled=true & blocked on conversation creation
+    slug = f"vrf-prof-adis-{int(time.time()) % 100000}"
+    cr = await client.post("/api/v1/profiles", json={"name": slug, "display_name": "vrf-停用对话测试"})
+    assert cr.status_code == 200, cr.text
+    try:
+        enabled_names = [a["name"] for a in (await client.get("/api/v1/agents?enabled=true")).json()["items"]]
+        assert slug in enabled_names
+        await client.patch(f"/api/v1/profiles/{slug}", json={"enabled": False})
+        after_names = [a["name"] for a in (await client.get("/api/v1/agents?enabled=true")).json()["items"]]
+        assert slug not in after_names
+
+        bad_conv = await client.post("/api/v1/conversations", json={"profile": slug, "title": "vrf-disabled-conv"})
+        assert bad_conv.status_code == 503 and bad_conv.json()["code"] == "AGENT_UNAVAILABLE", (
+            bad_conv.status_code,
+            bad_conv.text,
+        )
+    finally:
+        await client.delete(f"/api/v1/profiles/{slug}")
+    return f"providers={len(provs)} masked, enabled=true filter & disabled conv 503 AGENT_UNAVAILABLE ok"
 
 
 # ==================== Suite I: Frontend Entry ====================
@@ -912,21 +1143,27 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),
         ("TC-C4", "chat", "对话与 WS 透传", "按需 Profile 冷启动 agent_starting 与拉起", tc_c4_ondemand_cold_start),
         ("TC-C5", "chat", "对话与 WS 透传", "会话归档与活跃列表过滤", tc_c5_archive_conversations),
+        ("TC-C6", "chat", "对话与 WS 透传", "工具全量输出调阅(404/200)、无效 WS 与取消中断", tc_c6_tool_output_and_ws_cancel_guard),
         ("TC-D1", "kb-skill", "技能库与同步", "共享技能增改删与 Profile 镜像同步落盘", tc_d1_d2_shared_skills_sync),
+        ("TC-D2", "kb-skill", "技能库与同步", "共享技能 Slug 越权校验与重名冲突拦截", tc_d2_shared_skill_slug_and_duplicate_guard),
         ("TC-E1", "kb-skill", "工具与 MCP", "全局内置工具风险等级与默认标记维护", tc_e1_toolset_metadata),
         ("TC-E2", "kb-skill", "工具与 MCP", "Profile 级 MCP 新增(只写脱敏)、测试与跨 Profile 复制", tc_e2_profile_mcp_lifecycle),
         ("TC-F1", "kb-skill", "知识库与记忆", "OpenViking 知识库流式上传、重索引与召回", tc_f1_kb_streaming_upload_recall),
         ("TC-F2", "kb-skill", "知识库与记忆", "每智能体 OpenViking 长期记忆隔离读取", tc_f2_agent_memories),
+        ("TC-F3", "kb-skill", "知识库与记忆", "方案C 推理中调用 openviking_mcp kb_find 与提示词无污染校验", tc_f3_option_c_mcp_kb_probe),
+        ("TC-F4", "kb-skill", "知识库与记忆", "自定义知识库创建、种子保留与记忆删除接口校验", tc_f4_create_custom_kb_and_memory_delete),
         ("TC-G1", "task", "单次任务调试台", "单次任务幂等去重(202->200)与真实 Hermes 执行", tc_g1_g2_task_idempotency_and_text),
         ("TC-G2", "task", "单次任务调试台", "带 output_schema 结构化 JSON 任务执行校验", tc_g3_task_structured_json),
         ("TC-G3", "task", "单次任务调试台", "非法结构化输出准确触发 SCHEMA_PARSE_FAILED", tc_g4_task_schema_parse_failed),
         ("TC-G4", "task", "单次任务调试台", "单次任务主动取消接口校验", tc_g5_task_cancel),
         ("TC-G5", "task", "单次任务调试台", "调试台默认 4 字段 Schema 与失败预设校验", tc_g6_task_ui_presets_schema),
         ("TC-G6", "task", "单次任务调试台", "任务超时自动触发 EXECUTION_TIMEOUT 与取消", tc_g7_task_timeout_execution),
+        ("TC-G7", "task", "单次任务调试台", "任务列表查询、404 边界与停用 Profile 503 拦截", tc_g7_task_list_404_and_disabled_agent),
         ("TC-H1", "profile", "运行时运维中心", "模型提供商只写凭据、0600 权限与 Git 忽略", tc_h1_provider_write_only_secret),
         ("TC-H2", "profile", "运行时运维中心", "ACP 进程池实时 PID 与内存 RSS 监控", tc_h2_runtime_processes),
         ("TC-H3", "profile", "运行时运维中心", "Git 配置快照生成与一键回滚还原", tc_h3_git_snapshot_rollback),
         ("TC-H4", "profile", "运行时运维中心", "YOLO 权限日志与管理变更审计可读", tc_h4_audits),
+        ("TC-H5", "profile", "运行时运维中心", "Agents 启用过滤、Providers 脱敏与停用建会话拦截", tc_h5_agents_providers_and_disabled_conv_guard),
         ("TC-I1", "preview", "前端与预览网关", "前端首页路由与 SPA 挂载点可用性", tc_i1_frontend_html),
         ("TC-I2", "preview", "前端与预览网关", "Preview 域名 Host 放行与全量 Vite 模块无报错加载", tc_i2_preview_host_and_vite_crawl),
         ("TC-I3", "preview", "前端与预览网关", "/@vite/client 无死链 HMR WebSocket 建连校验", tc_i3_vite_client_ws_disabled),

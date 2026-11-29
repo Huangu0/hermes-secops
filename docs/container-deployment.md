@@ -57,10 +57,18 @@ cp .env.docker.example .env.docker
 | `OPENAI_API_KEY` | 空 | 上游模型网关凭据（生产配置真实 Key） |
 | `ENABLE_FAKE_LLM` | `true` | ARM 开发/离线联调设为 `true`；生产对接真实网关建议设为 `false` |
 | `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:latest` | 国内环境可改为 `openviking-cn-beijing.cr.volces.com/volcengine/openviking:latest` |
+| `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
+| `OPENVIKING_API_KEY` | 空 | OpenViking 服务端可选鉴权 Key（通过 `X-API-Key` 透传） |
+
+> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `storage`、`embedding.dense` 与 `vlm` 端点）。`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`：`hermes --yolo acp` 会按需调用 `kb_find`（L0）/`kb_overview`（L1）/`kb_read`（L2）并严格受限于当前 Profile 的 `bound_kb_ids`。
 
 ### 3.2 构建与启动
 
 ```bash
+# 推荐：使用 Makefile 自动识别当前架构（可通过 ARCH=amd64|arm64 显式指定）
+make up
+
+# 或显式执行 docker compose：
 # ARM64 开发环境
 docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d --build
 
@@ -71,32 +79,30 @@ docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build
 ### 3.3 启动后验证与健康检查
 
 ```bash
-# 查看三容器健康状态（均应为 healthy）
-docker compose -f docker-compose.arm64.yml ps
+# 一键全链路容器健康探测（3000 + 1933 + agent-runtime 内网 19000）
+make ps
+make docker-health
 
-# 1. 平台前后端（secops）
+# 或手动分步检查：
 curl -sf http://127.0.0.1:3000/api/health
-
-# 2. OpenViking（openviking）
 curl -sf http://127.0.0.1:1933/health
-
-# 3. 桥接层与 Hermes ACP 状态（agent-runtime 仅内网监听）
 docker exec agent-runtime curl -sf http://127.0.0.1:19000/bridge/health
 ```
 
 ### 3.4 常用运维命令
 
 ```bash
-# 查看指定容器日志
-docker logs -f secops
-docker logs -f agent-runtime
-docker logs -f openviking
+# 查看容器日志（默认全部；指定单个容器可传 SERVICE）
+make logs SERVICE=agent-runtime
 
 # 仅重建并平滑更新应用容器（保留 OpenViking 与 Bridge 数据卷）
-docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build secops agent-runtime
+make restart
+
+# 进入容器排障终端
+make shell SHELL_SERVICE=agent-runtime
 
 # 停止服务（保留数据卷）
-docker compose -f docker-compose.amd64.yml down
+make down
 ```
 
 ---

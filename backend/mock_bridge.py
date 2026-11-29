@@ -1262,17 +1262,52 @@ class MockBridgeStore:
                     {
                         "kb_id": kb["id"],
                         "kb_name": kb["name"],
-                        "viking_uri": kb["viking_uri"],
+                        "viking_uri": f"viking://resources/{kb['id']}/{doc['filename']}",
                         "filename": doc["filename"],
                         "score": round(base_score, 2),
+                        "abstract": f"{doc['filename']}: {kb['description']}",
                         "snippet": (
-                            f"【OpenViking 命中 · {doc['filename']}】针对「{query}」的检索片段："
+                            f"【OpenViking L0 · {doc['filename']}】针对「{query}」的检索片段："
                             f"建议优先核查关联资产画像与 24h 安全日志，按最小权限输出只读研判结论与建议动作。"
                         ),
                     }
                 )
         hits.sort(key=lambda x: x["score"], reverse=True)
         return hits[:5]
+
+    def overview_kb(self, uri: str, profile_name: Optional[str] = None) -> Dict[str, Any]:
+        parts = uri.replace("viking://resources/", "").strip("/").split("/")
+        kb_id = parts[0] if parts else ""
+        fname = parts[-1] if len(parts) > 1 else ""
+        if profile_name and profile_name in self.profiles:
+            if kb_id not in self.profiles[profile_name]["bound_kb_ids"]:
+                raise_api_error(403, ErrorCode.FORBIDDEN, f"越权拦截：Profile [{profile_name}] 未绑定知识库 [{kb_id}]")
+        kb = next((k for k in self.knowledge_bases if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"知识库 [{kb_id}] 不存在")
+        doc = next((d for d in kb["documents"] if d["filename"] == fname), None) or (kb["documents"][0] if kb["documents"] else None)
+        if not doc:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"文档 [{fname}] 不存在")
+        return {
+            "uri": f"viking://resources/{kb_id}/{doc['filename']}",
+            "kb_id": kb_id,
+            "filename": doc["filename"],
+            "layer": "L1_overview",
+            "overview": f"# L1 概览 · {doc['filename']}\n\n所属知识库：{kb['name']}\n简介：{kb['description']}\n切片数：{doc['chunks']}",
+            "source": "mock",
+        }
+
+    def read_kb(self, uri: str, profile_name: Optional[str] = None) -> Dict[str, Any]:
+        ov = self.overview_kb(uri, profile_name)
+        return {
+            "uri": ov["uri"],
+            "kb_id": ov["kb_id"],
+            "filename": ov["filename"],
+            "layer": "L2_detail",
+            "content": f"{ov['overview']}\n\n## L2 原文正文\n依据 {ov['filename']} 标准作业规范执行只读取证核查，禁止在对话推理态执行写操作。",
+            "truncated": False,
+            "source": "mock",
+        }
 
     # ==================== Providers & Batch Apply (Write-Only Secrets) ====================
 

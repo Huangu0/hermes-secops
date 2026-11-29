@@ -38,32 +38,69 @@ SEED_KBS = ["kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"]
 DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "preview",
-        ["server.ts", "vite.config.ts", "index.html", "src/main.ts", "src/App.vue", "src/api/"],
+        [
+            "server.ts",
+            "vite.config.ts",
+            "index.html",
+            "src/main.ts",
+            "src/App.vue",
+            "src/types.ts",
+            "src/env.d.ts",
+            "src/index.css",
+            "src/api/",
+            "src/components/RichText.vue",
+        ],
         ["L0", "L1", "L3"],
     ),
     (
         "auth",
-        ["backend/main.py", "backend/auth.py", "backend/errors.py", "backend/config.py"],
+        [
+            "backend/main.py",
+            "backend/errors.py",
+            "backend/config.py",
+            "backend/platform_deps.py",
+            "backend/remote_bridge.py",
+            "backend/mock_bridge.py",
+            "bridge/main.py",
+        ],
         ["L1", "L3"],
     ),
     (
         "profile",
         [
+            "backend/main.py",
+            "backend/mock_bridge.py",
+            "bridge/main.py",
             "bridge/process_pool.py",
             "bridge/storage.py",
+            "bridge/config.py",
             "src/components/AgentsView.vue",
-            "src/components/OpsCenterView.vue",
+            "src/components/ModelsConfig.vue",
         ],
         ["L0", "L1", "L3", "L4"],
     ),
     (
         "chat",
-        ["bridge/main.py", "bridge/acp_client.py", "src/components/ChatWorkspace.vue"],
+        [
+            "backend/main.py",
+            "backend/mock_bridge.py",
+            "bridge/main.py",
+            "bridge/acp_client.py",
+            "bridge/storage.py",
+            "bridge/openviking_client.py",
+            "bridge/openviking_mcp.py",
+            "src/components/ChatWorkspace.vue",
+            "src/components/PlanExportModal.vue",
+            "src/services/googleDrive.ts",
+            "src/data/integrationPlanV12.ts",
+        ],
         ["L0", "L1", "L3", "L4"],
     ),
     (
         "task",
         [
+            "backend/main.py",
+            "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/fake_openai_server.py",
             "bridge/fake_acp_server.py",
@@ -74,12 +111,31 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "kb-skill",
         [
+            "backend/main.py",
+            "backend/mock_bridge.py",
+            "bridge/main.py",
             "bridge/storage.py",
-            "src/components/KnowledgeView.vue",
+            "bridge/openviking_client.py",
+            "bridge/openviking_mcp.py",
+            "src/components/KnowledgeMemory.vue",
             "src/components/SkillsLibrary.vue",
-            "src/components/ToolsView.vue",
+            "src/components/ToolsMcpView.vue",
         ],
-        ["L0", "L1"],
+        ["L0", "L1", "L4"],
+    ),
+    (
+        "deploy",
+        [
+            "Makefile",
+            "docker-compose.amd64.yml",
+            "docker-compose.arm64.yml",
+            "docker/",
+            ".env.example",
+            ".env.docker.example",
+            ".dockerignore",
+            "scripts/fetch_slim_hermes.sh",
+        ],
+        ["L3", "L4"],
     ),
 ]
 
@@ -186,9 +242,10 @@ def cmd_doctor() -> int:
     if symlinks != 0:
         failures.append(f".pydeps contains {symlinks} symlink(s)")
 
-    # 4. Check ACP process pool via Platform Backend
+    # 4. Check ACP process pool & OpenViking status via Platform Backend
     proc_code, proc_payload = _http_json(f"{BASE_URL}/api/v1/runtime/processes")
     running_procs = []
+    ov_health: Dict[str, Any] = {}
     if proc_code == 200 and isinstance(proc_payload, dict):
         running_procs = [
             {
@@ -200,10 +257,19 @@ def cmd_doctor() -> int:
             for p in proc_payload.get("items", [])
             if p.get("status") in ("running", "pending_recycle")
         ]
+        ov_health = proc_payload.get("openviking") or {}
     pool_ok = proc_code == 200 and len(running_procs) >= 1
+    ov_ok = ov_health.get("mode") in ("embedded", "remote") and ov_health.get("status") in (
+        "embedded",
+        "connected",
+        "unreachable",
+    )
     checks["acp_pool"] = {"ok": pool_ok, "running": running_procs}
+    checks["openviking"] = {"ok": ov_ok, **ov_health}
     if not pool_ok:
         failures.append("no active ACP resident process detected via /api/v1/runtime/processes")
+    if not ov_ok:
+        failures.append(f"invalid openviking runtime status in /api/v1/runtime/processes: {ov_health}")
 
     ok_all = len(failures) == 0
     report = {
@@ -220,6 +286,7 @@ def cmd_doctor() -> int:
         print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
     print(f"  - hermes_venv: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
     print(f"  - pydeps_symlinks: {symlinks}")
+    print(f"  - openviking: {ov_health.get('mode', '?')}/{ov_health.get('status', '?')}")
     print(f"  - running_acp: {len(running_procs)} {running_procs}")
     if failures:
         for f in failures:
@@ -330,11 +397,14 @@ def cmd_run(layer: str, group: str) -> int:
 
 
 def cmd_cleanup() -> int:
+    import shutil
+
     removed: Dict[str, int] = {
         "profiles": 0,
         "conversations": 0,
         "tasks": 0,
         "shared_skills": 0,
+        "kbs": 0,
         "kb_docs": 0,
     }
 
@@ -343,8 +413,6 @@ def cmd_cleanup() -> int:
     if profiles_dir.exists():
         for d in profiles_dir.iterdir():
             if d.is_dir() and d.name.startswith("vrf-"):
-                import shutil
-
                 shutil.rmtree(d, ignore_errors=True)
                 removed["profiles"] += 1
 
@@ -376,24 +444,35 @@ def cmd_cleanup() -> int:
             cur.execute("DELETE FROM tasks WHERE idempotency_key LIKE 'vrf-%'")
             removed["tasks"] = cur.rowcount
 
-            # Scrub any vrf- documents from kv_state knowledge_bases JSON (never delete the row!)
+            # Scrub any vrf- custom KBs & documents from kv_state knowledge_bases JSON (never delete the row!)
             row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()
             if row:
                 kbs = json.loads(row[0])
                 changed = False
+                kept_kbs = []
                 for kb in kbs:
+                    kb_id = str(kb.get("id", ""))
+                    kb_name = str(kb.get("name", ""))
+                    if kb_id not in SEED_KBS and kb_name.startswith("vrf-"):
+                        removed["kbs"] += 1
+                        changed = True
+                        kb_res_dir = BRIDGE_DATA_DIR / "openviking" / "resources" / kb_id
+                        if kb_res_dir.exists():
+                            shutil.rmtree(kb_res_dir, ignore_errors=True)
+                        continue
                     docs = kb.get("documents") or []
                     kept = [d for d in docs if not str(d.get("filename", "")).startswith("vrf-")]
                     if len(kept) != len(docs):
                         removed["kb_docs"] += len(docs) - len(kept)
                         kb["documents"] = kept
                         changed = True
+                    kept_kbs.append(kb)
                 if changed:
                     cur.execute(
                         "UPDATE kv_state SET value = ? WHERE key = 'knowledge_bases'",
-                        (json.dumps(kbs, ensure_ascii=False),),
+                        (json.dumps(kept_kbs, ensure_ascii=False),),
                     )
-                kb_ids = {k.get("id") for k in kbs}
+                kb_ids = {k.get("id") for k in kept_kbs}
                 seed_check["kbs_ok"] = set(SEED_KBS).issubset(kb_ids)
             conn.commit()
         finally:
@@ -449,7 +528,7 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
     unmapped_code_files: List[str] = []
 
     for f in sorted(changed_files):
-        if f.startswith((".verification/", "docs/", "artifacts/", "tests/", "scripts/")):
+        if f.startswith((".verification/", "docs/", "artifacts/", "tests/", "scripts/verify.py", "scripts/debug_stage2.sh")) or f.endswith("__init__.py"):
             continue
         matched = False
         for domain, prefixes, layers in DOMAIN_RULES:
@@ -457,10 +536,15 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
                 affected_domains.add(domain)
                 recommended_layers.update(layers)
                 matched = True
-        if not matched and f.endswith((".ts", ".tsx", ".vue", ".py")):
+        if not matched and (
+            f == "Makefile"
+            or f.endswith((".ts", ".tsx", ".vue", ".py", ".sh", ".yml", ".yaml", ".mk"))
+            or f.startswith(("docker/", ".env"))
+        ):
             unmapped_code_files.append(f)
 
     domains_list = sorted(affected_domains)
+    l1_domains = [d for d in domains_list if d != "deploy"]
     layers_list = [l for l in ("L0", "L3", "L4", "L1") if l in recommended_layers]
     suggested_cmds: List[str] = []
     if "L0" in layers_list:
@@ -469,8 +553,8 @@ def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
         suggested_cmds.append("python3 scripts/verify.py doctor")
     if "L4" in layers_list:
         suggested_cmds.append("python3 scripts/verify.py run --layer L4")
-    if "L1" in layers_list:
-        grp = f" --group {','.join(domains_list)}" if domains_list else ""
+    if "L1" in layers_list and l1_domains:
+        grp = f" --group {','.join(l1_domains)}"
         suggested_cmds.append(f"python3 scripts/verify.py run --layer L1{grp}")
 
     plan = {

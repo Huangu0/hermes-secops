@@ -30,6 +30,10 @@
          openviking (:1933 知识库 / 长期记忆 / 共享技能)
 ```
 
+![Hermes SecOps Studio 整体架构图](docs/images/hermes-secops-architecture.jpg)
+
+![方案 C 渐进式推理与记忆闭环流程图](docs/images/option-c-workflow.jpg)
+
 ```text
 .
 ├── src/                      # Vue 3.5 + TinyRobot + Tailwind CSS 前端
@@ -53,12 +57,12 @@
 ### 方式一：容器化部署（推荐，支持 ARM64 开发 / AMD64 部署）
 
 ```bash
+# 一键按宿主机架构启动（自动识别 arm64 / amd64，也可显式传 ARCH=amd64）
+make setup-env && make up
+
+# 或手动指定 Compose 文件：
 cp .env.docker.example .env.docker
-
-# ARM64 开发环境
 docker compose --env-file .env.docker -f docker-compose.arm64.yml up -d --build
-
-# AMD64 部署环境
 docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build
 ```
 
@@ -67,30 +71,28 @@ docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build
 ### 方式二：本地无容器开发运行
 
 ```bash
-# 1. 拉取并精简真实 hermes-agent 到 /tmp（不污染工作区）
-bash scripts/fetch_slim_hermes.sh
-
-# 2. 安装前端依赖并启动统一开发服务（自动拉起后端、Bridge 与本地 Fake LLM）
-npm install
-npm run dev
+make setup        # 一键初始化 .env、npm 依赖、/tmp 精简 hermes-agent 与 .pydeps 校验
+make dev          # 启动统一开发服务（3000 前端 + 18080 后端 + 19000 Bridge + 18999 Fake LLM）
+# make dev-ov     # 或直连已启动的 OpenViking 容器（1933）
+# make dev-stage2 # 或无前端精简后端联调栈
 ```
 
-访问 `http://127.0.0.1:3000`。
+访问 `http://127.0.0.1:3000`。运行 `make help` 查看全部开发、构建、调试与运维快捷指令。
 
 ---
 
 ## 验证工程（风险驱动分层测试）
 
-项目内置统一验证 CLI `scripts/verify.py`，所有脱敏证据落盘至 `artifacts/verify/latest/`：
+项目内置统一验证 CLI `scripts/verify.py`（已封装至 `Makefile`），所有脱敏证据落盘至 `artifacts/verify/latest/`：
 
 ```bash
-python3 scripts/verify.py doctor                         # L3 运行时健康检查
-python3 scripts/verify.py check-diff                     # L5 改动映射受影响域与推荐层
-python3 scripts/verify.py run --layer L0                 # L0 类型检查与前端构建
-python3 scripts/verify.py run --layer L4                 # L4-lite 高风险状态机与边界单测
-python3 scripts/verify.py run --layer L1 --group chat    # L1 按域局部回归（不传 --group 跑全量 34 用例）
-python3 scripts/verify.py run --layer all                # 全层完整验证
-python3 scripts/verify.py cleanup                        # 清理 vrf-* 临时数据并校验 seed 基线
+make doctor                             # L3 运行时健康检查（含 OpenViking 状态）
+make check-diff                         # L5 改动映射受影响域与推荐层（7 大域）
+make test-l0                            # L0 类型检查与前端构建
+make test-l4                            # L4-lite 高风险状态机与边界单测（11 项）
+make test-e2e GROUP=chat                # L1 按域局部回归（不传 GROUP 跑全量 40 用例）
+make verify                             # 全层完整验证并自动清理 vrf-* 残留
+make cleanup                            # 清理 vrf-* 临时数据并校验 seed 基线
 ```
 
 ---
@@ -99,6 +101,6 @@ python3 scripts/verify.py cleanup                        # 清理 vrf-* 临时�
 
 - **项目工程规范**：[AGENTS.md](AGENTS.md)
 - **容器化与本地部署文档**：[docs/container-deployment.md](docs/container-deployment.md)
-- **验证工程地图与指南**：[.verification/features.md](.verification/features.md) / [.verification/README.md](.verification/README.md)
+- **验证工程地图、技能与指南**：[.verification/features.md](.verification/features.md) / [.verification/SKILL.md](.verification/SKILL.md) / [.verification/README.md](.verification/README.md)
 - **架构设计方案 v1.2**：[docs/security-ops-agent-integration-plan-v1.2.md](docs/security-ops-agent-integration-plan-v1.2.md)
 - **端到端测试报告**：[docs/test-report-v1.2.md](docs/test-report-v1.2.md)

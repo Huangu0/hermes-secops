@@ -125,6 +125,11 @@ class RecallBody(BaseModel):
     profile: Optional[str] = None
 
 
+class KbUriBody(BaseModel):
+    uri: str
+    profile: Optional[str] = None
+
+
 class ApplyProviderBody(BaseModel):
     provider_id: str
     api_key: str = ""
@@ -637,6 +642,28 @@ async def recall_kb(
     return {"hits": mock_bridge.recall_kb(body.query, body.profile)}
 
 
+@app.post("/api/v1/knowledge-bases/overview")
+async def overview_kb(
+    request: Request,
+    body: KbUriBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/knowledge-bases/overview", user)
+    return mock_bridge.overview_kb(body.uri, body.profile)
+
+
+@app.post("/api/v1/knowledge-bases/read")
+async def read_kb(
+    request: Request,
+    body: KbUriBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/knowledge-bases/read", user)
+    return mock_bridge.read_kb(body.uri, body.profile)
+
+
 @app.get("/api/v1/profiles/{name}/memories")
 async def list_profile_memories(
     request: Request, name: str, user: CurrentUser = Depends(get_current_user)
@@ -760,6 +787,7 @@ async def list_runtime_processes(
         "max_processes": mock_bridge.max_processes,
         "idle_timeout_min": mock_bridge.idle_timeout_min,
         "hermes_version": "0.23.1",
+        "openviking": {"mode": "mock", "status": "mock", "url": "in-memory-mock"},
         "items": items,
     }
 

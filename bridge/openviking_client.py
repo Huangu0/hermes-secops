@@ -1,0 +1,661 @@
+"""
+OpenViking HTTP Client & Progressive L0/L1/L2 Knowledge Adapter (v1.2 — Option C).
+
+Supports two operating modes seamlessly:
+1. Remote Container Mode (`OPENVIKING_URL=http://openviking:1933`):
+   - Talks to OpenViking REST API (`/health`, `/api/v1/resources`, `/api/v1/fs/*`,
+     `/api/v1/content/*`, `/api/v1/search/find`, `/api/v1/skills`, `/api/v1/sessions`).
+   - Enforces per-Profile isolation (`bound_kb_ids` URI scoping and `X-OpenViking-User=<profile>`).
+   - Mirrors metadata/documents locally in `BridgeStorage` as an operational cache/fallback.
+2. Embedded Local Mode (`OPENVIKING_URL` empty — zero-container AI Studio / local dev):
+   - Uses `BridgeStorage` (`bridge.db` + `$BRIDGE_DATA_DIR/openviking/`) directly with real
+     L0 abstract, L1 overview, and L2 document read operations so Option C progressive retrieval
+     behaves identically in both local and containerized deployments.
+"""
+
+import asyncio
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from backend.errors import ErrorCode, raise_api_error
+from bridge.config import bridge_settings
+from bridge.storage import storage, validate_slug
+
+logger = logging.getLogger("bridge.openviking_client")
+
+_URI_KB_RE = re.compile(r"^viking://resources/([a-z0-9][a-z0-9_-]*)(?:/(.*))?$")
+
+
+def extract_kb_id_from_uri(uri: str) -> Optional[str]:
+    m = _URI_KB_RE.match((uri or "").strip())
+    return m.group(1) if m else None
+
+
+def _build_l0_abstract(filename: str, text: str) -> str:
+    lines = [ln.strip().lstrip("#").strip() for ln in text.splitlines() if ln.strip()]
+    snippet = " ".join(lines[:3]) if lines else filename
+    return f"{filename}: {snippet}"[:220]
+
+
+def _build_l1_overview(filename: str, text: str) -> str:
+    headings = [ln.strip() for ln in text.splitlines() if ln.lstrip().startswith("#")]
+    preview = "\n".join(text.splitlines()[:30])
+    parts = [f"# L1 概览 · {filename}"]
+    if headings:
+        parts.append("## 目录结构\n" + "\n".join(f"- {h.lstrip('#').strip()}" for h in headings[:20]))
+    if preview.strip():
+        parts.append("## 核心摘要片段\n" + preview[:1600])
+    return "\n\n".join(parts)[:2400]
+
+
+class OpenVikingClient:
+    def __init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+        self._bootstrapped_remote = False
+
+    @property
+    def is_remote(self) -> bool:
+        return bool(bridge_settings.openviking_url)
+
+    def _headers(self, profile: Optional[str] = None) -> Dict[str, str]:
+        headers: Dict[str, str] = {
+            "X-OpenViking-Account": bridge_settings.openviking_account,
+        }
+        if profile:
+            headers["X-OpenViking-User"] = profile
+        if bridge_settings.openviking_api_key:
+            headers["X-API-Key"] = bridge_settings.openviking_api_key
+        return headers
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                base_url=bridge_settings.openviking_url,
+                timeout=20.0,
+            )
+        return self._client
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    # ==================== Health & Bootstrap ====================
+
+    async def health(self) -> Dict[str, Any]:
+        if not self.is_remote:
+            return {
+                "mode": "embedded",
+                "status": "embedded",
+                "url": "embedded",
+            }
+        client = self._http()
+        last_err = "health check failed"
+        for path in ("/health", "/ready"):
+            try:
+                res = await client.get(path, headers=self._headers(), timeout=3.0)
+                if res.status_code < 400:
+                    return {
+                        "mode": "remote",
+                        "status": "connected",
+                        "url": bridge_settings.openviking_url,
+                    }
+                last_err = f"HTTP {res.status_code} on {path}"
+            except Exception as exc:
+                last_err = str(exc)
+        return {
+            "mode": "remote",
+            "status": "unreachable",
+            "url": bridge_settings.openviking_url,
+            "error": last_err,
+        }
+
+    async def ensure_remote_bootstrap(self) -> None:
+        """Idempotently push seed KBs & shared skills into a fresh OpenViking container."""
+        if not self.is_remote or self._bootstrapped_remote:
+            return
+        h = await self.health()
+        if h.get("status") != "connected":
+            return
+        try:
+            client = self._http()
+            for kb in storage.list_kbs():
+                await client.post(
+                    "/api/v1/fs/mkdir",
+                    headers=self._headers(),
+                    json={"uri": kb["viking_uri"]},
+                )
+            for sk in storage.list_shared_skills():
+                await self.sync_shared_skill(
+                    slug=sk["name"],
+                    title=sk.get("title", sk["name"]),
+                    description=sk.get("description", ""),
+                    content=sk.get("content", ""),
+                )
+            self._bootstrapped_remote = True
+            logger.info("Bootstrapped seed KBs and shared skills into OpenViking (%s)", bridge_settings.openviking_url)
+        except Exception as exc:
+            logger.warning("OpenViking bootstrap skipped/deferred: %s", exc)
+
+    # ==================== Knowledge Bases (L0 / L1 / L2) ====================
+
+    def _allowed_kb_ids_for_profile(self, profile_name: Optional[str]) -> Optional[set[str]]:
+        if not profile_name:
+            return None
+        try:
+            cfg = storage.get_profile_config(profile_name)
+            return set(cfg.get("bound_kb_ids") or [])
+        except Exception:
+            return set()
+
+    def _local_doc_path(self, kb_id: str, doc: Dict[str, Any]) -> Optional[Path]:
+        kb_dir = storage.openviking_dir / "resources" / kb_id
+        candidate = kb_dir / f"{doc['id']}_{doc['filename']}"
+        if candidate.exists():
+            return candidate
+        matches = list(kb_dir.glob(f"*_{doc['filename']}")) if kb_dir.exists() else []
+        return matches[0] if matches else None
+
+    def _read_local_doc_text(self, kb_id: str, doc: Dict[str, Any]) -> str:
+        path = self._local_doc_path(kb_id, doc)
+        if path and path.exists():
+            raw = path.read_bytes()
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return f"[二进制文档 {doc['filename']}，大小 {len(raw)} 字节]"
+        return f"# {doc['filename']}\n\n所属知识库：{kb_id}（URI: viking://resources/{kb_id}/{doc['filename']}）"
+
+    async def create_kb(self, name: str, description: str, operator: str) -> Dict[str, Any]:
+        kb = storage.create_kb(name, description, operator)
+        if self.is_remote:
+            try:
+                await self._http().post(
+                    "/api/v1/fs/mkdir",
+                    headers=self._headers(),
+                    json={"uri": kb["viking_uri"]},
+                )
+            except Exception as exc:
+                logger.warning("OpenViking mkdir %s failed (kept local metadata): %s", kb["viking_uri"], exc)
+        return kb
+
+    async def upload_document(self, kb_id: str, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
+        doc = storage.add_kb_document(kb_id, filename, raw_bytes)
+        if self.is_remote:
+            doc_path = self._local_doc_path(kb_id, doc)
+            try:
+                client = self._http()
+                # Cross-container 2-step ingest:
+                # 1) temp_upload streams bytes to OpenViking's local temp storage
+                # 2) /api/v1/resources registers & indexes temp_path into viking://resources/<kb_id>/
+                files = {"file": (doc["filename"], raw_bytes, "application/octet-stream")}
+                up_res = await client.post(
+                    "/api/v1/resources/temp_upload",
+                    headers=self._headers(),
+                    files=files,
+                )
+                temp_path = ""
+                if up_res.status_code < 400:
+                    try:
+                        up_data = up_res.json()
+                        temp_path = str(
+                            (up_data.get("result") or {}).get("temp_path")
+                            or up_data.get("temp_path")
+                            or (up_data.get("result") or {}).get("path")
+                            or up_data.get("path")
+                            or ""
+                        )
+                    except Exception:
+                        temp_path = ""
+
+                target_path = temp_path or (str(doc_path) if doc_path else doc["filename"])
+                res = await client.post(
+                    "/api/v1/resources",
+                    headers=self._headers(),
+                    json={
+                        "path": target_path,
+                        "target": f"viking://resources/{kb_id}/",
+                        "reason": f"Upload {doc['filename']} to {kb_id}",
+                        "wait": True,
+                    },
+                )
+                if res.status_code >= 400:
+                    logger.warning(
+                        "OpenViking add_resource returned HTTP %s for %s/%s: %s",
+                        res.status_code,
+                        kb_id,
+                        doc["filename"],
+                        res.text[:200],
+                    )
+            except Exception as exc:
+                logger.warning("OpenViking add_resource warning for %s/%s: %s", kb_id, doc["filename"], exc)
+        return doc
+
+    async def delete_document(self, kb_id: str, doc_id: str) -> None:
+        kbs = storage.list_kbs()
+        kb = next((k for k in kbs if k["id"] == kb_id), None)
+        doc = next((d for d in (kb or {}).get("documents", []) if d["id"] == doc_id), None)
+        storage.delete_kb_document(kb_id, doc_id)
+        if self.is_remote and doc:
+            try:
+                await self._http().delete(
+                    "/api/v1/fs",
+                    headers=self._headers(),
+                    params={"uri": f"viking://resources/{kb_id}/{doc['filename']}", "recursive": "true"},
+                )
+            except Exception as exc:
+                logger.warning("OpenViking delete_resource warning for %s/%s: %s", kb_id, doc_id, exc)
+
+    async def reindex_kb(self, kb_id: str) -> None:
+        if not self.is_remote:
+            return
+        try:
+            await self._http().post(
+                "/api/v1/relations/wait",
+                headers=self._headers(),
+                json={"target": f"viking://resources/{kb_id}/"},
+            )
+        except Exception as exc:
+            logger.debug("OpenViking reindex wait skipped for %s: %s", kb_id, exc)
+
+    async def find_l0(
+        self,
+        query: str,
+        profile_name: Optional[str] = None,
+        kb_id: Optional[str] = None,
+        limit: int = 6,
+    ) -> List[Dict[str, Any]]:
+        allowed = self._allowed_kb_ids_for_profile(profile_name)
+        if kb_id:
+            if allowed is not None and kb_id not in allowed:
+                return []
+            target_kbs = [kb_id]
+        else:
+            target_kbs = sorted(allowed) if allowed is not None else [k["id"] for k in storage.list_kbs()]
+
+        if self.is_remote and target_kbs:
+            remote_hits: List[Dict[str, Any]] = []
+            client = self._http()
+            for kid in target_kbs:
+                target_uri = f"viking://resources/{kid}/"
+                try:
+                    res = await client.post(
+                        "/api/v1/search/find",
+                        headers=self._headers(profile_name),
+                        json={"query": query, "target_uri": target_uri, "limit": limit},
+                    )
+                    if res.status_code == 200:
+                        data = res.json()
+                        raw_items = (
+                            data.get("result", {}).get("resources")
+                            or data.get("resources")
+                            or data.get("items")
+                            or []
+                        )
+                        for item in raw_items:
+                            uri = str(item.get("uri") or target_uri)
+                            fname = uri.rstrip("/").split("/")[-1]
+                            score = float(item.get("score") or 0.85)
+                            abstract = str(item.get("abstract") or item.get("overview") or item.get("snippet") or "")
+                            remote_hits.append(
+                                {
+                                    "kb_id": kid,
+                                    "kb_name": kid,
+                                    "viking_uri": uri,
+                                    "filename": fname,
+                                    "score": round(score, 2),
+                                    "abstract": abstract[:220],
+                                    "snippet": abstract or f"【OpenViking L0 · {fname}】命中语义检索（score={score:.2f}）",
+                                }
+                            )
+                except Exception as exc:
+                    logger.warning("OpenViking find_l0 remote error on %s: %s", target_uri, exc)
+            if remote_hits:
+                remote_hits.sort(key=lambda x: x["score"], reverse=True)
+                return remote_hits[:limit]
+
+        # Embedded / fallback L0 search strictly scoped to target_kbs
+        q = query.strip().lower()
+        tokens = [t for t in re.split(r"[\s,，。;；/]+", q) if t]
+        hits: List[Dict[str, Any]] = []
+        for kb in storage.list_kbs():
+            if kb["id"] not in target_kbs:
+                continue
+            for doc in kb.get("documents", []):
+                text = self._read_local_doc_text(kb["id"], doc)
+                hay = f"{doc['filename']} {kb['name']} {text[:4000]}".lower()
+                matched_tokens = sum(1 for tok in tokens if tok in hay)
+                score = 0.72 + min(0.25, matched_tokens * 0.08) if tokens else 0.75
+                abstract = _build_l0_abstract(doc["filename"], text)
+                uri = f"viking://resources/{kb['id']}/{doc['filename']}"
+                hits.append(
+                    {
+                        "kb_id": kb["id"],
+                        "kb_name": kb["name"],
+                        "viking_uri": uri,
+                        "filename": doc["filename"],
+                        "score": round(score, 2),
+                        "abstract": abstract,
+                        "snippet": f"【OpenViking L0 · {doc['filename']}】{abstract}",
+                    }
+                )
+        hits.sort(key=lambda x: x["score"], reverse=True)
+        return hits[:limit]
+
+    def _validate_kb_uri_scope(
+        self, uri: str, profile_name: Optional[str] = None
+    ) -> tuple[str, str]:
+        cleaned = (uri or "").strip()
+        kb_id = extract_kb_id_from_uri(cleaned)
+        if not kb_id:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"无效的 OpenViking 资源 URI（期望 viking://resources/<kb_id>/<doc>）: {uri}",
+            )
+        allowed = self._allowed_kb_ids_for_profile(profile_name)
+        if allowed is not None and kb_id not in allowed:
+            raise_api_error(
+                403,
+                ErrorCode.FORBIDDEN,
+                f"越权拦截：Profile [{profile_name}] 未绑定知识库 [{kb_id}]",
+            )
+        fname = cleaned.rstrip("/").split("/")[-1]
+        return kb_id, fname
+
+    def _find_local_doc(self, kb_id: str, fname: str) -> Dict[str, Any]:
+        kb = next((k for k in storage.list_kbs() if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"知识库 [{kb_id}] 不存在")
+        docs = kb.get("documents") or []
+        doc = next((d for d in docs if d["filename"] == fname), None)
+        if not doc and fname == kb_id and docs:
+            doc = docs[0]
+        if not doc:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"文档 [{fname}] 不存在于知识库 [{kb_id}]")
+        return doc
+
+    async def overview_l1(
+        self, uri: str, profile_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
+        if self.is_remote:
+            try:
+                res = await self._http().get(
+                    "/api/v1/content/overview",
+                    headers=self._headers(profile_name),
+                    params={"uri": uri},
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    ov_text = (
+                        data.get("result")
+                        if isinstance(data.get("result"), str)
+                        else (data.get("overview") or data.get("content") or "")
+                    )
+                    if ov_text:
+                        return {
+                            "uri": uri,
+                            "kb_id": kb_id,
+                            "filename": fname,
+                            "layer": "L1_overview",
+                            "overview": str(ov_text),
+                            "source": "openviking_remote",
+                        }
+            except Exception as exc:
+                logger.warning("OpenViking overview_l1 remote fallback for %s: %s", uri, exc)
+
+        doc = self._find_local_doc(kb_id, fname)
+        text = self._read_local_doc_text(kb_id, doc)
+        return {
+            "uri": f"viking://resources/{kb_id}/{doc['filename']}",
+            "kb_id": kb_id,
+            "filename": doc["filename"],
+            "layer": "L1_overview",
+            "overview": _build_l1_overview(doc["filename"], text),
+            "source": "openviking_embedded",
+        }
+
+    async def read_l2(
+        self, uri: str, profile_name: Optional[str] = None, max_chars: int = 8000
+    ) -> Dict[str, Any]:
+        kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
+        if self.is_remote:
+            try:
+                res = await self._http().get(
+                    "/api/v1/content/read",
+                    headers=self._headers(profile_name),
+                    params={"uri": uri},
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    raw = (
+                        data.get("result")
+                        if isinstance(data.get("result"), str)
+                        else (data.get("content") or "")
+                    )
+                    if raw:
+                        full = str(raw)
+                        return {
+                            "uri": uri,
+                            "kb_id": kb_id,
+                            "filename": fname,
+                            "layer": "L2_detail",
+                            "content": full[:max_chars],
+                            "truncated": len(full) > max_chars,
+                            "source": "openviking_remote",
+                        }
+            except Exception as exc:
+                logger.warning("OpenViking read_l2 remote fallback for %s: %s", uri, exc)
+
+        doc = self._find_local_doc(kb_id, fname)
+        full = self._read_local_doc_text(kb_id, doc)
+        return {
+            "uri": f"viking://resources/{kb_id}/{doc['filename']}",
+            "kb_id": kb_id,
+            "filename": doc["filename"],
+            "layer": "L2_detail",
+            "content": full[:max_chars],
+            "truncated": len(full) > max_chars,
+            "source": "openviking_embedded",
+        }
+
+    # ==================== Shared Skills ====================
+
+    async def sync_shared_skill(
+        self, slug: str, title: str, description: str, content: str
+    ) -> None:
+        if not self.is_remote:
+            return
+        try:
+            await self._http().post(
+                "/api/v1/skills",
+                headers=self._headers(),
+                json={
+                    "data": {
+                        "name": slug,
+                        "title": title,
+                        "description": description,
+                        "content": content,
+                    },
+                    "wait": False,
+                },
+            )
+        except Exception as exc:
+            logger.debug("OpenViking add_skill skipped for %s: %s", slug, exc)
+
+    async def delete_shared_skill(self, slug: str) -> None:
+        if not self.is_remote:
+            return
+        try:
+            await self._http().delete(
+                "/api/v1/fs",
+                headers=self._headers(),
+                params={"uri": f"viking://agent/skills/{slug}/", "recursive": "true"},
+            )
+        except Exception as exc:
+            logger.debug("OpenViking delete skill skipped for %s: %s", slug, exc)
+
+    # ==================== Per-Agent Long-Term Memories ====================
+
+    async def list_memories(self, profile_name: str) -> List[Dict[str, Any]]:
+        slug = validate_slug(profile_name, "Profile")
+        local_items = storage.list_profile_memories(slug)
+        if not self.is_remote:
+            return local_items
+        try:
+            res = await self._http().get(
+                "/api/v1/fs/ls",
+                headers=self._headers(slug),
+                params={"uri": f"viking://user/{slug}/memories/"},
+            )
+            if res.status_code == 200:
+                entries = res.json().get("result") or res.json().get("items") or []
+                remote_items: List[Dict[str, Any]] = []
+                for idx, entry in enumerate(entries):
+                    if isinstance(entry, dict):
+                        uri = str(entry.get("uri") or "")
+                        mem_id = str(entry.get("name") or uri.rstrip("/").split("/")[-1] or f"ov-mem-{idx}")
+                        remote_items.append(
+                            {
+                                "id": mem_id,
+                                "viking_uri": uri or f"viking://user/{slug}/memories/{mem_id}",
+                                "category": str(entry.get("category") or "openviking_memory"),
+                                "summary": str(entry.get("abstract") or entry.get("summary") or mem_id),
+                                "source_conversation_id": str(
+                                    entry.get("source_conversation_id")
+                                    or entry.get("source_session")
+                                    or "openviking"
+                                ),
+                                "committed_at": str(
+                                    entry.get("committed_at") or entry.get("updated_at") or ""
+                                )[:19]
+                                or "openviking",
+                            }
+                        )
+                if remote_items:
+                    return remote_items
+        except Exception as exc:
+            logger.debug("OpenViking list_memories fallback to local for %s: %s", slug, exc)
+        return local_items
+
+    async def delete_memory(self, profile_name: str, memory_id: str) -> None:
+        slug = validate_slug(profile_name, "Profile")
+        storage.delete_profile_memory(slug, memory_id)
+        if self.is_remote:
+            try:
+                await self._http().delete(
+                    "/api/v1/fs",
+                    headers=self._headers(slug),
+                    params={"uri": f"viking://user/{slug}/memories/{memory_id}", "recursive": "true"},
+                )
+            except Exception as exc:
+                logger.debug("OpenViking delete_memory skipped for %s/%s: %s", slug, memory_id, exc)
+
+    async def prefetch_memories(self, profile_name: str, query: str, limit: int = 3) -> str:
+        """Lightweight pre-turn Hook: recall top profile memories without polluting user history."""
+        slug = validate_slug(profile_name, "Profile")
+        if self.is_remote:
+            try:
+                res = await self._http().post(
+                    "/api/v1/search/find",
+                    headers=self._headers(slug),
+                    json={
+                        "query": query[:500],
+                        "target_uri": f"viking://user/{slug}/memories/",
+                        "limit": limit,
+                    },
+                    timeout=3.0,
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    mems = data.get("result", {}).get("memories") or data.get("memories") or []
+                    lines = [
+                        f"- [{m.get('uri', 'memory')}] {m.get('abstract') or m.get('summary', '')}"
+                        for m in mems[:limit]
+                        if m.get("abstract") or m.get("summary")
+                    ]
+                    if lines:
+                        return "\n".join(lines)
+            except Exception:
+                pass
+
+        # Fallback: relevant items from per-profile memory store
+        items = storage.list_profile_memories(slug)
+        if not items:
+            return ""
+        q = query.lower()
+        scored = sorted(
+            items,
+            key=lambda m: sum(1 for w in q.split() if w and w in str(m.get("summary", "")).lower()),
+            reverse=True,
+        )[:limit]
+        return "\n".join(f"- [{m['id']} / {m['category']}] {m['summary']}" for m in scored)
+
+    async def record_turn_memory(
+        self,
+        profile_name: str,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+    ) -> None:
+        """Async post-turn Hook: push turn to OpenViking session for automated memory extraction."""
+        if not self.is_remote or not assistant_text.strip():
+            return
+        slug = validate_slug(profile_name, "Profile")
+        client = self._http()
+        headers = self._headers(slug)
+        try:
+            target_sid = session_id
+            res = await client.post(
+                f"/api/v1/sessions/{target_sid}/messages",
+                headers=headers,
+                json={"role": "user", "content": user_text[:2000]},
+                timeout=5.0,
+            )
+            if res.status_code == 404:
+                # Auto-create remote OpenViking session on first turn if missing
+                create_res = await client.post(
+                    "/api/v1/sessions",
+                    headers=headers,
+                    json={"session_id": session_id},
+                    timeout=5.0,
+                )
+                if create_res.status_code < 400:
+                    try:
+                        cdata = create_res.json()
+                        target_sid = str(
+                            (cdata.get("result") or {}).get("session_id")
+                            or cdata.get("session_id")
+                            or session_id
+                        )
+                    except Exception:
+                        target_sid = session_id
+                    await client.post(
+                        f"/api/v1/sessions/{target_sid}/messages",
+                        headers=headers,
+                        json={"role": "user", "content": user_text[:2000]},
+                        timeout=5.0,
+                    )
+            await client.post(
+                f"/api/v1/sessions/{target_sid}/messages",
+                headers=headers,
+                json={"role": "assistant", "content": assistant_text[:4000]},
+                timeout=5.0,
+            )
+            await client.post(
+                f"/api/v1/sessions/{target_sid}/commit",
+                headers=headers,
+                json={},
+                timeout=5.0,
+            )
+        except Exception as exc:
+            logger.debug("OpenViking post-turn memory sync deferred for %s: %s", session_id, exc)
+
+
+openviking_client = OpenVikingClient()

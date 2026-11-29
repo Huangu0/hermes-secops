@@ -167,10 +167,14 @@ class AcpSubprocessClient:
     async def notify(self, method: str, params: Dict[str, Any]) -> None:
         await self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
 
-    async def new_session(self, cwd: Optional[str] = None) -> str:
+    async def new_session(
+        self,
+        cwd: Optional[str] = None,
+        mcp_servers: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         res = await self.request(
             "session/new",
-            {"cwd": cwd or str(self.hermes_home), "mcpServers": []},
+            {"cwd": cwd or str(self.hermes_home), "mcpServers": mcp_servers or []},
             timeout=45.0,
         )
         session_id = res.get("sessionId")

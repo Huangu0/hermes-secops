@@ -50,7 +50,7 @@
   - `bridge/` 强制校验 `X-Bridge-Token`；
   - 所有 Profile / Skill 标识前后端双端校验 Slug 正则，拒绝路径穿越（`..`、`/`）。
 - **数据库安全**：所有 SQLite 操作必须使用参数化查询，禁止拼接 SQL 字符串。
-- **Google Drive OAuth 边界**：保留前端客户端 OAuth 导出能力（`https://www.googleapis.com/auth/drive.file`、`src/utils/googleDrive.ts`、`PlanExportModal.vue`），禁止改为服务端保存 OAuth client secret。
+- **Google Drive OAuth 边界**：保留前端客户端 OAuth 导出能力（`https://www.googleapis.com/auth/drive.file`、`src/services/googleDrive.ts`、`PlanExportModal.vue`），禁止改为服务端保存 OAuth client secret。
 
 ---
 
@@ -64,7 +64,7 @@
 
 ## 5. 风险驱动验证工程规范（完成门禁）
 
-代码改动完成后，必须按风险分层执行验证并留存可审计证据，**禁止未经命令实跑口头宣称通过**：
+代码改动完成后，必须按风险分层执行验证并留存可审计证据（完整可持续验证 SOP 见 `.verification/SKILL.md`），**禁止未经命令实跑口头宣称通过**：
 
 1. **识别受影响域（L5）**：
    ```bash
@@ -74,7 +74,7 @@
 2. **按受影响层执行验证**：
    - 前端 / 代理改动：必跑 **L0**（`npm run lint` + `npm run build`）与 **L1 `--group preview`**；
    - 后端 / Bridge / API 改动：必跑 **L3 `doctor`** 与对应域的 **L1 `--group <域>`**；
-   - 进程池 / 任务状态机 / 存储游标改动：必跑 **L4-lite**（`python3 scripts/verify.py run --layer L4`）；
+   - 进程池 / 任务状态机 / 存储游标 / OpenViking / 容器改动：必跑 **L4-lite**（`python3 scripts/verify.py run --layer L4`）；
    - 重大变更或发布前：执行全量 `python3 scripts/verify.py run --layer all`。
 3. **测试隔离与清理**：
    - 所有自动化测试创建的临时资源统一使用 **`vrf-`** 前缀；

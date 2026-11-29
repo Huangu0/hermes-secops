@@ -20,6 +20,8 @@ class BridgeSettings:
     cold_start_timeout_sec: float
     hermes_version: str
     openviking_url: str
+    openviking_api_key: str
+    openviking_account: str
 
 
 def load_bridge_settings() -> BridgeSettings:
@@ -45,6 +47,8 @@ def load_bridge_settings() -> BridgeSettings:
     cold_start_timeout_sec = max(5.0, float(os.getenv("ACP_COLD_START_TIMEOUT_SEC", "30")))
     hermes_version = os.getenv("HERMES_LOCKED_VERSION", "0.23.1")
     openviking_url = os.getenv("OPENVIKING_URL", "").strip().rstrip("/")
+    openviking_api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
+    openviking_account = os.getenv("OPENVIKING_ACCOUNT", "default").strip() or "default"
 
     return BridgeSettings(
         host=host,
@@ -61,6 +65,8 @@ def load_bridge_settings() -> BridgeSettings:
         cold_start_timeout_sec=cold_start_timeout_sec,
         hermes_version=hermes_version,
         openviking_url=openviking_url,
+        openviking_api_key=openviking_api_key,
+        openviking_account=openviking_account,
     )
 
 

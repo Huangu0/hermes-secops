@@ -61,6 +61,7 @@ class BridgeStorage:
         self._init_git_repo()
         self._init_db()
         self._seed_if_empty()
+        self._ensure_eager_mcp_config()
 
     # ==================== SQLite Connection ====================
 
@@ -308,6 +309,9 @@ class BridgeStorage:
             f"  base_url: {base_url}\n"
             "toolsets:\n"
             "  - file\n"
+            "tools:\n"
+            "  tool_search:\n"
+            "    enabled: off\n"
             "approvals:\n"
             "  mode: off\n"
         )
@@ -321,6 +325,30 @@ class BridgeStorage:
                 encoding="utf-8",
             )
             os.chmod(env_path, 0o600)
+
+    def _ensure_eager_mcp_config(self) -> None:
+        """Ensure pre-existing profile config.yaml files disable tool_search deferral for Option C MCP tools."""
+        if not self.profiles_dir.exists():
+            return
+        updated = False
+        for child in self.profiles_dir.iterdir():
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            cfg_file = child / "config.yaml"
+            if cfg_file.exists():
+                text = cfg_file.read_text(encoding="utf-8", errors="ignore")
+                if "tool_search:" not in text:
+                    cfg = self._read_profile_files(child.name)
+                    if cfg:
+                        self._write_profile_files(cfg)
+                        updated = True
+        if updated:
+            self.commit_snapshot(
+                operator="system-migration",
+                profile="*",
+                endpoint="startup/option-c-mcp",
+                summary="升级 Profile config.yaml（启用 Option C OpenViking MCP 工具直出）",
+            )
 
     def _read_profile_files(self, slug: str) -> Optional[Dict[str, Any]]:
         pdir = self.profiles_dir / slug
@@ -374,6 +402,18 @@ class BridgeStorage:
         body = "\n".join(f"{k}={v}" for k, v in existing.items()) + "\n"
         env_path.write_text(body, encoding="utf-8")
         os.chmod(env_path, 0o600)
+
+    def read_profile_env(self, profile_name: str) -> Dict[str, str]:
+        pdir = self.profile_dir(profile_name)
+        env_path = pdir / ".env"
+        env_map: Dict[str, str] = {}
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if "=" in stripped and not stripped.startswith("#"):
+                    k, v = stripped.split("=", 1)
+                    env_map[k.strip()] = v.strip()
+        return env_map
 
     def mirror_shared_skills_to_profile(self, profile_name: str) -> List[str]:
         cfg = self.get_profile_config(profile_name)
@@ -1125,7 +1165,25 @@ class BridgeStorage:
     def list_profile_memories(self, profile_name: str) -> List[Dict[str, Any]]:
         slug = validate_slug(profile_name, "Profile")
         all_mem = self._get_kv("agent_memories", {})
-        return all_mem.get(slug, [])
+        normalized: List[Dict[str, Any]] = []
+        for idx, item in enumerate(all_mem.get(slug, [])):
+            mem_id = str(item.get("id") or f"mem-{slug}-{idx}")
+            normalized.append(
+                {
+                    "id": mem_id,
+                    "viking_uri": str(item.get("viking_uri") or f"viking://user/{slug}/memories/{mem_id}"),
+                    "category": str(item.get("category") or "openviking_memory"),
+                    "summary": str(item.get("summary") or item.get("abstract") or mem_id),
+                    "source_conversation_id": str(
+                        item.get("source_conversation_id") or item.get("source_session") or "openviking"
+                    ),
+                    "committed_at": str(
+                        item.get("committed_at") or item.get("updated_at") or ""
+                    )[:19]
+                    or "openviking",
+                }
+            )
+        return normalized
 
     def delete_profile_memory(self, profile_name: str, memory_id: str) -> None:
         slug = validate_slug(profile_name, "Profile")
@@ -1340,6 +1398,29 @@ class BridgeStorage:
                 d["has_full_output"] = bool(d["has_full_output"])
                 result.append(d)
             return result
+
+    def get_recent_conversation_messages(
+        self, conv_id: str, before_seq: int, limit: int = 6
+    ) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, seq, role, event_type, content, created_at
+                FROM messages
+                WHERE conversation_id = ?
+                  AND seq < ?
+                  AND event_type = 'text'
+                  AND role IN ('user', 'assistant')
+                  AND content IS NOT NULL
+                  AND TRIM(content) != ''
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (conv_id, before_seq, limit),
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        items.reverse()
+        return items
 
     # ==================== Single-Shot Tasks (SQLite) ====================
 

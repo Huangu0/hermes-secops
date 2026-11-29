@@ -1,26 +1,27 @@
-# Hermes SecOps v1.2 精简功能验证地图（Feature Map）
+# Hermes SecOps v1.2 功能验证地图（Feature Map）
 
-> 风险驱动的最小验证地图：不追求所有模块全层覆盖，而是按代码变更范围精准选择受影响的验证层。
+> 风险驱动的可持续验证地图：按代码变更精准定位受影响域与必跑层，并保证功能路径、边界测试与容器基线持续对齐。完整执行规范见 [`.verification/SKILL.md`](.verification/SKILL.md)。
 
-## 1. 核心能力域与映射表
+## 1. 核心能力域与映射表（7 大域）
 
 | 域 ID (`--group`) | 核心能力 | 关联源码路径 | 风险等级 | 必跑层级 | 清理对象（`vrf-` 前缀） |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| `preview` | 前端入口、Vite 代理与 Preview 零 400 | `server.ts`, `vite.config.ts`, `index.html`, `src/main.ts`, `src/App.vue`, `src/api/` | 中高 | `L0, L1, L3` | 无持久化数据 |
-| `auth` | 身份信息、RBAC 越权拦截与 Bridge 令牌鉴权 | `backend/main.py`, `backend/auth.py`, `backend/errors.py`, `bridge/main.py` | 高 | `L1, L3` | 无持久化数据 |
-| `profile` | Agent=Profile 生命周期、ACP 进程池、密钥与 Git 快照 | `bridge/process_pool.py`, `bridge/storage.py`, `src/components/AgentsView.vue`, `src/components/OpsCenterView.vue` | 高 | `L0, L1, L3, L4-lite` | `vrf-prof-*` 临时 Profile、临时 MCP/变更 |
-| `chat` | 对话创建、WS 1:1 透传真实 ACP 与 `after_seq` 补帧 | `bridge/main.py`, `bridge/acp_client.py`, `src/components/ChatWorkspace.vue` | 高 | `L0, L1, L3, L4-lite` | `vrf-*` 临时会话（归档或清理） |
-| `task` | 单次任务幂等去重、结构化 Schema 校验、超时与取消 | `bridge/main.py`, `bridge/fake_openai_server.py`, `bridge/fake_acp_server.py`, `src/components/TaskDebugView.vue` | 高 | `L0, L1, L4-lite` | `vrf-idem-*` 临时任务记录 |
-| `kb-skill` | OpenViking 知识库上传/召回、长期记忆、共享技能同步与 MCP | `bridge/storage.py`, `src/components/KnowledgeView.vue`, `src/components/SkillsLibrary.vue`, `src/components/ToolsView.vue` | 中 | `L0, L1` | `vrf-skill-*`、临时文档（严禁破坏 3 个默认 seed KB） |
+| `preview` | 前端入口、Vite 代理、Preview Host 放行、全页面零 400 与样式基线 | `server.ts`, `vite.config.ts`, `index.html`, `src/main.ts`, `src/App.vue`, `src/types.ts`, `src/env.d.ts`, `src/index.css`, `src/api/`, `src/components/RichText.vue` | 中高 | `L0, L1, L3` | 无持久化数据 |
+| `auth` | 身份信息、RBAC 越权拦截（`platform_admin`/`agent_admin`/`readonly`）与 Bridge 令牌鉴权 | `backend/main.py`, `backend/platform_deps.py`, `backend/errors.py`, `backend/config.py`, `backend/remote_bridge.py`, `backend/mock_bridge.py`, `bridge/main.py` | 高 | `L1, L3` | 无持久化数据 |
+| `profile` | Agent=Profile 生命周期、停用拦截、ACP 进程池、模型只写 `.env` 凭据、Runtime 状态与 Git 快照回滚 | `backend/main.py`, `backend/mock_bridge.py`, `bridge/main.py`, `bridge/process_pool.py`, `bridge/storage.py`, `bridge/config.py`, `src/components/AgentsView.vue`, `src/components/ModelsConfig.vue` | 高 | `L0, L1, L3, L4-lite` | `vrf-prof-*` 临时 Profile、临时变更 |
+| `chat` | 对话创建与深链、WS 1:1 透传真实 ACP、`after_seq` 补帧、多轮上下文裁剪、工具全量输出与方案导出 | `backend/main.py`, `backend/mock_bridge.py`, `bridge/main.py`, `bridge/acp_client.py`, `bridge/storage.py`, `bridge/openviking_client.py`, `bridge/openviking_mcp.py`, `src/components/ChatWorkspace.vue`, `src/components/PlanExportModal.vue`, `src/services/googleDrive.ts`, `src/data/integrationPlanV12.ts` | 高 | `L0, L1, L3, L4-lite` | `vrf-*` 临时会话（归档或清理） |
+| `task` | 单次任务幂等去重、结构化 Schema 校验、超时取消、任务列表查询与停用拒绝 | `backend/main.py`, `backend/mock_bridge.py`, `bridge/main.py`, `bridge/fake_openai_server.py`, `bridge/fake_acp_server.py`, `src/components/TaskDebugView.vue` | 高 | `L0, L1, L4-lite` | `vrf-idem-*` / `vrf-ui-*` 临时任务记录 |
+| `kb-skill` | OpenViking 跨容器上传与 L0/L1/L2 渐进式 MCP 检索、跨 KB 越权隔离、长期记忆 Hook/删除、共享技能同步与 Per-Profile MCP | `backend/main.py`, `backend/mock_bridge.py`, `bridge/main.py`, `bridge/storage.py`, `bridge/openviking_client.py`, `bridge/openviking_mcp.py`, `src/components/KnowledgeMemory.vue`, `src/components/SkillsLibrary.vue`, `src/components/ToolsMcpView.vue` | 中高 | `L0, L1, L4-lite` | `vrf-skill-*`、`vrf-kb-*`、`vrf-*` 临时文档（严禁破坏 3 个默认 seed KB/Profile） |
+| `deploy` | 三容器拓扑（`secops`/`agent-runtime`/`openviking`）、AMD64/ARM64 Compose 严格同步、`Makefile`、环境变量模板与精简 Hermes 构建红线 | `Makefile`, `docker-compose.amd64.yml`, `docker-compose.arm64.yml`, `docker/`, `.env.example`, `.env.docker.example`, `.dockerignore`, `scripts/fetch_slim_hermes.sh` | 高 | `L3, L4-lite` | 无持久化数据 |
 
 ---
 
-## 2. 风险分层验证契约（精简版）
+## 2. 风险分层验证契约
 
 | 层级 | 目标 | 触发条件 | 执行命令 | 证据形式 | 失败归类 | 清理要求 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **L0 静态与构建** | 拦截 TS/Vue 类型错误与打包回归 | 任意前端/代理代码改动 | `python3 scripts/verify.py run --layer L0` | `lint.log`, `build.log` | `product_bug` | 无 |
-| **L1 集成与契约** | 验证 API/WS/RBAC/真实 ACP 端到端契约（支持按 `--group` 局部重跑） | 后端、Bridge、前端 API 或页面改动 | `python3 scripts/verify.py run --layer L1 [--group <域>]` | `l1_e2e.json`（34 用例或子集） | `product_bug` / `env_issue` | 结束后执行 `cleanup` 清除 `vrf-*` 残留 |
-| **L3 运行时证据** | 校验 4 端口健康、真实 `hermes-venv`、`.pydeps` 0 软链、ACP PID/RSS | 启动后、环境变动或合并前 | `python3 scripts/verify.py doctor` | `doctor.json`（已脱敏） | `env_issue` / `product_bug` | 无 |
-| **L4-lite 高风险边界** | 轻量状态机与边界单测（ACP 进程池驱逐/`503`/`pending_recycle`、Schema 解析、`seq` 补帧） | 修改 `process_pool.py` / `storage.py` / 任务或 WS 逻辑 | `python3 scripts/verify.py run --layer L4` | `l4_boundaries.json`（含验证假设） | `product_bug` | 纯内存与临时目录自动销毁 |
-| **L5 维护回归** | 根据 `git diff` 识别受影响域、推荐重跑层级与地图同步提醒 | 每次代码提交/修改后 | `python3 scripts/verify.py check-diff` | `diff_plan.json` + 终端摘要 | `map_drift` | 无 |
+| **L0 静态与构建** | 拦截 TS/Vue 类型错误与打包回归 | 任意前端/代理代码改动 | `python3 scripts/verify.py run --layer L0` | `l0_lint.log`, `l0_build.log` | `product_bug` | 无 |
+| **L1 集成与契约** | 验证 API/WS/RBAC/真实 ACP/OpenViking 端到端契约（支持按 `--group` 局部重跑） | 后端、Bridge、前端 API 或页面改动 | `python3 scripts/verify.py run --layer L1 [--group <域>]` | `l1_e2e.json`（40 用例或子集） | `product_bug` / `env_issue` | 结束后执行 `cleanup` 清除 `vrf-*` 残留 |
+| **L3 运行时证据** | 校验 4 端口健康、真实 `hermes-venv`、`.pydeps` 0 软链、ACP PID/RSS 与 OpenViking 状态 | 启动后、环境变动或合并前 | `python3 scripts/verify.py doctor` | `doctor.json`（已脱敏） | `env_issue` / `product_bug` | 无 |
+| **L4-lite 高风险边界** | 11 项轻量状态机与边界单测（ACP 进程池驱逐/`503`/`pending_recycle`、Schema 解析、`seq` 补帧、OpenViking 远端协议/降级、外接 MCP Bearer 与多轮裁剪、种子/秘钥隔离、双平台 Compose 一致性） | 修改 `process_pool.py` / `storage.py` / `openviking_*` / `acp_client.py` / 任务或 WS / 容器配置 | `python3 scripts/verify.py run --layer L4` | `l4_boundaries.json`（含验证假设） | `product_bug` | 纯内存与临时目录自动销毁 |
+| **L5 维护回归** | 根据 `git diff` 或 `--files` 识别受影响域、推荐重跑层级与地图漂移提醒 | 每次代码提交/修改后 | `python3 scripts/verify.py check-diff` | `diff_plan.json` + 终端摘要 | `map_drift` | 无 |

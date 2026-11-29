@@ -43,10 +43,10 @@ find "$TARGET_DIR" -type f \( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -
 
 echo "Slimmed hermes-agent size: $(du -sh "$TARGET_DIR" | cut -f1), files: $(find "$TARGET_DIR" -type f | wc -l)"
 
-echo "[3/3] Syncing hermes-agent[acp] into $VENV_DIR (Python 3.14 via uv) ..."
+echo "[3/3] Syncing hermes-agent[acp,mcp] into $VENV_DIR (Python 3.14 via uv) ..."
 export UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
 export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/tmp/uv-python}"
 export UV_PROJECT_ENVIRONMENT="$VENV_DIR"
-"$UV_BIN" sync --frozen --extra acp --directory "$TARGET_DIR"
+"$UV_BIN" sync --frozen --extra acp --extra mcp --directory "$TARGET_DIR"
 "$VENV_DIR/bin/hermes" acp --check
 echo "Ready: $VENV_DIR/bin/hermes --yolo acp"

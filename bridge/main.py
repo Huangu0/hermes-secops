@@ -14,11 +14,14 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import time
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Header, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -26,6 +29,7 @@ from pydantic import BaseModel
 
 from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
 from bridge.config import bridge_settings
+from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
 from bridge.storage import storage, validate_slug
 
@@ -63,11 +67,79 @@ async def on_startup() -> None:
         bridge_settings.acp_command,
     )
     asyncio.create_task(process_pool.startup_residents())
+    asyncio.create_task(openviking_client.ensure_remote_bootstrap())
 
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
     await process_pool.shutdown_all()
+    await openviking_client.close()
+
+
+def _is_mcp_endpoint_reachable(target_url: str, timeout: float = 0.2) -> bool:
+    try:
+        parsed = urlparse(target_url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _build_session_mcp_servers(
+    profile_name: str, check_reachable: bool = True
+) -> List[Dict[str, Any]]:
+    """Build ACP mcpServers payload: built-in OpenViking L0/L1/L2 stdio MCP + reachable per-Profile HTTP/SSE MCPs."""
+    cfg = storage.get_profile_config(profile_name)
+    servers: List[Dict[str, Any]] = []
+
+    if "openviking_search" in (cfg.get("enabled_toolsets") or []):
+        mcp_script = str(Path(__file__).resolve().parent / "openviking_mcp.py")
+        bound_ids = ",".join(str(x) for x in (cfg.get("bound_kb_ids") or []))
+        servers.append(
+            {
+                "name": "openviking_kb",
+                "command": sys.executable,
+                "args": ["-u", mcp_script],
+                "env": [
+                    {"name": "PROFILE_NAME", "value": cfg["name"]},
+                    {"name": "BOUND_KB_IDS", "value": bound_ids},
+                    {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
+                    {"name": "OPENVIKING_URL", "value": bridge_settings.openviking_url},
+                    {"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key},
+                    {"name": "OPENVIKING_ACCOUNT", "value": bridge_settings.openviking_account},
+                ],
+            }
+        )
+
+    env_map = storage.read_profile_env(cfg["name"])
+    for srv in cfg.get("mcp_servers") or []:
+        if srv.get("status") == "error":
+            continue
+        transport = str(srv.get("transport") or "").lower()
+        target = str(srv.get("target") or "").strip()
+        if transport not in ("http", "sse") or not target.startswith(("http://", "https://")):
+            continue
+        if check_reachable and not _is_mcp_endpoint_reachable(target):
+            logger.debug("Skipping unreachable external MCP [%s] (%s) for profile %s", srv.get("id"), target, cfg["name"])
+            continue
+        mcp_id = str(srv.get("id") or srv.get("name") or "ext_mcp")
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", mcp_id).strip("_") or "ext_mcp"
+        env_key = f"MCP_{re.sub(r'[^A-Z0-9]', '_', mcp_id.upper())}_SECRET"
+        secret_val = env_map.get(env_key, "")
+        headers = [{"name": "Authorization", "value": f"Bearer {secret_val}"}] if secret_val else []
+        servers.append(
+            {
+                "type": transport,
+                "name": safe_name,
+                "url": target,
+                "headers": headers,
+            }
+        )
+    return servers
 
 
 # ==================== Service Auth & Caller Context ====================
@@ -176,6 +248,11 @@ class RecallBody(BaseModel):
     profile: Optional[str] = None
 
 
+class KbUriBody(BaseModel):
+    uri: str
+    profile: Optional[str] = None
+
+
 class ApplyProviderBody(BaseModel):
     provider_id: str
     api_key: str = ""
@@ -201,6 +278,7 @@ _running_task_handles: Dict[str, asyncio.Task] = {}
 @app.get("/health")
 @app.get("/bridge/health")
 async def bridge_health():
+    ov_health = await openviking_client.health()
     return {
         "status": "ok",
         "service": "agent-bridge",
@@ -208,7 +286,9 @@ async def bridge_health():
         "acp_mode": bridge_settings.acp_mode,
         "acp_command": bridge_settings.acp_command,
         "data_dir": str(bridge_settings.data_dir),
-        "openviking_url": bridge_settings.openviking_url or "embedded",
+        "openviking_url": ov_health["url"],
+        "openviking_mode": ov_health["mode"],
+        "openviking_status": ov_health["status"],
     }
 
 
@@ -439,8 +519,11 @@ async def ws_conversation(
                     }
                 )
 
-            # Ensure ACP session on this subprocess
-            acp_session_id = await client.new_session(cwd=str(storage.profile_dir(profile_name)))
+            # Ensure ACP session on this subprocess with Option C KB MCP + configured Profile MCPs
+            acp_session_id = await client.new_session(
+                cwd=str(storage.profile_dir(profile_name)),
+                mcp_servers=_build_session_mcp_servers(profile_name),
+            )
             active_acp_session["client"] = client
             active_acp_session["session_id"] = acp_session_id
             storage.update_conversation_session(conversation_id, acp_session_id)
@@ -565,9 +648,42 @@ async def ws_conversation(
                         }
                     )
 
+            # Pre-turn Hooks (prompt-only, never persisted to user messages table):
+            # 1) OpenViking lightweight memory prefetch
+            # 2) Recent multi-turn conversation history for continuity across new_session/recycles
+            mem_ctx = await openviking_client.prefetch_memories(profile_name, user_text)
+            recent_msgs = storage.get_recent_conversation_messages(
+                conversation_id, before_seq=user_seq, limit=6
+            )
+            history_lines: List[str] = []
+            total_hist_chars = 0
+            for m in recent_msgs:
+                snippet = str(m.get("content") or "").strip()[:400]
+                if not snippet:
+                    continue
+                line = f"[{m['role']}] {snippet}"
+                if total_hist_chars + len(line) > 2000:
+                    break
+                history_lines.append(line)
+                total_hist_chars += len(line)
+
+            prompt_parts: List[str] = []
+            if mem_ctx:
+                prompt_parts.append(
+                    f'<long_term_memories profile="{profile_name}">\n{mem_ctx}\n</long_term_memories>'
+                )
+            if history_lines:
+                prompt_parts.append(
+                    f'<conversation_history conversation_id="{conversation_id}">\n'
+                    + "\n".join(history_lines)
+                    + "\n</conversation_history>"
+                )
+            prompt_parts.append(user_text)
+            effective_prompt = "\n\n".join(prompt_parts)
+
             client.register_session_handler(acp_session_id, on_acp_update)
             try:
-                prompt_res = await client.prompt(acp_session_id, user_text, timeout=180.0)
+                prompt_res = await client.prompt(acp_session_id, effective_prompt, timeout=180.0)
             finally:
                 client.unregister_session_handler(acp_session_id)
 
@@ -597,6 +713,13 @@ async def ws_conversation(
                     }
                 )
             else:
+                full_reply = "".join(text_buffers.values()).strip()
+                if full_reply:
+                    asyncio.create_task(
+                        openviking_client.record_turn_memory(
+                            profile_name, conversation_id, user_text, full_reply
+                        )
+                    )
                 await websocket.send_json(
                     {
                         "seq": end_seq,
@@ -847,9 +970,14 @@ async def create_shared_skill(
     body: SharedSkillBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    return {
-        "skill": storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=True)
-    }
+    skill = storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=True)
+    await openviking_client.sync_shared_skill(
+        slug=skill["name"],
+        title=skill.get("title", skill["name"]),
+        description=skill.get("description", ""),
+        content=skill.get("content", ""),
+    )
+    return {"skill": skill}
 
 
 @app.put("/api/v1/skills/shared/{name}")
@@ -858,9 +986,14 @@ async def update_shared_skill(
     body: SharedSkillBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    return {
-        "skill": storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=False)
-    }
+    skill = storage.upsert_shared_skill(name, body.dict(), caller.user_id, is_create=False)
+    await openviking_client.sync_shared_skill(
+        slug=skill["name"],
+        title=skill.get("title", skill["name"]),
+        description=skill.get("description", ""),
+        content=skill.get("content", ""),
+    )
+    return {"skill": skill}
 
 
 @app.delete("/api/v1/skills/shared/{name}")
@@ -868,6 +1001,7 @@ async def delete_shared_skill(
     name: str, caller: CallerContext = Depends(verify_bridge_caller)
 ):
     storage.delete_shared_skill(name, caller.user_id)
+    await openviking_client.delete_shared_skill(name)
     return {"ok": True}
 
 
@@ -1034,7 +1168,7 @@ async def list_kbs(_caller: CallerContext = Depends(verify_bridge_caller)):
 async def create_kb(
     body: CreateKbBody, caller: CallerContext = Depends(verify_bridge_caller)
 ):
-    return {"knowledge_base": storage.create_kb(body.name, body.description, caller.user_id)}
+    return {"knowledge_base": await openviking_client.create_kb(body.name, body.description, caller.user_id)}
 
 
 @app.post("/api/v1/knowledge-bases/{kb_id}/documents")
@@ -1054,7 +1188,7 @@ async def upload_kb_document(
         if total > max_bytes:
             raise_api_error(413, ErrorCode.FILE_TOO_LARGE, "文件超过单文件上限（50 MB）")
         chunks.append(chunk)
-    doc = storage.add_kb_document(kb_id, file.filename or "untitled.md", b"".join(chunks))
+    doc = await openviking_client.upload_document(kb_id, file.filename or "untitled.md", b"".join(chunks))
     return {"document": doc}
 
 
@@ -1062,7 +1196,7 @@ async def upload_kb_document(
 async def delete_kb_document(
     kb_id: str, doc_id: str, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
-    storage.delete_kb_document(kb_id, doc_id)
+    await openviking_client.delete_document(kb_id, doc_id)
     return {"ok": True}
 
 
@@ -1070,6 +1204,7 @@ async def delete_kb_document(
 async def reindex_kb(
     kb_id: str, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
+    await openviking_client.reindex_kb(kb_id)
     return {"ok": True, "kb_id": kb_id, "message": "OpenViking 已触发增量重索引"}
 
 
@@ -1077,7 +1212,21 @@ async def reindex_kb(
 async def recall_kb(
     body: RecallBody, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
-    return {"hits": storage.recall_kb(body.query, body.profile)}
+    return {"hits": await openviking_client.find_l0(body.query, profile_name=body.profile)}
+
+
+@app.post("/api/v1/knowledge-bases/overview")
+async def overview_kb(
+    body: KbUriBody, _caller: CallerContext = Depends(verify_bridge_caller)
+):
+    return await openviking_client.overview_l1(body.uri, profile_name=body.profile)
+
+
+@app.post("/api/v1/knowledge-bases/read")
+async def read_kb(
+    body: KbUriBody, _caller: CallerContext = Depends(verify_bridge_caller)
+):
+    return await openviking_client.read_l2(body.uri, profile_name=body.profile)
 
 
 @app.get("/api/v1/profiles/{name}/memories")
@@ -1088,7 +1237,7 @@ async def list_profile_memories(
     return {
         "profile": cfg["name"],
         "viking_uri": f"viking://user/{cfg['name']}/memories/",
-        "items": storage.list_profile_memories(cfg["name"]),
+        "items": await openviking_client.list_memories(cfg["name"]),
     }
 
 
@@ -1097,7 +1246,7 @@ async def delete_profile_memory(
     name: str, memory_id: str, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
     cfg = storage.get_profile_config(name)
-    storage.delete_profile_memory(cfg["name"], memory_id)
+    await openviking_client.delete_memory(cfg["name"], memory_id)
     return {"ok": True}
 
 
@@ -1168,7 +1317,10 @@ async def _execute_single_shot_task(task_id: str, user_id: str) -> None:
         await process_pool.acquire_activity(agent_name, "task")
         acquired = True
 
-        acp_session_id = await client.new_session(cwd=str(storage.profile_dir(agent_name)))
+        acp_session_id = await client.new_session(
+            cwd=str(storage.profile_dir(agent_name)),
+            mcp_servers=_build_session_mcp_servers(agent_name),
+        )
         process_pool.bind_session_audit_context(
             agent_name, acp_session_id, "task", task_id, user_id
         )
@@ -1183,11 +1335,16 @@ async def _execute_single_shot_task(task_id: str, user_id: str) -> None:
                     collected_chunks.append(str(content["text"]))
 
         output_schema = task.get("output_schema") or {}
-        prompt_text = task["input"]
+        mem_ctx = await openviking_client.prefetch_memories(agent_name, task["input"])
+        prompt_text = (
+            f'<long_term_memories profile="{agent_name}">\n{mem_ctx}\n</long_term_memories>\n\n{task["input"]}'
+            if mem_ctx
+            else task["input"]
+        )
         if output_schema:
             schema_json = json.dumps(output_schema, ensure_ascii=False)
             prompt_text = (
-                f"{task['input']}\n\n"
+                f"{prompt_text}\n\n"
                 "[STRUCTURED_OUTPUT_SCHEMA]\n"
                 "请严格仅输出符合以下 JSON Schema 的合法 JSON，不要附带额外解释或 Markdown 围栏：\n"
                 f"{schema_json}"
@@ -1370,10 +1527,12 @@ async def list_runtime_processes(_caller: CallerContext = Depends(verify_bridge_
                 **rt,
             }
         )
+    ov_health = await openviking_client.health()
     return {
         "max_processes": bridge_settings.max_processes,
         "idle_timeout_min": bridge_settings.idle_timeout_min,
         "hermes_version": f"{bridge_settings.hermes_version} ({bridge_settings.acp_mode})",
+        "openviking": ov_health,
         "items": items,
     }
 

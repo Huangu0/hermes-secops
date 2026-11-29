@@ -42,6 +42,8 @@ const runtimeMeta = ref({
   max_processes: 6,
   idle_timeout_min: 15,
   hermes_version: '0.23.1',
+  openviking_mode: 'embedded',
+  openviking_status: 'embedded',
 });
 const snapshots = ref<ConfigSnapshotItem[]>([]);
 const permissionLogs = ref<PermissionLogItem[]>([]);
@@ -84,6 +86,8 @@ async function loadAll() {
       max_processes: procRes.max_processes,
       idle_timeout_min: procRes.idle_timeout_min,
       hermes_version: procRes.hermes_version,
+      openviking_mode: procRes.openviking?.mode || 'embedded',
+      openviking_status: procRes.openviking?.status || 'embedded',
     };
     snapshots.value = snapRes.items;
     permissionLogs.value = permRes.items;
@@ -278,7 +282,7 @@ onMounted(() => {
 
       <!-- Tab 2: ACP Process Pool -->
       <div v-else-if="activeTab === 'runtime'" class="max-w-6xl mx-auto space-y-4">
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+        <div class="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
           <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
             <div class="text-[12px] text-slate-500">运行中 ACP 进程 / 上限</div>
             <div class="text-[22px] font-semibold mt-1 font-mono">
@@ -296,6 +300,12 @@ onMounted(() => {
             <div class="text-[12px] text-slate-500">容器总 ACP RSS 占用</div>
             <div class="text-[22px] font-semibold mt-1 font-mono">
               {{ processes.reduce((acc, p) => acc + p.memory_rss_mb, 0) }} MB
+            </div>
+          </div>
+          <div class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-4">
+            <div class="text-[12px] text-slate-500">OpenViking 知识服务</div>
+            <div class="text-[18px] font-semibold mt-1.5 font-mono">
+              {{ runtimeMeta.openviking_mode }} ({{ runtimeMeta.openviking_status }})
             </div>
           </div>
         </div>

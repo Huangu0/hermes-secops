@@ -1,0 +1,20 @@
+{
+  "storage": {
+    "workspace": "/app/.openviking/workspace"
+  },
+  "embedding": {
+    "dense": {
+      "provider": "openai",
+      "api_base": "https://your-embedding-gateway.internal/v1",
+      "api_key": "REPLACE_WITH_EMBEDDING_API_KEY",
+      "model": "text-embedding-3-small",
+      "dimension": 1536
+    }
+  },
+  "vlm": {
+    "provider": "openai",
+    "api_base": "https://your-llm-gateway.internal/v1",
+    "api_key": "REPLACE_WITH_VLM_API_KEY",
+    "model": "qwen3-72b-secops"
+  }
+}

@@ -117,20 +117,148 @@ async def list_models():
     }
 
 
+def _find_kb_tool_name(tools: List[Dict[str, Any]], target: str = "kb_find") -> str:
+    for item in tools or []:
+        fn = item.get("function") if isinstance(item, dict) else None
+        name = str((fn or {}).get("name") or "")
+        if name == target or name.endswith(f"_{target}") or target in name:
+            return name
+    return ""
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()
     model = body.get("model", "qwen3-72b-secops")
     stream = bool(body.get("stream", False))
     messages = body.get("messages") or []
+    tools = body.get("tools") or []
     user_text = _extract_last_user_prompt(messages)
 
     if "[simulate_timeout]" in user_text:
         await asyncio.sleep(12.0)
 
-    reply_text = _build_reply_text(model, user_text)
     comp_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
+    last_msg = messages[-1] if messages else {}
+    kb_find_tool = _find_kb_tool_name(tools, "kb_find")
+
+    # Turn 1 of [kb_probe]: trigger real Hermes ACP -> MCP stdio tool call (kb_find)
+    if "[kb_probe]" in user_text and last_msg.get("role") != "tool" and kb_find_tool:
+        tool_args = json.dumps({"query": "powershell c2", "limit": 3}, ensure_ascii=False)
+        if not stream:
+            return JSONResponse(
+                {
+                    "id": comp_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_kb_probe_1",
+                                        "type": "function",
+                                        "function": {"name": kb_find_tool, "arguments": tool_args},
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                }
+            )
+
+        async def tool_sse_gen():
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_kb_probe_1",
+                                            "type": "function",
+                                            "function": {"name": kb_find_tool, "arguments": ""},
+                                        }
+                                    ],
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {"arguments": tool_args},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            yield (
+                "data: "
+                + json.dumps(
+                    {
+                        "id": comp_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n\n"
+            )
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(tool_sse_gen(), media_type="text/event-stream")
+
+    # Turn 2 after MCP tool execution: summarize real kb_find result returned by openviking_mcp.py
+    if last_msg.get("role") == "tool":
+        tool_out = str(last_msg.get("content") or "")
+        reply_text = (
+            f"### Option C OpenViking MCP 渐进式检索联调结论\n\n"
+            f"- **模型**：`{model}`（已完成 MCP `kb_find` 工具调用回合）\n"
+            f"- **MCP 工具返回片段**：\n```json\n{tool_out[:900]}\n```\n"
+        )
+    else:
+        reply_text = _build_reply_text(model, user_text)
 
     if not stream:
         return JSONResponse(

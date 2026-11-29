@@ -228,7 +228,34 @@ export interface RecallHitItem {
   viking_uri: string;
   filename: string;
   score: number;
+  abstract?: string;
   snippet: string;
+}
+
+export interface KbOverviewResult {
+  uri: string;
+  kb_id: string;
+  filename: string;
+  layer: 'L1_overview';
+  overview: string;
+  source: string;
+}
+
+export interface KbReadResult {
+  uri: string;
+  kb_id: string;
+  filename: string;
+  layer: 'L2_detail';
+  content: string;
+  truncated: boolean;
+  source: string;
+}
+
+export interface OpenVikingHealthInfo {
+  mode: string;
+  status: string;
+  url: string;
+  error?: string;
 }
 
 export interface OpenVikingMemoryItem {

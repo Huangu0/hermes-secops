@@ -3,11 +3,14 @@ import type {
   ConfigSnapshotItem,
   ConversationItem,
   KbDocumentItem,
+  KbOverviewResult,
+  KbReadResult,
   KnowledgeBaseItem,
   MachineSkillItem,
   McpServerItem,
   MessageItem,
   MgmtAuditItem,
+  OpenVikingHealthInfo,
   OpenVikingMemoryItem,
   PermissionLogItem,
   PlatformMePayload,
@@ -240,6 +243,16 @@ export const platformApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  overviewKbDoc: (payload: { uri: string; profile?: string }) =>
+    apiRequest<KbOverviewResult>('/api/v1/knowledge-bases/overview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  readKbDoc: (payload: { uri: string; profile?: string }) =>
+    apiRequest<KbReadResult>('/api/v1/knowledge-bases/read', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listProfileMemories: (profileName: string) =>
     apiRequest<{
       profile: string;
@@ -299,6 +312,7 @@ export const platformApi = {
       max_processes: number;
       idle_timeout_min: number;
       hermes_version: string;
+      openviking?: OpenVikingHealthInfo;
       items: RuntimeProcessItem[];
     }>('/api/v1/runtime/processes'),
   listSnapshots: () =>
