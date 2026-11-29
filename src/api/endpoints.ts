@@ -1,0 +1,318 @@
+import { apiRequest } from './http';
+import type {
+  ConfigSnapshotItem,
+  ConversationItem,
+  KbDocumentItem,
+  KnowledgeBaseItem,
+  MachineSkillItem,
+  McpServerItem,
+  MessageItem,
+  MgmtAuditItem,
+  OpenVikingMemoryItem,
+  PermissionLogItem,
+  PlatformMePayload,
+  ProfileItem,
+  ProviderItem,
+  RecallHitItem,
+  RuntimeProcessItem,
+  SharedSkillItem,
+  TaskRunItem,
+  ToolsetMetadataItem,
+  WorkbenchAgentItem,
+} from '../types';
+
+export const platformApi = {
+  getMe: () => apiRequest<PlatformMePayload>('/api/v1/me'),
+
+  // 1. Workbench Agents & Conversations
+  listEnabledAgents: () =>
+    apiRequest<{ items: WorkbenchAgentItem[] }>('/api/v1/agents?enabled=true'),
+  listConversations: (includeArchived = false) =>
+    apiRequest<{ items: ConversationItem[] }>(
+      `/api/v1/conversations?include_archived=${includeArchived}`
+    ),
+  createConversation: (payload: {
+    profile: string;
+    title?: string;
+    source_type?: 'manual' | 'alert' | 'ticket';
+    source_id?: string;
+    initial_context?: string;
+  }) =>
+    apiRequest<{ conversation: ConversationItem }>('/api/v1/conversations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  archiveConversation: (conversationId: string) =>
+    apiRequest<{ conversation: ConversationItem }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/archive`,
+      { method: 'PATCH' }
+    ),
+  getMessages: (conversationId: string, afterSeq = 0) =>
+    apiRequest<{ items: MessageItem[]; last_seq: number }>(
+      `/api/v1/conversations/${encodeURIComponent(conversationId)}/messages?after_seq=${afterSeq}`
+    ),
+  getToolFullOutput: (messageId: string) =>
+    apiRequest<{ message_id: string; output: string }>(
+      `/api/v1/messages/${encodeURIComponent(messageId)}/tool-output`
+    ),
+
+  // 2. Profiles (1 Agent = 1 Profile)
+  listProfiles: () => apiRequest<{ items: ProfileItem[] }>('/api/v1/profiles'),
+  createProfile: (payload: {
+    name: string;
+    display_name: string;
+    description: string;
+    tier: 'resident' | 'on_demand';
+    task_concurrency_limit: number;
+    model: string;
+    reasoning_effort: ProfileItem['reasoning_effort'];
+    agents_md: string;
+    soul_md: string;
+    use_default_tools: boolean;
+    bound_kb_ids: string[];
+  }) =>
+    apiRequest<{ profile: ProfileItem }>('/api/v1/profiles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateProfile: (
+    name: string,
+    payload: Partial<
+      Pick<
+        ProfileItem,
+        | 'display_name'
+        | 'description'
+        | 'enabled'
+        | 'tier'
+        | 'task_concurrency_limit'
+        | 'model'
+        | 'provider_id'
+        | 'reasoning_effort'
+        | 'agents_md'
+        | 'soul_md'
+        | 'enabled_toolsets'
+        | 'shared_skills'
+        | 'bound_kb_ids'
+      >
+    >
+  ) =>
+    apiRequest<{ profile: ProfileItem }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteProfile: (name: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/profiles/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+  restartProfile: (name: string) =>
+    apiRequest<{ profile: ProfileItem }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}/restart`,
+      { method: 'POST' }
+    ),
+
+  // 3. Skills (OpenViking Shared + Machine Read-Only)
+  listSharedSkills: () =>
+    apiRequest<{ items: SharedSkillItem[] }>('/api/v1/skills/shared'),
+  createSharedSkill: (
+    name: string,
+    payload: {
+      title: string;
+      category: string;
+      description: string;
+      allowed_tools: string[];
+      tags: string[];
+      content: string;
+    }
+  ) =>
+    apiRequest<{ skill: SharedSkillItem }>(
+      `/api/v1/skills/shared/${encodeURIComponent(name)}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  updateSharedSkill: (
+    name: string,
+    payload: {
+      title: string;
+      category: string;
+      description: string;
+      allowed_tools: string[];
+      tags: string[];
+      content: string;
+    }
+  ) =>
+    apiRequest<{ skill: SharedSkillItem }>(
+      `/api/v1/skills/shared/${encodeURIComponent(name)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  deleteSharedSkill: (name: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/skills/shared/${encodeURIComponent(name)}`,
+      { method: 'DELETE' }
+    ),
+  listMachineSkills: () =>
+    apiRequest<{ items: MachineSkillItem[] }>('/api/v1/skills/machine'),
+  syncProfileSkills: (profileName: string) =>
+    apiRequest<{
+      profile: ProfileItem;
+      synced_skills: string[];
+      snapshot_id: string;
+    }>(`/api/v1/profiles/${encodeURIComponent(profileName)}/skills/sync`, {
+      method: 'POST',
+    }),
+
+  // 4. Tools & Per-Profile MCP
+  listToolsetMetadata: () =>
+    apiRequest<{ items: ToolsetMetadataItem[] }>('/api/v1/toolsets/metadata'),
+  updateToolsetMetadata: (payload: {
+    toolset_id: string;
+    risk_level?: 'low' | 'medium' | 'high';
+    is_default?: boolean;
+  }) =>
+    apiRequest<{ item: ToolsetMetadataItem }>('/api/v1/toolsets/metadata', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  listProfileMcp: (profileName: string) =>
+    apiRequest<{ items: McpServerItem[] }>(
+      `/api/v1/profiles/${encodeURIComponent(profileName)}/mcp-servers`
+    ),
+  addProfileMcp: (
+    profileName: string,
+    payload: {
+      name: string;
+      category: string;
+      transport: 'http' | 'stdio';
+      target: string;
+      secret?: string;
+      tools: string[];
+    }
+  ) =>
+    apiRequest<{ server: McpServerItem }>(
+      `/api/v1/profiles/${encodeURIComponent(profileName)}/mcp-servers`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  deleteProfileMcp: (profileName: string, mcpId: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/profiles/${encodeURIComponent(profileName)}/mcp-servers/${encodeURIComponent(mcpId)}`,
+      { method: 'DELETE' }
+    ),
+  testProfileMcp: (profileName: string, mcpId: string) =>
+    apiRequest<{ ok: boolean; latency_ms: number; discovered_tools: string[] }>(
+      `/api/v1/profiles/${encodeURIComponent(profileName)}/mcp-servers/${encodeURIComponent(mcpId)}/test`,
+      { method: 'POST' }
+    ),
+  copyProfileMcp: (
+    sourceProfile: string,
+    payload: { mcp_id: string; target_profiles: string[] }
+  ) =>
+    apiRequest<{ copied_to: string[] }>(
+      `/api/v1/profiles/${encodeURIComponent(sourceProfile)}/mcp-servers/copy`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  // 5. OpenViking Knowledge Bases & Per-Agent Memories
+  listKnowledgeBases: () =>
+    apiRequest<{ items: KnowledgeBaseItem[] }>('/api/v1/knowledge-bases'),
+  createKnowledgeBase: (payload: { name: string; description: string }) =>
+    apiRequest<{ knowledge_base: KnowledgeBaseItem }>('/api/v1/knowledge-bases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  uploadKbDocument: (kbId: string, file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    return apiRequest<{ document: KbDocumentItem }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents`,
+      { method: 'POST', body: form }
+    );
+  },
+  deleteKbDocument: (kbId: string, docId: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE' }
+    ),
+  reindexKb: (kbId: string) =>
+    apiRequest<{ ok: boolean; message: string }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/reindex`,
+      { method: 'POST' }
+    ),
+  recallKb: (payload: { query: string; profile?: string }) =>
+    apiRequest<{ hits: RecallHitItem[] }>('/api/v1/knowledge-bases/recall', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listProfileMemories: (profileName: string) =>
+    apiRequest<{
+      profile: string;
+      viking_uri: string;
+      items: OpenVikingMemoryItem[];
+    }>(`/api/v1/profiles/${encodeURIComponent(profileName)}/memories`),
+  deleteProfileMemory: (profileName: string, memoryId: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/profiles/${encodeURIComponent(profileName)}/memories/${encodeURIComponent(memoryId)}`,
+      { method: 'DELETE' }
+    ),
+
+  // 6. Providers & Models
+  listProviders: () =>
+    apiRequest<{ items: ProviderItem[] }>('/api/v1/providers'),
+  applyProviderSecret: (payload: {
+    provider_id: string;
+    api_key: string;
+    base_url?: string;
+    target_profiles: string[];
+  }) =>
+    apiRequest<{
+      provider: ProviderItem;
+      applied_profiles: string[];
+      snapshot_id: string;
+    }>('/api/v1/providers/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // 7. Single-Shot Tasks
+  listTasks: () => apiRequest<{ items: TaskRunItem[] }>('/api/v1/tasks'),
+  submitTask: (payload: {
+    agent: string;
+    input: string;
+    output_schema?: Record<string, unknown>;
+    idempotency_key?: string;
+    timeout_sec: number;
+  }) =>
+    apiRequest<{ task: TaskRunItem }>('/api/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getTask: (taskId: string) =>
+    apiRequest<{ task: TaskRunItem }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}`
+    ),
+  cancelTask: (taskId: string) =>
+    apiRequest<{ task: TaskRunItem }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  // 8. Runtime Processes, Snapshots & Audits
+  listRuntimeProcesses: () =>
+    apiRequest<{
+      max_processes: number;
+      idle_timeout_min: number;
+      hermes_version: string;
+      items: RuntimeProcessItem[];
+    }>('/api/v1/runtime/processes'),
+  listSnapshots: () =>
+    apiRequest<{ items: ConfigSnapshotItem[] }>('/api/v1/snapshots'),
+  rollbackSnapshot: (snapshotId: string) =>
+    apiRequest<{
+      ok: boolean;
+      snapshot_id: string;
+      restarted_profiles: string[];
+    }>(`/api/v1/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {
+      method: 'POST',
+    }),
+  listPermissionLogs: () =>
+    apiRequest<{ items: PermissionLogItem[] }>('/api/v1/audit/permissions'),
+  listMgmtAudits: () =>
+    apiRequest<{ items: MgmtAuditItem[] }>('/api/v1/audit/management'),
+};

@@ -1,0 +1,1879 @@
+import asyncio
+import copy
+from datetime import datetime
+import hashlib
+import json
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from fastapi import WebSocket, WebSocketDisconnect
+
+from backend.errors import ErrorCode, raise_api_error
+from backend.platform_deps import CurrentUser
+
+
+def _now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _short_hash(seed: str) -> str:
+    return hashlib.sha1(f"{seed}-{time.time()}".encode("utf-8")).hexdigest()[:7]
+
+
+class MockBridgeStore:
+    """
+    Stateful in-memory simulation of the Runtime container's agent-bridge (v1.2).
+    Used when BRIDGE_MODE=mock so frontend & platform backend can develop/verify full v1.2 contracts
+    without a live Hermes 0.23.1 + OpenViking container.
+    """
+
+    def __init__(self) -> None:
+        self.max_processes = 6
+        self.idle_timeout_min = 15
+        self._pid_counter = 24100
+        self._cancel_flags: Dict[str, bool] = {}
+
+        # Global built-in toolset metadata (v1.2 §3.2: risk level + default tag)
+        self.toolsets_metadata: List[Dict[str, Any]] = [
+            {
+                "id": "siem_query",
+                "name": "siem_query",
+                "category": "日志与取证",
+                "desc": "查询 SIEM / ELK 告警与安全日志（只读）",
+                "risk_level": "low",
+                "is_default": True,
+            },
+            {
+                "id": "cmdb_asset_lookup",
+                "name": "cmdb_asset_lookup",
+                "category": "资产与台账",
+                "desc": "检索主机资产画像、负责人与业务归属（只读）",
+                "risk_level": "low",
+                "is_default": True,
+            },
+            {
+                "id": "threat_intel_lookup",
+                "name": "threat_intel_lookup",
+                "category": "威胁情报",
+                "desc": "查询 IOC（IP / 域名 / 文件 Hash）威胁情报（只读）",
+                "risk_level": "low",
+                "is_default": True,
+            },
+            {
+                "id": "openviking_search",
+                "name": "openviking_search",
+                "category": "知识与记忆",
+                "desc": "主动调用 OpenViking 检索绑定的知识库目录（只读）",
+                "risk_level": "low",
+                "is_default": True,
+            },
+            {
+                "id": "sec_product_inspect",
+                "name": "sec_product_inspect",
+                "category": "安全产品运维",
+                "desc": "查看 WAF / EDR / 防火墙策略与健康状态（只读）",
+                "risk_level": "medium",
+                "is_default": False,
+            },
+            {
+                "id": "workspace_file_read",
+                "name": "workspace_file_read",
+                "category": "文件与工作区",
+                "desc": "读取 Profile 工作区受限目录内的报告与样本摘要",
+                "risk_level": "medium",
+                "is_default": False,
+            },
+            {
+                "id": "terminal_exec",
+                "name": "terminal_exec",
+                "category": "高危执行（受限）",
+                "desc": "在 profile 隔离目录内执行受限诊断命令（YOLO 下谨慎授予）",
+                "risk_level": "high",
+                "is_default": False,
+            },
+        ]
+
+        # Providers (credentials write-only; never echo plaintext)
+        self.providers: List[Dict[str, Any]] = [
+            {
+                "id": "prov-internal-gateway",
+                "name": "内网安全大模型网关",
+                "protocol": "OpenAI 兼容",
+                "base_url": "http://10.20.8.50:8080/v1",
+                "configured": True,
+                "api_key_masked": "sk-sec-••••••9a4f",
+                "latency_ms": 210,
+                "applied_profiles": ["incident-triage", "sec-product-ops", "biz-consult"],
+                "models": [
+                    {
+                        "id": "qwen3-72b-secops",
+                        "display_name": "Qwen3-72B SecOps",
+                        "context_window": "128K",
+                        "capability": "对话推理",
+                        "enabled": True,
+                    },
+                    {
+                        "id": "deepseek-r1-32b-internal",
+                        "display_name": "DeepSeek-R1-32B（内网推理）",
+                        "context_window": "64K",
+                        "capability": "对话推理",
+                        "enabled": True,
+                    },
+                ],
+            },
+            {
+                "id": "prov-embedding-vlm",
+                "name": "内网 Embedding / VLM 引擎",
+                "protocol": "vLLM / Ollama",
+                "base_url": "http://10.20.8.52:11434/v1",
+                "configured": True,
+                "api_key_masked": "local-••••••0012",
+                "latency_ms": 68,
+                "applied_profiles": ["incident-triage", "sec-product-ops"],
+                "models": [
+                    {
+                        "id": "bge-m3-zh",
+                        "display_name": "BGE-M3 中文安全向量模型",
+                        "context_window": "8K",
+                        "capability": "向量 Embedding",
+                        "enabled": True,
+                    },
+                    {
+                        "id": "qwen2.5-vl-7b",
+                        "display_name": "Qwen2.5-VL-7B（文档解析）",
+                        "context_window": "32K",
+                        "capability": "视觉多模态",
+                        "enabled": True,
+                    },
+                ],
+            },
+        ]
+
+        # OpenViking Shared Skills (viking://agent/skills/<name>/)
+        self.shared_skills: List[Dict[str, Any]] = [
+            {
+                "name": "alert-triage-sop",
+                "title": "告警分级研判 SOP",
+                "category": "事件研判",
+                "viking_uri": "viking://agent/skills/alert-triage-sop/",
+                "description": "按五步法完成 EDR/SIEM 告警核实、IOC 关联、误报排除与只读处置建议输出。",
+                "allowed_tools": ["siem_query", "cmdb_asset_lookup", "threat_intel_lookup"],
+                "tags": ["soc", "triage", "readonly"],
+                "updated_at": "2026-11-27 18:20:00",
+                "content": (
+                    "---\n"
+                    "name: alert-triage-sop\n"
+                    "description: 告警分级研判与只读取证流程\n"
+                    "allowed-tools: [siem_query, cmdb_asset_lookup, threat_intel_lookup]\n"
+                    "tags: [soc, triage]\n"
+                    "---\n\n"
+                    "# 告警分级研判 SOP\n\n"
+                    "1. 先查询 CMDB 资产归属与业务重要性。\n"
+                    "2. 关联近 24 小时 SIEM 日志确认进程树与外联频次。\n"
+                    "3. 对可疑 IP/域名/Hash 执行威胁情报核验。\n"
+                    "4. 输出结构化结论（verdict / confidence / iocs / suggested_action），**禁止直接执行阻断动作**。\n"
+                ),
+            },
+            {
+                "name": "waf-false-positive-check",
+                "title": "WAF 误报核查与加白规范",
+                "category": "产品运维",
+                "viking_uri": "viking://agent/skills/waf-false-positive-check/",
+                "description": "结合 WAF 规则文档与业务接口特征判断是否误报，生成最小粒度例外规则建议。",
+                "allowed_tools": ["sec_product_inspect", "openviking_search"],
+                "tags": ["waf", "ops"],
+                "updated_at": "2026-11-26 14:10:00",
+                "content": (
+                    "---\n"
+                    "name: waf-false-positive-check\n"
+                    "description: WAF 规则误报排查与精准加白建议\n"
+                    "allowed-tools: [sec_product_inspect, openviking_search]\n"
+                    "tags: [waf, ops]\n"
+                    "---\n\n"
+                    "# WAF 误报核查规范\n\n"
+                    "1. 检索产品文档确认规则 ID 对应的检测特征。\n"
+                    "2. 校验请求路径、参数名与业务白名单基线。\n"
+                    "3. 给出精确到 URI + 参数名的最小加白建议，避免全局关闭规则。\n"
+                ),
+            },
+            {
+                "name": "ioc-enrichment-report",
+                "title": "IOC 情报富化简报",
+                "category": "威胁情报",
+                "viking_uri": "viking://agent/skills/ioc-enrichment-report/",
+                "description": "汇总外部与内部威胁情报命中记录，生成可直接附带至工单的简明情报卡片。",
+                "allowed_tools": ["threat_intel_lookup", "openviking_search"],
+                "tags": ["ioc", "intel"],
+                "updated_at": "2026-11-25 11:05:00",
+                "content": (
+                    "---\n"
+                    "name: ioc-enrichment-report\n"
+                    "description: IOC 情报聚合与置信度评估\n"
+                    "allowed-tools: [threat_intel_lookup, openviking_search]\n"
+                    "tags: [ioc, intel]\n"
+                    "---\n\n"
+                    "# IOC 情报富化简报\n\n"
+                    "- 列出命中来源、首次/最近活跃时间、归属家族与关联样本。\n"
+                    "- 明确标注置信度（0.0-1.0）与核验时间。\n"
+                ),
+            },
+        ]
+
+        # Machine-level built-in skills (Dashboard read-only catalog)
+        self.machine_skills: List[Dict[str, Any]] = [
+            {
+                "name": "hermes-core-structured-output",
+                "title": "结构化研判输出规范（内置）",
+                "category": "系统内置",
+                "source": "machine",
+                "read_only": True,
+                "version": "0.23.1",
+                "description": "Hermes 0.23.1 镜像内置技能，保证单次任务与工作台输出严格遵循 JSON Schema。",
+                "content": "# Hermes Built-in Structured Output\n\n随 Hermes 0.23.1 运行时发布（只读）。用于规范 JSON Schema 约束输出。",
+            },
+            {
+                "name": "hermes-secops-log-parser",
+                "title": "安全日志字段解析器（内置）",
+                "category": "日志与取证",
+                "source": "machine",
+                "read_only": True,
+                "version": "0.23.1",
+                "description": "解析常见 CEF / Syslog / EDR JSON 告警字段，提取关键实体与时间线。",
+                "content": "# SecOps Log Parser\n\n随 Hermes 0.23.1 运行时发布（只读）。支持 CEF、Syslog 及主流 EDR 告警 JSON 提取。",
+            },
+        ]
+
+        # 3 finalized v1.6/v1.2 Profiles (1 Agent = 1 Profile, NO lightweight agents)
+        self.profiles: Dict[str, Dict[str, Any]] = {
+            "incident-triage": {
+                "name": "incident-triage",
+                "display_name": "事件研判助手",
+                "description": "告警/事件研判与只读取证；单次任务调试的核心目标智能体",
+                "enabled": True,
+                "tier": "resident",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": (
+                    "# 事件研判助手 (AGENTS.md)\n\n"
+                    "- 职责：协助 SOC 分析师开展告警分级研判、日志关联与威胁情报核验。\n"
+                    "- 安全红线：仅使用只读查询工具，禁止执行阻断、隔离、删除等处置动作；所有处置建议写入 `suggested_action` 供人工或剧本审批执行。\n"
+                    "- 记忆策略：关闭原生 MEMORY.md，长期岗位经验统一沉淀至 OpenViking。\n"
+                ),
+                "soul_md": (
+                    "# 角色定位 (SOUL.md)\n\n"
+                    "你是资深 L2/L3 安全运营研判专家。结论先行、证据链完整、不臆测未查证的资产或日志字段。\n"
+                ),
+                "enabled_toolsets": [
+                    "siem_query",
+                    "cmdb_asset_lookup",
+                    "threat_intel_lookup",
+                    "openviking_search",
+                ],
+                "shared_skills": ["alert-triage-sop", "ioc-enrichment-report"],
+                "synced_shared_skills": ["alert-triage-sop", "ioc-enrichment-report"],
+                "last_skill_sync_at": "2026-11-28 06:10:00",
+                "profile_skills": ["hermes-core-structured-output", "hermes-secops-log-parser"],
+                "bound_kb_ids": ["kb-playbook", "kb-threat-intel"],
+                "mcp_servers": [
+                    {
+                        "id": "mcp-siem-readonly",
+                        "name": "SIEM 只读检索 MCP",
+                        "category": "日志与取证",
+                        "transport": "http",
+                        "target": "http://10.20.12.15:9201/mcp",
+                        "status": "connected",
+                        "secret_configured": True,
+                        "secret_masked": "siem-ro-••••4b21",
+                        "tools": ["search_siem_alerts", "query_process_tree", "get_netflow_summary"],
+                    },
+                    {
+                        "id": "mcp-ti-hub",
+                        "name": "威胁情报查询 MCP",
+                        "category": "威胁情报",
+                        "transport": "http",
+                        "target": "http://10.20.12.22:9202/mcp",
+                        "status": "connected",
+                        "secret_configured": True,
+                        "secret_masked": "ti-key-••••8e10",
+                        "tools": ["lookup_ip_reputation", "lookup_file_hash"],
+                    },
+                ],
+                "runtime": {
+                    "status": "running",  # running | stopped | pending_recycle
+                    "pid": 24101,
+                    "active_sessions": 1,
+                    "active_tasks": 0,
+                    "memory_rss_mb": 412,
+                    "last_active_at": _now_iso(),
+                    "pending_config_change": False,
+                },
+            },
+            "sec-product-ops": {
+                "name": "sec-product-ops",
+                "display_name": "安全产品维护助手",
+                "description": "安全产品运维问答、WAF/EDR 规则核查与维护辅助",
+                "enabled": True,
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": (
+                    "# 安全产品维护助手 (AGENTS.md)\n\n"
+                    "- 职责：解答 WAF、EDR、防火墙等安全产品日常运维与规则误报核查问题。\n"
+                    "- 原则：优先查阅 OpenViking 产品手册，再调用只读状态查看工具；仅提供变更建议与最小粒度加白方案。\n"
+                ),
+                "soul_md": (
+                    "# 角色定位 (SOUL.md)\n\n"
+                    "你是熟悉全栈企业安全设备的运维架构师，回答精准、步骤清晰并标注风险提示。\n"
+                ),
+                "enabled_toolsets": ["sec_product_inspect", "openviking_search"],
+                "shared_skills": ["waf-false-positive-check"],
+                "synced_shared_skills": ["waf-false-positive-check"],
+                "last_skill_sync_at": "2026-11-28 05:30:00",
+                "profile_skills": ["hermes-core-structured-output"],
+                "bound_kb_ids": ["kb-product-ops"],
+                "mcp_servers": [
+                    {
+                        "id": "mcp-waf-status",
+                        "name": "边界 WAF 状态只读 MCP",
+                        "category": "安全产品运维",
+                        "transport": "http",
+                        "target": "http://10.20.15.30:9310/mcp",
+                        "status": "connected",
+                        "secret_configured": True,
+                        "secret_masked": "waf-ro-••••11c9",
+                        "tools": ["list_waf_rules", "inspect_hit_logs"],
+                    }
+                ],
+                "runtime": {
+                    "status": "stopped",
+                    "pid": None,
+                    "active_sessions": 0,
+                    "active_tasks": 0,
+                    "memory_rss_mb": 0,
+                    "last_active_at": "2026-11-28 04:15:00",
+                    "pending_config_change": False,
+                },
+            },
+            "biz-consult": {
+                "name": "biz-consult",
+                "display_name": "业务咨询助手",
+                "description": "安全合规与业务安全咨询问答（极简工具集，原则上只检索不执行）",
+                "enabled": True,
+                "tier": "on_demand",
+                "task_concurrency_limit": 2,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Low",
+                "agents_md": (
+                    "# 业务咨询助手 (AGENTS.md)\n\n"
+                    "- 职责：解答业务部门关于安全接入规范、等保要求与产品安全能力的咨询。\n"
+                    "- 工具约束：极简只读，原则上仅检索 OpenViking 知识库，不调用任何执行类工具。\n"
+                ),
+                "soul_md": (
+                    "# 角色定位 (SOUL.md)\n\n"
+                    "你是友好专业的安全业务顾问，用通俗易懂的语言回复业务研发与产品团队咨询。\n"
+                ),
+                "enabled_toolsets": ["openviking_search"],
+                "shared_skills": [],
+                "synced_shared_skills": [],
+                "last_skill_sync_at": "2026-11-27 20:00:00",
+                "profile_skills": [],
+                "bound_kb_ids": ["kb-biz-docs"],
+                "mcp_servers": [],
+                "runtime": {
+                    "status": "stopped",
+                    "pid": None,
+                    "active_sessions": 0,
+                    "active_tasks": 0,
+                    "memory_rss_mb": 0,
+                    "last_active_at": "2026-11-27 19:40:00",
+                    "pending_config_change": False,
+                },
+            },
+        }
+
+        # OpenViking Knowledge Bases (viking://resources/<kb>/)
+        self.knowledge_bases: List[Dict[str, Any]] = [
+            {
+                "id": "kb-playbook",
+                "name": "安全事件处置手册",
+                "viking_uri": "viking://resources/kb-playbook/",
+                "description": "勒索软件、Webshell、横向移动与高危告警分级响应 SOP 文档",
+                "status": "ready",
+                "documents": [
+                    {
+                        "id": "doc-pb-1",
+                        "filename": "勒索软件与异常PowerShell应急响应手册-v3.2.pdf",
+                        "size_kb": 1840,
+                        "status": "indexed",
+                        "chunks": 64,
+                        "updated_at": "2026-11-25 10:15:00",
+                    },
+                    {
+                        "id": "doc-pb-2",
+                        "filename": "核心业务区横向移动排查指南.md",
+                        "size_kb": 128,
+                        "status": "indexed",
+                        "chunks": 22,
+                        "updated_at": "2026-11-26 16:40:00",
+                    },
+                ],
+            },
+            {
+                "id": "kb-threat-intel",
+                "name": "威胁情报分析报告库",
+                "viking_uri": "viking://resources/kb-threat-intel/",
+                "description": "APT 组织画像、季度威胁简报与重点攻击手法复盘（非结构化文档）",
+                "status": "ready",
+                "documents": [
+                    {
+                        "id": "doc-ti-1",
+                        "filename": "2026Q4-境外C2基础设施特征简报.pdf",
+                        "size_kb": 960,
+                        "status": "indexed",
+                        "chunks": 38,
+                        "updated_at": "2026-11-27 09:30:00",
+                    }
+                ],
+            },
+            {
+                "id": "kb-product-ops",
+                "name": "安全产品文档与运维手册",
+                "viking_uri": "viking://resources/kb-product-ops/",
+                "description": "边界 WAF、EDR 探针、防火墙策略配置与常见误报排查手册",
+                "status": "ready",
+                "documents": [
+                    {
+                        "id": "doc-ops-1",
+                        "filename": "边界WAF核心规则集942xxx误报核查手册.md",
+                        "size_kb": 215,
+                        "status": "indexed",
+                        "chunks": 31,
+                        "updated_at": "2026-11-24 15:20:00",
+                    }
+                ],
+            },
+            {
+                "id": "kb-biz-docs",
+                "name": "业务与安全产品介绍文档",
+                "viking_uri": "viking://resources/kb-biz-docs/",
+                "description": "面向业务团队的安全接入规范、等保 FAQ 与安全能力目录",
+                "status": "ready",
+                "documents": [
+                    {
+                        "id": "doc-biz-1",
+                        "filename": "新业务上线安全评估与合规FAQ.md",
+                        "size_kb": 96,
+                        "status": "indexed",
+                        "chunks": 18,
+                        "updated_at": "2026-11-22 11:00:00",
+                    }
+                ],
+            },
+        ]
+
+        # OpenViking Per-Agent Long-Term Memories (viking://user/<profile>/memories/)
+        self.agent_memories: Dict[str, List[Dict[str, Any]]] = {
+            "incident-triage": [
+                {
+                    "id": "mem-it-1",
+                    "viking_uri": "viking://user/incident-triage/memories/m-001",
+                    "category": "误报基线",
+                    "summary": "财务批处理节点 fin-batch-02 每晚 02:00-02:15 会通过 PowerShell 触发合法账务对账脚本，签名方为 Corp-Internal-CA。",
+                    "source_conversation_id": "conv-1001",
+                    "committed_at": "2026-11-27 03:12:00",
+                },
+                {
+                    "id": "mem-it-2",
+                    "viking_uri": "viking://user/incident-triage/memories/m-002",
+                    "category": "研判经验",
+                    "summary": "外连 185.220.x.x 段且父进程为 w3wp.exe 或 powershell.exe -enc 时，历史确认恶意率超过 92%，应优先核查进程树与持久化计划任务。",
+                    "source_conversation_id": "conv-1001",
+                    "committed_at": "2026-11-27 15:44:00",
+                },
+            ],
+            "sec-product-ops": [
+                {
+                    "id": "mem-ops-1",
+                    "viking_uri": "viking://user/sec-product-ops/memories/m-001",
+                    "category": "规则排障",
+                    "summary": "财务结算导出接口 /api/v2/settlement/export 的 filterExpr 参数含合法 SQL 关键字，若需加白仅对单参数放行，严禁关闭整条 942100 规则。",
+                    "source_conversation_id": "conv-1002",
+                    "committed_at": "2026-11-26 17:08:00",
+                }
+            ],
+            "biz-consult": [
+                {
+                    "id": "mem-biz-1",
+                    "viking_uri": "viking://user/biz-consult/memories/m-001",
+                    "category": "高频咨询",
+                    "summary": "对外暴露 API 上线前须至少提前 3 个工作日提交安全架构评审与基线扫描工单。",
+                    "source_conversation_id": "conv-1003",
+                    "committed_at": "2026-11-25 14:20:00",
+                }
+            ],
+        }
+
+        # Conversations & Messages (with monotonic seq per conversation)
+        self.conversations: Dict[str, Dict[str, Any]] = {
+            "conv-1001": {
+                "id": "conv-1001",
+                "profile": "incident-triage",
+                "creator_id": "analyst-zhang",
+                "title": "告警研判 · ALERT-20261128-041",
+                "source_type": "alert",
+                "source_id": "ALERT-20261128-041",
+                "archived": False,
+                "created_at": "2026-11-28 06:45:00",
+                "last_active_at": "2026-11-28 06:48:12",
+                "last_seq": 5,
+            },
+            "conv-1002": {
+                "id": "conv-1002",
+                "profile": "sec-product-ops",
+                "creator_id": "analyst-zhang",
+                "title": "工单协助 · TKT-8832 WAF 942100 误报核查",
+                "source_type": "ticket",
+                "source_id": "TKT-8832",
+                "archived": False,
+                "created_at": "2026-11-27 16:20:00",
+                "last_active_at": "2026-11-27 16:25:00",
+                "last_seq": 2,
+            },
+        }
+
+        # Full tool outputs indexed by message_id (for on-demand fetch)
+        self.tool_full_outputs: Dict[str, str] = {
+            "msg-1001-t1": json.dumps(
+                {
+                    "tool": "siem_query",
+                    "host": "prod-app-07.corp.local",
+                    "matched_events": 14,
+                    "process_chain": "nginx -> python3 -> powershell.exe -nop -w hidden -enc JABj...",
+                    "dst_ip": "185.220.101.42",
+                    "dst_port": 443,
+                    "first_seen": "2026-11-28T06:31:02Z",
+                    "last_seen": "2026-11-28T06:44:51Z",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "msg-1001-t2": json.dumps(
+                {
+                    "tool": "threat_intel_lookup",
+                    "ioc": "185.220.101.42",
+                    "verdict": "malicious",
+                    "confidence": 0.94,
+                    "tags": ["C2", "Tor-Exit", "CobaltStrike-Beacon"],
+                    "sources": ["Internal-TI-Feed", "OpenViking-2026Q4-Report"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        }
+
+        self.messages: Dict[str, List[Dict[str, Any]]] = {
+            "conv-1001": [
+                {
+                    "id": "msg-1001-1",
+                    "conversation_id": "conv-1001",
+                    "seq": 1,
+                    "role": "user",
+                    "event_type": "text",
+                    "content": "请研判告警 ALERT-20261128-041：主机 prod-app-07 出现编码 PowerShell 外连 185.220.101.42:443，给出结论和只读处置建议。",
+                    "created_at": "2026-11-28 06:45:02",
+                },
+                {
+                    "id": "msg-1001-t1",
+                    "conversation_id": "conv-1001",
+                    "seq": 2,
+                    "role": "assistant",
+                    "event_type": "tool_call",
+                    "call_id": "call-01",
+                    "tool_name": "siem_query",
+                    "args_summary": "host=prod-app-07.corp.local, window=24h",
+                    "status": "ok",
+                    "result_summary": "命中 14 条外联事件，进程链 python3 -> powershell.exe -enc 外连 185.220.101.42:443",
+                    "has_full_output": True,
+                    "created_at": "2026-11-28 06:45:05",
+                },
+                {
+                    "id": "msg-1001-t2",
+                    "conversation_id": "conv-1001",
+                    "seq": 3,
+                    "role": "assistant",
+                    "event_type": "tool_call",
+                    "call_id": "call-02",
+                    "tool_name": "threat_intel_lookup",
+                    "args_summary": "ioc=185.220.101.42",
+                    "status": "ok",
+                    "result_summary": "恶意 C2 / CobaltStrike Beacon，置信度 0.94",
+                    "has_full_output": True,
+                    "created_at": "2026-11-28 06:45:07",
+                },
+                {
+                    "id": "msg-1001-2",
+                    "conversation_id": "conv-1001",
+                    "seq": 5,
+                    "role": "assistant",
+                    "event_type": "text",
+                    "content": (
+                        "### 研判结论：高危真实入侵事件（置信度 94%）\n\n"
+                        "1. **证据链确认**：`prod-app-07.corp.local` 存在异常进程链 `python3 -> powershell.exe -enc`，近 15 分钟持续外连 `185.220.101.42:443` 共 14 次。\n"
+                        "2. **情报与记忆印证**：`185.220.101.42` 命中高置信度 C2 情报；排除已知的财务夜间合法脚本基线。\n"
+                        "3. **建议处置动作（本智能体仅只读研判，需人工或 SOAR 剧本执行）**：\n"
+                        "   - 在边界防火墙封禁外连目标 `185.220.101.42`；\n"
+                        "   - 通过 EDR 对 `prod-app-07` 执行主机网络隔离并保留内存镜像取证。\n"
+                    ),
+                    "created_at": "2026-11-28 06:45:12",
+                },
+            ],
+            "conv-1002": [
+                {
+                    "id": "msg-1002-1",
+                    "conversation_id": "conv-1002",
+                    "seq": 1,
+                    "role": "user",
+                    "event_type": "text",
+                    "content": "财务导出接口 /api/v2/settlement/export 命中 WAF 942100，帮忙核查是不是误报。",
+                    "created_at": "2026-11-27 16:20:10",
+                },
+                {
+                    "id": "msg-1002-2",
+                    "conversation_id": "conv-1002",
+                    "seq": 2,
+                    "role": "assistant",
+                    "event_type": "text",
+                    "content": (
+                        "已结合 OpenViking 产品手册与岗位历史记忆核查：\n"
+                        "- 该接口的 `filterExpr` 参数包含合法聚合关键字，易触发 CRS 942100 误报；\n"
+                        "- 建议仅针对 `URI=/api/v2/settlement/export` 且 `ARGS:filterExpr` 配置最小粒度例外规则，**切勿全局关闭 942100**。"
+                    ),
+                    "created_at": "2026-11-27 16:20:22",
+                },
+            ],
+        }
+
+        # Audit logs: permission_log (YOLO auto-allow) & mgmt_audit
+        self.permission_logs: List[Dict[str, Any]] = [
+            {
+                "id": "perm-001",
+                "target_type": "conversation",
+                "target_id": "conv-1001",
+                "profile": "incident-triage",
+                "user_id": "analyst-zhang",
+                "tool_name": "siem_query",
+                "args_summary": "host=prod-app-07.corp.local, window=24h",
+                "decision": "yolo_auto_allow",
+                "risk_level": "low",
+                "timestamp": "2026-11-28 06:45:04",
+            },
+            {
+                "id": "perm-002",
+                "target_type": "conversation",
+                "target_id": "conv-1001",
+                "profile": "incident-triage",
+                "user_id": "analyst-zhang",
+                "tool_name": "threat_intel_lookup",
+                "args_summary": "ioc=185.220.101.42",
+                "decision": "yolo_auto_allow",
+                "risk_level": "low",
+                "timestamp": "2026-11-28 06:45:06",
+            },
+        ]
+
+        # Git configuration snapshots (before every mutating config operation)
+        self.snapshots: List[Dict[str, Any]] = []
+        self._snapshot_states: Dict[str, Dict[str, Any]] = {}
+        self.mgmt_audits: List[Dict[str, Any]] = []
+
+        # Create baseline snapshot
+        self._record_snapshot_and_audit(
+            operator="system-init",
+            profile="*",
+            endpoint="POST /internal/bootstrap",
+            summary="初始化首批 3 个定版 Profile（incident-triage / sec-product-ops / biz-consult）基线快照",
+        )
+
+        # Single-shot tasks (task_run)
+        self.tasks: Dict[str, Dict[str, Any]] = {
+            "task-demo-001": {
+                "task_id": "task-demo-001",
+                "idempotency_key": "soar-run-9901-step-triage",
+                "agent": "incident-triage",
+                "caller": "debug_console",
+                "input": "研判外联 IP 185.220.101.42 及主机 prod-app-07 的高危 PowerShell 告警",
+                "output_schema": {
+                    "verdict": "malicious | benign | suspicious",
+                    "confidence": "number(0-1)",
+                    "iocs": "string[]",
+                    "suggested_action": "string",
+                },
+                "timeout_sec": 600,
+                "status": "succeeded",
+                "queue_position": 0,
+                "result_text": "确认高危 C2 外联事件，建议经 W5 剧本阻断 185.220.101.42 并隔离主机 prod-app-07。",
+                "result_json": {
+                    "verdict": "malicious",
+                    "confidence": 0.94,
+                    "iocs": ["185.220.101.42", "prod-app-07.corp.local"],
+                    "suggested_action": "block_ip_and_isolate_host_via_w5",
+                },
+                "error_code": None,
+                "error_message": None,
+                "created_at": "2026-11-28 06:50:00",
+                "finished_at": "2026-11-28 06:50:04",
+            }
+        }
+        self._idempotency_index: Dict[str, str] = {
+            "soar-run-9901-step-triage": "task-demo-001"
+        }
+
+    # ==================== Snapshot & Audit Helpers ====================
+
+    def _record_snapshot_and_audit(
+        self,
+        operator: str,
+        profile: str,
+        endpoint: str,
+        summary: str,
+        high_risk: bool = False,
+    ) -> str:
+        snap_id = f"snap-{_short_hash(endpoint + profile)}"
+        commit_hash = _short_hash(snap_id + summary)
+        created_at = _now_iso()
+
+        # Deep-copy config portion of profiles for true rollback
+        config_copy = {
+            name: {k: copy.deepcopy(v) for k, v in p.items() if k != "runtime"}
+            for name, p in self.profiles.items()
+        }
+        self._snapshot_states[snap_id] = config_copy
+
+        self.snapshots.insert(
+            0,
+            {
+                "id": snap_id,
+                "commit_hash": commit_hash,
+                "trigger_action": f"{endpoint} ({profile})",
+                "summary": summary,
+                "operator": operator,
+                "created_at": created_at,
+                "retention_days": 30,
+            },
+        )
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash(snap_id)}",
+                "operator": operator,
+                "profile": profile,
+                "endpoint": endpoint,
+                "summary": summary,
+                "snapshot_id": snap_id,
+                "high_risk": high_risk,
+                "timestamp": created_at,
+            },
+        )
+        return snap_id
+
+    def _mark_profile_pending_recycle(self, profile_name: str) -> None:
+        p = self.profiles.get(profile_name)
+        if not p:
+            return
+        rt = p["runtime"]
+        rt["pending_config_change"] = True
+        if rt["status"] == "running":
+            if rt["active_sessions"] == 0 and rt["active_tasks"] == 0:
+                # Immediately recycle idle process
+                self._pid_counter += 1
+                rt["pid"] = self._pid_counter
+                rt["pending_config_change"] = False
+                rt["last_active_at"] = _now_iso()
+            else:
+                rt["status"] = "pending_recycle"
+
+    def _ensure_process_started(self, profile_name: str) -> Tuple[bool, Dict[str, Any]]:
+        """Start ACP process on demand with max_processes LRU eviction check."""
+        p = self.profiles.get(profile_name)
+        if not p or not p["enabled"]:
+            raise_api_error(
+                503,
+                ErrorCode.AGENT_UNAVAILABLE,
+                f"智能体 [{profile_name}] 不存在或已停用",
+                {"profile": profile_name},
+            )
+
+        rt = p["runtime"]
+        if rt["status"] in ("running", "pending_recycle"):
+            rt["last_active_at"] = _now_iso()
+            return False, rt
+
+        # Check pool capacity
+        running_profiles = [
+            item
+            for item in self.profiles.values()
+            if item["runtime"]["status"] in ("running", "pending_recycle")
+        ]
+        if len(running_profiles) >= self.max_processes:
+            evictable = [
+                item
+                for item in running_profiles
+                if item["runtime"]["active_sessions"] == 0
+                and item["runtime"]["active_tasks"] == 0
+                and item["tier"] != "resident"
+            ]
+            if not evictable:
+                raise_api_error(
+                    503,
+                    ErrorCode.POOL_EXHAUSTED,
+                    "当前活跃智能体已达进程池上限，请稍后再试或使用已在线智能体",
+                    {
+                        "max_processes": self.max_processes,
+                        "active_profiles": [x["name"] for x in running_profiles],
+                    },
+                )
+            evictable.sort(key=lambda x: x["runtime"]["last_active_at"])
+            victim = evictable[0]
+            victim["runtime"]["status"] = "stopped"
+            victim["runtime"]["pid"] = None
+            victim["runtime"]["memory_rss_mb"] = 0
+
+        # Auto mirror sync shared skills before process launch (v1.2 §7.4)
+        p["synced_shared_skills"] = list(p["shared_skills"])
+        p["last_skill_sync_at"] = _now_iso()
+
+        self._pid_counter += 1
+        rt["status"] = "running"
+        rt["pid"] = self._pid_counter
+        rt["memory_rss_mb"] = 360 + (self._pid_counter % 90)
+        rt["pending_config_change"] = False
+        rt["last_active_at"] = _now_iso()
+        return True, rt
+
+    # ==================== Domain Operations ====================
+
+    def list_enabled_agents(self) -> List[Dict[str, Any]]:
+        result = []
+        for p in self.profiles.values():
+            if not p["enabled"]:
+                continue
+            result.append(
+                {
+                    "name": p["name"],
+                    "display_name": p["display_name"],
+                    "description": p["description"],
+                    "tier": p["tier"],
+                    "runtime_status": p["runtime"]["status"],
+                    "model": p["model"],
+                    "bound_kb_ids": p["bound_kb_ids"],
+                }
+            )
+        return result
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        return list(self.profiles.values())
+
+    def get_profile(self, name: str) -> Dict[str, Any]:
+        p = self.profiles.get(name)
+        if not p:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{name}] 不存在")
+        return p
+
+    def create_profile(self, payload: Dict[str, Any], user: CurrentUser) -> Dict[str, Any]:
+        name = payload["name"].strip().lower().replace(" ", "-")
+        if not name or name in self.profiles:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"Profile 标识 [{name}] 为空或已存在",
+            )
+
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=name,
+            endpoint="POST /api/v1/profiles",
+            summary=f"新建 Profile [{name}]（{payload.get('display_name', name)}）",
+        )
+
+        default_tools = (
+            [t["id"] for t in self.toolsets_metadata if t["is_default"]]
+            if payload.get("use_default_tools", True)
+            else []
+        )
+        new_profile = {
+            "name": name,
+            "display_name": payload.get("display_name") or name,
+            "description": payload.get("description") or "安全运营专职智能体",
+            "enabled": True,
+            "tier": payload.get("tier", "on_demand"),
+            "task_concurrency_limit": int(payload.get("task_concurrency_limit", 4)),
+            "model": payload.get("model", "qwen3-72b-secops"),
+            "provider_id": payload.get("provider_id", "prov-internal-gateway"),
+            "reasoning_effort": payload.get("reasoning_effort", "Medium"),
+            "agents_md": payload.get("agents_md")
+            or f"# {payload.get('display_name') or name} (AGENTS.md)\n\n- 严格遵循最小权限只读原则。\n",
+            "soul_md": payload.get("soul_md")
+            or "# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体。\n",
+            "enabled_toolsets": list(payload.get("enabled_toolsets") or default_tools),
+            "shared_skills": list(payload.get("shared_skills") or []),
+            "synced_shared_skills": [],
+            "last_skill_sync_at": None,
+            "profile_skills": ["hermes-core-structured-output"],
+            "bound_kb_ids": list(payload.get("bound_kb_ids") or []),
+            "mcp_servers": [],
+            "runtime": {
+                "status": "stopped",
+                "pid": None,
+                "active_sessions": 0,
+                "active_tasks": 0,
+                "memory_rss_mb": 0,
+                "last_active_at": _now_iso(),
+                "pending_config_change": False,
+            },
+        }
+        self.profiles[name] = new_profile
+        self.agent_memories.setdefault(name, [])
+        return new_profile
+
+    def update_profile(
+        self, name: str, payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        p = self.get_profile(name)
+
+        high_risk_granted = False
+        if "enabled_toolsets" in payload:
+            high_risk_ids = {
+                t["id"] for t in self.toolsets_metadata if t["risk_level"] == "high"
+            }
+            added = set(payload["enabled_toolsets"]) - set(p["enabled_toolsets"])
+            if added & high_risk_ids:
+                high_risk_granted = True
+
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=name,
+            endpoint=f"PATCH /api/v1/profiles/{name}",
+            summary=(
+                f"更新 Profile [{name}] 配置"
+                + ("（含高危工具授予）" if high_risk_granted else "")
+            ),
+            high_risk=high_risk_granted,
+        )
+
+        for field in (
+            "display_name",
+            "description",
+            "enabled",
+            "tier",
+            "task_concurrency_limit",
+            "model",
+            "provider_id",
+            "reasoning_effort",
+            "agents_md",
+            "soul_md",
+            "enabled_toolsets",
+            "shared_skills",
+            "bound_kb_ids",
+        ):
+            if field in payload and payload[field] is not None:
+                p[field] = payload[field]
+
+        self._mark_profile_pending_recycle(name)
+        return p
+
+    def delete_profile(self, name: str, user: CurrentUser) -> None:
+        self.get_profile(name)
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=name,
+            endpoint=f"DELETE /api/v1/profiles/{name}",
+            summary=f"删除 Profile [{name}]",
+            high_risk=True,
+        )
+        del self.profiles[name]
+
+    def restart_profile(self, name: str, user: CurrentUser) -> Dict[str, Any]:
+        p = self.get_profile(name)
+        rt = p["runtime"]
+        p["synced_shared_skills"] = list(p["shared_skills"])
+        p["last_skill_sync_at"] = _now_iso()
+        self._pid_counter += 1
+        rt["status"] = "running"
+        rt["pid"] = self._pid_counter
+        rt["pending_config_change"] = False
+        rt["memory_rss_mb"] = 370 + (self._pid_counter % 80)
+        rt["last_active_at"] = _now_iso()
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash('restart' + name)}",
+                "operator": user.username,
+                "profile": name,
+                "endpoint": f"POST /api/v1/profiles/{name}/restart",
+                "summary": f"手动触发 Profile [{name}] ACP 进程立即重启生效（新 PID {rt['pid']}）",
+                "snapshot_id": self.snapshots[0]["id"] if self.snapshots else "-",
+                "high_risk": False,
+                "timestamp": _now_iso(),
+            },
+        )
+        return p
+
+    # ==================== Skills (OpenViking Shared + Mirror Sync) ====================
+
+    def create_or_update_shared_skill(
+        self,
+        name: str,
+        payload: Dict[str, Any],
+        user: CurrentUser,
+        is_create: bool,
+    ) -> Dict[str, Any]:
+        slug = name.strip().lower().replace(" ", "-")
+        existing = next((s for s in self.shared_skills if s["name"] == slug), None)
+        if is_create and existing:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"共享技能 [{slug}] 已存在")
+        if not is_create and not existing:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"共享技能 [{slug}] 不存在")
+
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile="openviking:shared-skills",
+            endpoint=f"{'POST' if is_create else 'PUT'} /api/v1/skills/shared/{slug}",
+            summary=f"{'新建' if is_create else '编辑'} OpenViking 共享技能 [{slug}]",
+        )
+
+        item = {
+            "name": slug,
+            "title": payload.get("title") or slug,
+            "category": payload.get("category") or "事件研判",
+            "viking_uri": f"viking://agent/skills/{slug}/",
+            "description": payload.get("description") or "",
+            "allowed_tools": payload.get("allowed_tools") or [],
+            "tags": payload.get("tags") or ["soc"],
+            "updated_at": _now_iso(),
+            "content": payload.get("content") or "",
+        }
+        if is_create:
+            self.shared_skills.insert(0, item)
+        else:
+            idx = self.shared_skills.index(existing)
+            self.shared_skills[idx] = item
+        return item
+
+    def delete_shared_skill(self, name: str, user: CurrentUser) -> None:
+        existing = next((s for s in self.shared_skills if s["name"] == name), None)
+        if not existing:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"共享技能 [{name}] 不存在")
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile="openviking:shared-skills",
+            endpoint=f"DELETE /api/v1/skills/shared/{name}",
+            summary=f"删除 OpenViking 共享技能 [{name}]",
+        )
+        self.shared_skills = [s for s in self.shared_skills if s["name"] != name]
+        for p in self.profiles.values():
+            if name in p["shared_skills"]:
+                p["shared_skills"] = [x for x in p["shared_skills"] if x != name]
+
+    def sync_profile_skills(self, profile_name: str, user: CurrentUser) -> Dict[str, Any]:
+        p = self.get_profile(profile_name)
+        snap_id = self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=profile_name,
+            endpoint=f"POST /api/v1/profiles/{profile_name}/skills/sync",
+            summary=f"从 OpenViking 镜像同步 {len(p['shared_skills'])} 个共享技能至 Profile [{profile_name}]",
+        )
+        p["synced_shared_skills"] = list(p["shared_skills"])
+        p["last_skill_sync_at"] = _now_iso()
+        self._mark_profile_pending_recycle(profile_name)
+        return {
+            "profile": p,
+            "synced_skills": p["synced_shared_skills"],
+            "snapshot_id": snap_id,
+        }
+
+    # ==================== Tools & Per-Profile MCP ====================
+
+    def add_mcp_server(
+        self, profile_name: str, payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        p = self.get_profile(profile_name)
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=profile_name,
+            endpoint=f"POST /api/v1/profiles/{profile_name}/mcp-servers",
+            summary=f"为 Profile [{profile_name}] 新增 MCP [{payload.get('name')}]",
+        )
+        secret_val = (payload.get("secret") or "").strip()
+        server = {
+            "id": f"mcp-{_short_hash(payload.get('name', 'srv'))}",
+            "name": payload["name"],
+            "category": payload.get("category") or "安全集成",
+            "transport": payload.get("transport", "http"),
+            "target": payload["target"],
+            "status": "connected",
+            "secret_configured": bool(secret_val),
+            "secret_masked": f"••••{secret_val[-4:]}" if len(secret_val) >= 4 else ("••••" if secret_val else ""),
+            "tools": payload.get("tools") or ["health_check", "query_records"],
+        }
+        p["mcp_servers"].insert(0, server)
+        self._mark_profile_pending_recycle(profile_name)
+        return server
+
+    def delete_mcp_server(
+        self, profile_name: str, mcp_id: str, user: CurrentUser
+    ) -> None:
+        p = self.get_profile(profile_name)
+        target = next((m for m in p["mcp_servers"] if m["id"] == mcp_id), None)
+        if not target:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "MCP 配置不存在")
+        self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=profile_name,
+            endpoint=f"DELETE /api/v1/profiles/{profile_name}/mcp-servers/{mcp_id}",
+            summary=f"从 Profile [{profile_name}] 移除 MCP [{target['name']}]",
+        )
+        p["mcp_servers"] = [m for m in p["mcp_servers"] if m["id"] != mcp_id]
+        self._mark_profile_pending_recycle(profile_name)
+
+    def copy_mcp_server(
+        self,
+        source_profile: str,
+        mcp_id: str,
+        target_profiles: List[str],
+        user: CurrentUser,
+    ) -> Dict[str, Any]:
+        src = self.get_profile(source_profile)
+        item = next((m for m in src["mcp_servers"] if m["id"] == mcp_id), None)
+        if not item:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "源 MCP 配置不存在")
+        copied_to = []
+        for target_name in target_profiles:
+            if target_name == source_profile or target_name not in self.profiles:
+                continue
+            dst = self.profiles[target_name]
+            self._record_snapshot_and_audit(
+                operator=user.username,
+                profile=target_name,
+                endpoint=f"POST /api/v1/profiles/{source_profile}/mcp-servers/copy",
+                summary=f"从 [{source_profile}] 复制 MCP [{item['name']}] 至 [{target_name}]",
+            )
+            cloned = copy.deepcopy(item)
+            cloned["id"] = f"mcp-{_short_hash(target_name + item['name'])}"
+            dst["mcp_servers"].insert(0, cloned)
+            self._mark_profile_pending_recycle(target_name)
+            copied_to.append(target_name)
+        return {"copied_to": copied_to}
+
+    def update_toolset_metadata(
+        self, toolset_id: str, payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        item = next((t for t in self.toolsets_metadata if t["id"] == toolset_id), None)
+        if not item:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "内置工具不存在")
+        if "risk_level" in payload and payload["risk_level"] in ("low", "medium", "high"):
+            item["risk_level"] = payload["risk_level"]
+        if "is_default" in payload:
+            item["is_default"] = bool(payload["is_default"])
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash(toolset_id)}",
+                "operator": user.username,
+                "profile": "global:tool_metadata",
+                "endpoint": "PATCH /api/v1/toolsets/metadata",
+                "summary": f"更新内置工具 [{toolset_id}] 元数据（风险={item['risk_level']}，默认={item['is_default']}）",
+                "snapshot_id": self.snapshots[0]["id"] if self.snapshots else "-",
+                "high_risk": item["risk_level"] == "high",
+                "timestamp": _now_iso(),
+            },
+        )
+        return item
+
+    # ==================== Knowledge & OpenViking Per-Agent Memory ====================
+
+    def create_kb(self, payload: Dict[str, Any], user: CurrentUser) -> Dict[str, Any]:
+        kb_id = f"kb-{_short_hash(payload['name'])}"
+        kb = {
+            "id": kb_id,
+            "name": payload["name"],
+            "viking_uri": f"viking://resources/{kb_id}/",
+            "description": payload.get("description") or "",
+            "status": "ready",
+            "documents": [],
+        }
+        self.knowledge_bases.insert(0, kb)
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash(kb_id)}",
+                "operator": user.username,
+                "profile": "openviking:kb",
+                "endpoint": "POST /api/v1/knowledge-bases",
+                "summary": f"在 OpenViking 创建知识库 [{kb['name']}] ({kb['viking_uri']})",
+                "snapshot_id": "-",
+                "high_risk": False,
+                "timestamp": _now_iso(),
+            },
+        )
+        return kb
+
+    def add_kb_document(
+        self, kb_id: str, filename: str, size_bytes: int, user: CurrentUser
+    ) -> Dict[str, Any]:
+        kb = next((k for k in self.knowledge_bases if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        doc = {
+            "id": f"doc-{_short_hash(filename)}",
+            "filename": filename,
+            "size_kb": max(1, size_bytes // 1024),
+            "status": "indexed",
+            "chunks": max(6, min(180, (size_bytes // 4096) + 8)),
+            "updated_at": _now_iso(),
+        }
+        kb["documents"].insert(0, doc)
+        return doc
+
+    def delete_kb_document(self, kb_id: str, doc_id: str) -> None:
+        kb = next((k for k in self.knowledge_bases if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        kb["documents"] = [d for d in kb["documents"] if d["id"] != doc_id]
+
+    def recall_kb(self, query: str, profile_name: Optional[str] = None) -> List[Dict[str, Any]]:
+        allowed_kbs = None
+        if profile_name and profile_name in self.profiles:
+            allowed_kbs = set(self.profiles[profile_name]["bound_kb_ids"])
+
+        q = query.strip().lower()
+        hits = []
+        for kb in self.knowledge_bases:
+            if allowed_kbs is not None and kb["id"] not in allowed_kbs:
+                continue
+            for doc in kb["documents"]:
+                base_score = 0.76
+                if any(tok in doc["filename"].lower() or tok in kb["name"].lower() for tok in q.split() if tok):
+                    base_score = 0.91
+                hits.append(
+                    {
+                        "kb_id": kb["id"],
+                        "kb_name": kb["name"],
+                        "viking_uri": kb["viking_uri"],
+                        "filename": doc["filename"],
+                        "score": round(base_score, 2),
+                        "snippet": (
+                            f"【OpenViking 命中 · {doc['filename']}】针对「{query}」的检索片段："
+                            f"建议优先核查关联资产画像与 24h 安全日志，按最小权限输出只读研判结论与建议动作。"
+                        ),
+                    }
+                )
+        hits.sort(key=lambda x: x["score"], reverse=True)
+        return hits[:5]
+
+    # ==================== Providers & Batch Apply (Write-Only Secrets) ====================
+
+    def apply_provider_secret(
+        self,
+        provider_id: str,
+        api_key: str,
+        base_url: Optional[str],
+        target_profiles: List[str],
+        user: CurrentUser,
+    ) -> Dict[str, Any]:
+        prov = next((p for p in self.providers if p["id"] == provider_id), None)
+        if not prov:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "模型提供商不存在")
+
+        valid_targets = [name for name in target_profiles if name in self.profiles]
+        snap_id = self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=",".join(valid_targets) if valid_targets else "global",
+            endpoint="POST /api/v1/providers/apply",
+            summary=f"写入提供商 [{prov['name']}] 凭据至 {len(valid_targets)} 个 Profile 的 .env（只写不回显）",
+        )
+        if base_url:
+            prov["base_url"] = base_url
+        if api_key.strip():
+            prov["configured"] = True
+            prov["api_key_masked"] = (
+                f"{api_key[:3]}-••••••{api_key[-4:]}" if len(api_key) >= 8 else "••••••"
+            )
+        prov["applied_profiles"] = sorted(
+            list(set(prov["applied_profiles"]) | set(valid_targets))
+        )
+        for name in valid_targets:
+            self._mark_profile_pending_recycle(name)
+        return {"provider": prov, "applied_profiles": valid_targets, "snapshot_id": snap_id}
+
+    # ==================== Snapshots & Rollback ====================
+
+    def rollback_snapshot(self, snapshot_id: str, user: CurrentUser) -> Dict[str, Any]:
+        saved = self._snapshot_states.get(snapshot_id)
+        if not saved:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"快照 [{snapshot_id}] 不存在")
+
+        restarted = []
+        for name, cfg in saved.items():
+            prev_rt = (
+                self.profiles[name]["runtime"]
+                if name in self.profiles
+                else {
+                    "status": "stopped",
+                    "pid": None,
+                    "active_sessions": 0,
+                    "active_tasks": 0,
+                    "memory_rss_mb": 0,
+                    "last_active_at": _now_iso(),
+                    "pending_config_change": False,
+                }
+            )
+            restored = copy.deepcopy(cfg)
+            restored["runtime"] = prev_rt
+            self.profiles[name] = restored
+            if prev_rt["status"] in ("running", "pending_recycle"):
+                self._pid_counter += 1
+                prev_rt["pid"] = self._pid_counter
+                prev_rt["status"] = "running"
+                prev_rt["pending_config_change"] = False
+                restarted.append(name)
+
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash('rollback' + snapshot_id)}",
+                "operator": user.username,
+                "profile": "*",
+                "endpoint": f"POST /api/v1/snapshots/{snapshot_id}/rollback",
+                "summary": f"已将 profiles 目录回滚至快照 [{snapshot_id}] 并回收重启 {len(restarted)} 个活跃进程",
+                "snapshot_id": snapshot_id,
+                "high_risk": True,
+                "timestamp": _now_iso(),
+            },
+        )
+        return {"ok": True, "snapshot_id": snapshot_id, "restarted_profiles": restarted}
+
+    # ==================== Conversations & WS Streaming ====================
+
+    def list_conversations(self, user: CurrentUser, include_archived: bool = False) -> List[Dict[str, Any]]:
+        items = [
+            c
+            for c in self.conversations.values()
+            if c["creator_id"] == user.user_id and (include_archived or not c["archived"])
+        ]
+        items.sort(key=lambda x: x["last_active_at"], reverse=True)
+        return items
+
+    def create_conversation(
+        self,
+        user: CurrentUser,
+        profile_name: str,
+        title: Optional[str] = None,
+        source_type: str = "manual",
+        source_id: Optional[str] = None,
+        initial_context: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        p = self.get_profile(profile_name)
+        if not p["enabled"]:
+            raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, f"智能体 [{profile_name}] 已停用")
+
+        conv_id = f"conv-{int(time.time() * 1000) % 1000000}"
+        now = _now_iso()
+        conv = {
+            "id": conv_id,
+            "profile": profile_name,
+            "creator_id": user.user_id,
+            "title": title or f"与「{p['display_name']}」的新对话",
+            "source_type": source_type,
+            "source_id": source_id,
+            "archived": False,
+            "created_at": now,
+            "last_active_at": now,
+            "last_seq": 0,
+        }
+        self.conversations[conv_id] = conv
+        self.messages[conv_id] = []
+
+        if initial_context:
+            conv["last_seq"] += 1
+            self.messages[conv_id].append(
+                {
+                    "id": f"msg-{conv_id}-ctx",
+                    "conversation_id": conv_id,
+                    "seq": conv["last_seq"],
+                    "role": "assistant",
+                    "event_type": "text",
+                    "content": f"已通过深链自动注入上下文（`{source_type}:{source_id}`）：\n\n{initial_context}",
+                    "created_at": now,
+                }
+            )
+        return conv
+
+    def get_conversation_owned(self, conv_id: str, user: CurrentUser) -> Dict[str, Any]:
+        conv = self.conversations.get(conv_id)
+        if not conv:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "会话不存在")
+        if conv["creator_id"] != user.user_id and user.role != "platform_admin":
+            raise_api_error(403, ErrorCode.FORBIDDEN, "无权访问其他分析师的会话")
+        return conv
+
+    def get_messages(self, conv_id: str, after_seq: int, user: CurrentUser) -> List[Dict[str, Any]]:
+        self.get_conversation_owned(conv_id, user)
+        return [m for m in self.messages.get(conv_id, []) if m["seq"] > after_seq]
+
+    async def handle_mock_ws(
+        self, websocket: WebSocket, conv_id: str, after_seq: int, user: CurrentUser
+    ) -> None:
+        conv = self.conversations.get(conv_id)
+        await websocket.accept()
+        if not conv or (conv["creator_id"] != user.user_id and user.role != "platform_admin"):
+            await websocket.send_json(
+                {
+                    "seq": after_seq,
+                    "type": "error",
+                    "code": ErrorCode.FORBIDDEN,
+                    "message": "会话不存在或无访问权限",
+                }
+            )
+            await websocket.close(code=1008)
+            return
+
+        # Replay any missed messages with seq > after_seq (v1.2 §3.3)
+        missed = [m for m in self.messages.get(conv_id, []) if m["seq"] > after_seq]
+        for m in missed:
+            if m["event_type"] == "tool_call":
+                await websocket.send_json(
+                    {
+                        "seq": m["seq"],
+                        "type": "tool_call_end",
+                        "message_id": m["id"],
+                        "call_id": m.get("call_id", m["id"]),
+                        "tool_name": m["tool_name"],
+                        "args_summary": m.get("args_summary", ""),
+                        "status": m.get("status", "ok"),
+                        "result_summary": m.get("result_summary", ""),
+                        "has_full_output": m.get("has_full_output", False),
+                    }
+                )
+            elif m["role"] == "assistant":
+                await websocket.send_json(
+                    {
+                        "seq": m["seq"],
+                        "type": "text_delta",
+                        "message_id": m["id"],
+                        "delta": m["content"],
+                    }
+                )
+
+        await websocket.send_json(
+            {
+                "seq": conv["last_seq"],
+                "type": "status",
+                "state": "ready",
+                "message": "WS 已连接（1:1 透传模式）",
+            }
+        )
+
+        active_turn: Optional[asyncio.Task] = None
+
+        async def run_turn(user_text: str) -> None:
+            profile_name = conv["profile"]
+            self._cancel_flags[conv_id] = False
+            try:
+                # 1. Persist user message
+                conv["last_seq"] += 1
+                user_msg = {
+                    "id": f"msg-{int(time.time() * 1000)}-u",
+                    "conversation_id": conv_id,
+                    "seq": conv["last_seq"],
+                    "role": "user",
+                    "event_type": "text",
+                    "content": user_text,
+                    "created_at": _now_iso(),
+                }
+                self.messages.setdefault(conv_id, []).append(user_msg)
+                conv["last_active_at"] = _now_iso()
+                if conv["title"].startswith("与「"):
+                    conv["title"] = user_text[:28]
+
+                # 2. Check / Cold-start ACP process (v1.2 §5.3)
+                p = self.profiles.get(profile_name)
+                if not p or not p["enabled"]:
+                    await websocket.send_json(
+                        {
+                            "seq": conv["last_seq"],
+                            "type": "error",
+                            "code": ErrorCode.AGENT_UNAVAILABLE,
+                            "message": f"智能体 [{profile_name}] 不可用或已停用",
+                        }
+                    )
+                    return
+
+                was_stopped = p["runtime"]["status"] == "stopped"
+                if was_stopped:
+                    conv["last_seq"] += 1
+                    await websocket.send_json(
+                        {
+                            "seq": conv["last_seq"],
+                            "type": "status",
+                            "state": "agent_starting",
+                            "message": f"正在按需拉起 {p['display_name']} ACP 进程并完成能力协商...",
+                        }
+                    )
+                    await asyncio.sleep(0.75)
+
+                _, rt = self._ensure_process_started(profile_name)
+                rt["active_sessions"] += 1
+
+                if was_stopped:
+                    conv["last_seq"] += 1
+                    await websocket.send_json(
+                        {
+                            "seq": conv["last_seq"],
+                            "type": "status",
+                            "state": "ready",
+                            "message": f"ACP 进程已就绪（PID {rt['pid']}），已自动续发消息",
+                        }
+                    )
+
+                # 3. Simulated tool execution under YOLO (auto-allow + permission_log)
+                tool_name = (
+                    p["enabled_toolsets"][0]
+                    if p["enabled_toolsets"]
+                    else "openviking_search"
+                )
+                tool_msg_id = f"msg-{int(time.time() * 1000)}-t"
+                call_id = f"call-{_short_hash(tool_msg_id)}"
+                args_summary = f"query='{user_text[:36]}', profile={profile_name}"
+
+                # Record YOLO permission_log
+                tool_meta = next(
+                    (t for t in self.toolsets_metadata if t["id"] == tool_name), None
+                )
+                self.permission_logs.insert(
+                    0,
+                    {
+                        "id": f"perm-{_short_hash(call_id)}",
+                        "target_type": "conversation",
+                        "target_id": conv_id,
+                        "profile": profile_name,
+                        "user_id": user.user_id,
+                        "tool_name": tool_name,
+                        "args_summary": args_summary,
+                        "decision": "yolo_auto_allow",
+                        "risk_level": tool_meta["risk_level"] if tool_meta else "low",
+                        "timestamp": _now_iso(),
+                    },
+                )
+
+                conv["last_seq"] += 1
+                await websocket.send_json(
+                    {
+                        "seq": conv["last_seq"],
+                        "type": "tool_call_start",
+                        "message_id": tool_msg_id,
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "args_summary": args_summary,
+                    }
+                )
+                await asyncio.sleep(0.55)
+
+                if self._cancel_flags.get(conv_id):
+                    raise asyncio.CancelledError()
+
+                full_output = json.dumps(
+                    {
+                        "tool": tool_name,
+                        "profile": profile_name,
+                        "execution_mode": "YOLO (auto-allowed, logged to permission_log)",
+                        "openviking_kbs": p["bound_kb_ids"],
+                        "query": user_text,
+                        "records": [
+                            {"matched": True, "severity": "high", "note": "已关联安全基线与历史岗位记忆"},
+                            {"matched": True, "severity": "info", "note": "仅执行只读取证，未触达业务处置面"},
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                self.tool_full_outputs[tool_msg_id] = full_output
+                result_summary = f"已完成只读检索（YOLO 自动放行已留痕），命中 2 条高相关安全上下文"
+
+                conv["last_seq"] += 1
+                tool_record = {
+                    "id": tool_msg_id,
+                    "conversation_id": conv_id,
+                    "seq": conv["last_seq"],
+                    "role": "assistant",
+                    "event_type": "tool_call",
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "args_summary": args_summary,
+                    "status": "ok",
+                    "result_summary": result_summary,
+                    "has_full_output": True,
+                    "created_at": _now_iso(),
+                }
+                self.messages[conv_id].append(tool_record)
+                await websocket.send_json(
+                    {
+                        "seq": conv["last_seq"],
+                        "type": "tool_call_end",
+                        "message_id": tool_msg_id,
+                        "call_id": call_id,
+                        "tool_name": tool_name,
+                        "args_summary": args_summary,
+                        "status": "ok",
+                        "result_summary": result_summary,
+                        "has_full_output": True,
+                    }
+                )
+
+                # 4. Stream assistant text_delta chunks
+                reply_id = f"msg-{int(time.time() * 1000)}-a"
+                chunks = [
+                    f"### {p['display_name']} 研判与回复\n\n",
+                    f"已基于 Profile **`{profile_name}`**（绑定知识库：{', '.join(p['bound_kb_ids']) or '无'}）完成只读核查：\n\n",
+                    f"1. **输入聚焦**：`{user_text[:80]}`\n",
+                    f"2. **工具取证**：已通过 `{tool_name}` 获取证据摘要（YOLO 自动放行并记入 `permission_log`，点击上方工具卡片可按需查看完整 JSON 原文）。\n",
+                    "3. **行动建议**：建议由安全运营人员复核后，在既有 W5 SOAR 剧本或目标产品控制台执行相应策略变更。\n",
+                ]
+                accumulated = ""
+                for piece in chunks:
+                    if self._cancel_flags.get(conv_id):
+                        raise asyncio.CancelledError()
+                    await asyncio.sleep(0.18)
+                    accumulated += piece
+                    conv["last_seq"] += 1
+                    await websocket.send_json(
+                        {
+                            "seq": conv["last_seq"],
+                            "type": "text_delta",
+                            "message_id": reply_id,
+                            "delta": piece,
+                        }
+                    )
+
+                conv["last_seq"] += 1
+                self.messages[conv_id].append(
+                    {
+                        "id": reply_id,
+                        "conversation_id": conv_id,
+                        "seq": conv["last_seq"],
+                        "role": "assistant",
+                        "event_type": "text",
+                        "content": accumulated,
+                        "created_at": _now_iso(),
+                    }
+                )
+                conv["last_active_at"] = _now_iso()
+                await websocket.send_json(
+                    {
+                        "seq": conv["last_seq"],
+                        "type": "turn_end",
+                        "message_id": reply_id,
+                    }
+                )
+            except asyncio.CancelledError:
+                conv["last_seq"] += 1
+                await websocket.send_json(
+                    {
+                        "seq": conv["last_seq"],
+                        "type": "status",
+                        "state": "interrupted",
+                        "message": "已中断当前回合（映射 ACP session/cancel）",
+                    }
+                )
+            except Exception as exc:
+                code = getattr(exc, "code", ErrorCode.EXECUTION_FAILED)
+                msg = getattr(exc, "message", str(exc))
+                conv["last_seq"] += 1
+                await websocket.send_json(
+                    {
+                        "seq": conv["last_seq"],
+                        "type": "error",
+                        "code": code,
+                        "message": msg,
+                    }
+                )
+            finally:
+                p_ref = self.profiles.get(profile_name)
+                if p_ref and p_ref["runtime"]["active_sessions"] > 0:
+                    p_ref["runtime"]["active_sessions"] -= 1
+                    if (
+                        p_ref["runtime"]["status"] == "pending_recycle"
+                        and p_ref["runtime"]["active_sessions"] == 0
+                        and p_ref["runtime"]["active_tasks"] == 0
+                    ):
+                        # Drain complete -> recycle immediately
+                        self._pid_counter += 1
+                        p_ref["runtime"]["pid"] = self._pid_counter
+                        p_ref["runtime"]["status"] = "running"
+                        p_ref["runtime"]["pending_config_change"] = False
+
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                frame = json.loads(raw)
+                ftype = frame.get("type")
+                if ftype == "ping":
+                    await websocket.send_json({"seq": conv["last_seq"], "type": "pong"})
+                elif ftype == "cancel":
+                    self._cancel_flags[conv_id] = True
+                    if active_turn and not active_turn.done():
+                        active_turn.cancel()
+                elif ftype == "send_message":
+                    text = (frame.get("text") or "").strip()
+                    if text:
+                        active_turn = asyncio.create_task(run_turn(text))
+        except WebSocketDisconnect:
+            if active_turn and not active_turn.done():
+                active_turn.cancel()
+
+    # ==================== Single-Shot Task Executor (v1.2 §3.2 / §3.4) ====================
+
+    def submit_task(
+        self, payload: Dict[str, Any], user: CurrentUser
+    ) -> Tuple[int, Dict[str, Any]]:
+        idem_key = (payload.get("idempotency_key") or "").strip()
+        if idem_key and idem_key in self._idempotency_index:
+            existing_id = self._idempotency_index[idem_key]
+            existing = self.tasks[existing_id]
+            return 200, {**existing, "deduplicated": True}
+
+        agent_name = payload["agent"]
+        p = self.get_profile(agent_name)
+        if not p["enabled"]:
+            raise_api_error(
+                503,
+                ErrorCode.AGENT_UNAVAILABLE,
+                f"智能体 [{agent_name}] 已停用，无法执行任务",
+            )
+
+        running_for_agent = [
+            t
+            for t in self.tasks.values()
+            if t["agent"] == agent_name and t["status"] in ("running", "queued")
+        ]
+        limit = p["task_concurrency_limit"]
+        queued = len(running_for_agent) >= limit
+        queue_pos = (len(running_for_agent) - limit + 1) if queued else 0
+
+        task_id = f"task-{int(time.time() * 1000) % 1000000}"
+        task = {
+            "task_id": task_id,
+            "idempotency_key": idem_key or f"auto-{task_id}",
+            "agent": agent_name,
+            "caller": f"debug_console:{user.user_id}",
+            "input": payload["input"],
+            "output_schema": payload.get("output_schema") or {},
+            "timeout_sec": min(1800, max(10, int(payload.get("timeout_sec", 600)))),
+            "status": "queued" if queued else "running",
+            "queue_position": queue_pos,
+            "result_text": None,
+            "result_json": None,
+            "error_code": None,
+            "error_message": None,
+            "created_at": _now_iso(),
+            "finished_at": None,
+            "deduplicated": False,
+        }
+        self.tasks[task_id] = task
+        self._idempotency_index[task["idempotency_key"]] = task_id
+
+        # Launch async background execution
+        asyncio.create_task(self._execute_task_bg(task_id, user))
+        return (202 if queued else 202), task
+
+    async def _execute_task_bg(self, task_id: str, user: CurrentUser) -> None:
+        task = self.tasks.get(task_id)
+        if not task:
+            return
+        agent_name = task["agent"]
+        p = self.profiles.get(agent_name)
+        if not p:
+            task["status"] = "failed"
+            task["error_code"] = ErrorCode.AGENT_UNAVAILABLE
+            task["error_message"] = "Profile 不存在"
+            task["finished_at"] = _now_iso()
+            return
+
+        try:
+            if task["status"] == "queued":
+                await asyncio.sleep(1.2)
+                if task["status"] == "cancelled":
+                    return
+                task["status"] = "running"
+                task["queue_position"] = 0
+
+            _, rt = self._ensure_process_started(agent_name)
+            rt["active_tasks"] += 1
+
+            # Record YOLO permission audit for task execution
+            self.permission_logs.insert(
+                0,
+                {
+                    "id": f"perm-{_short_hash(task_id)}",
+                    "target_type": "task_run",
+                    "target_id": task_id,
+                    "profile": agent_name,
+                    "user_id": user.user_id,
+                    "tool_name": p["enabled_toolsets"][0] if p["enabled_toolsets"] else "openviking_search",
+                    "args_summary": f"task={task_id}, input={task['input'][:40]}",
+                    "decision": "yolo_auto_allow",
+                    "risk_level": "low",
+                    "timestamp": _now_iso(),
+                },
+            )
+
+            await asyncio.sleep(1.5)
+            if task["status"] == "cancelled":
+                return
+
+            lower_in = task["input"].lower()
+            if "simulate_schema_error" in lower_in:
+                task["status"] = "failed"
+                task["error_code"] = ErrorCode.SCHEMA_PARSE_FAILED
+                task["error_message"] = "模型最终文本未能通过约定 output_schema 校验"
+            elif "simulate_timeout" in lower_in:
+                task["status"] = "timeout"
+                task["error_code"] = ErrorCode.EXECUTION_TIMEOUT
+                task["error_message"] = f"任务超过总超时阈值（{task['timeout_sec']}s）并已触发 session/cancel"
+            else:
+                task["status"] = "succeeded"
+                task["result_text"] = (
+                    f"[{p['display_name']}] 已完成一次性 ACP 会话研判，输出符合 Schema 的结构化结果（仅只读研判，处置交由 W5 剧本执行）。"
+                )
+                task["result_json"] = {
+                    "verdict": "suspicious" if "误报" in task["input"] else "malicious",
+                    "confidence": 0.89,
+                    "iocs": ["185.220.101.42", "prod-app-07.corp.local"],
+                    "suggested_action": "review_and_execute_block_in_w5_playbook",
+                    "agent_profile": agent_name,
+                }
+            task["finished_at"] = _now_iso()
+        except Exception as exc:
+            task["status"] = "failed"
+            task["error_code"] = getattr(exc, "code", ErrorCode.EXECUTION_FAILED)
+            task["error_message"] = getattr(exc, "message", str(exc))
+            task["finished_at"] = _now_iso()
+        finally:
+            if p["runtime"]["active_tasks"] > 0:
+                p["runtime"]["active_tasks"] -= 1
+
+    def cancel_task(self, task_id: str) -> Dict[str, Any]:
+        task = self.tasks.get(task_id)
+        if not task:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "任务不存在")
+        if task["status"] in ("queued", "running"):
+            task["status"] = "cancelled"
+            task["queue_position"] = 0
+            task["finished_at"] = _now_iso()
+        return task
+
+
+mock_bridge = MockBridgeStore()

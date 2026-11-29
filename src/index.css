@@ -1,0 +1,48 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+}
+
+/* Harmonize TinyRobot components with Hermes SecOps surface tokens */
+.secops-tr-history {
+  --tr-history-item-hover-bg: rgba(20, 118, 255, 0.06);
+  --tr-history-item-selected-bg: rgba(20, 118, 255, 0.1);
+}
+
+.secops-tr-sender {
+  --tr-sender-border-radius: 16px;
+}
+
+.secops-tr-bubble .tr-bubble__content {
+  font-size: 13.5px;
+  line-height: 1.65;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}

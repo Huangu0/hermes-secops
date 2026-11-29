@@ -1,0 +1,801 @@
+from typing import Any, Dict, List, Optional
+from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from backend.config import settings
+from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
+from backend.mock_bridge import mock_bridge
+from backend.platform_deps import (
+    CurrentUser,
+    get_current_user,
+    get_current_ws_user,
+    require_manage_profile,
+    require_platform_admin,
+    resolve_deeplink_context,
+)
+from backend.remote_bridge import proxy_rest, proxy_ws_1to1
+
+app = FastAPI(
+    title="Hermes SecOps Platform Backend (v1.2)",
+    version="1.2.0",
+    description="Ultra-thin FastAPI platform backend supporting BRIDGE_MODE=mock|remote & AUTH_MODE=dev|platform",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(PlatformApiError)
+async def platform_api_error_handler(_request: Request, exc: PlatformApiError):
+    return error_response(exc.status_code, exc.code, exc.message, exc.detail)
+
+
+# ==================== Request Schemas ====================
+
+
+class CreateConversationBody(BaseModel):
+    profile: str
+    title: Optional[str] = None
+    source_type: str = "manual"  # manual | alert | ticket
+    source_id: Optional[str] = None
+    initial_context: Optional[str] = None
+
+
+class CreateProfileBody(BaseModel):
+    name: str
+    display_name: str
+    description: str = ""
+    tier: str = "on_demand"  # resident | on_demand
+    task_concurrency_limit: int = 4
+    model: str = "qwen3-72b-secops"
+    provider_id: str = "prov-internal-gateway"
+    reasoning_effort: str = "Medium"
+    agents_md: str = ""
+    soul_md: str = ""
+    use_default_tools: bool = True
+    enabled_toolsets: Optional[List[str]] = None
+    shared_skills: List[str] = []
+    bound_kb_ids: List[str] = []
+
+
+class UpdateProfileBody(BaseModel):
+    display_name: Optional[str] = None
+    description: Optional[str] = None
+    enabled: Optional[bool] = None
+    tier: Optional[str] = None
+    task_concurrency_limit: Optional[int] = None
+    model: Optional[str] = None
+    provider_id: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    agents_md: Optional[str] = None
+    soul_md: Optional[str] = None
+    enabled_toolsets: Optional[List[str]] = None
+    shared_skills: Optional[List[str]] = None
+    bound_kb_ids: Optional[List[str]] = None
+
+
+class UpdatePromptsBody(BaseModel):
+    agents_md: str
+    soul_md: str
+
+
+class SharedSkillBody(BaseModel):
+    title: str
+    category: str = "事件研判"
+    description: str = ""
+    allowed_tools: List[str] = []
+    tags: List[str] = []
+    content: str
+
+
+class CreateMcpBody(BaseModel):
+    name: str
+    category: str = "安全集成"
+    transport: str = "http"
+    target: str
+    secret: Optional[str] = None
+    tools: List[str] = []
+
+
+class CopyMcpBody(BaseModel):
+    mcp_id: str
+    target_profiles: List[str]
+
+
+class UpdateToolsetMetaBody(BaseModel):
+    toolset_id: str
+    risk_level: Optional[str] = None
+    is_default: Optional[bool] = None
+
+
+class CreateKbBody(BaseModel):
+    name: str
+    description: str = ""
+
+
+class RecallBody(BaseModel):
+    query: str
+    profile: Optional[str] = None
+
+
+class ApplyProviderBody(BaseModel):
+    provider_id: str
+    api_key: str = ""
+    base_url: Optional[str] = None
+    target_profiles: List[str] = []
+
+
+class SubmitTaskBody(BaseModel):
+    agent: str
+    input: str
+    output_schema: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    timeout_sec: int = 600
+
+
+# ==================== Health & Platform Meta ====================
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "version": "1.2.0",
+        "bridge_mode": settings.bridge_mode,
+        "auth_mode": settings.auth_mode,
+        "bridge_base_url": settings.bridge_base_url if settings.bridge_mode == "remote" else "in-memory-mock",
+        "hermes_locked_version": "0.23.1",
+    }
+
+
+@app.get("/api/v1/me")
+async def get_me(user: CurrentUser = Depends(get_current_user)):
+    return {
+        "user": user.dict(),
+        "bridge_mode": settings.bridge_mode,
+        "auth_mode": settings.auth_mode,
+        "max_upload_mb": settings.max_upload_mb,
+    }
+
+
+# ==================== 1. Workbench Agents & Conversations ====================
+
+
+@app.get("/api/v1/agents")
+async def list_agents(
+    request: Request,
+    enabled: bool = Query(default=True),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/agents", user)
+    agents = mock_bridge.list_enabled_agents() if enabled else mock_bridge.list_profiles()
+    return {"items": agents}
+
+
+@app.get("/api/v1/conversations")
+async def list_conversations(
+    request: Request,
+    include_archived: bool = Query(default=False),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/conversations", user)
+    return {"items": mock_bridge.list_conversations(user, include_archived=include_archived)}
+
+
+@app.post("/api/v1/conversations")
+async def create_conversation(
+    request: Request,
+    body: CreateConversationBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    # Platform backend resolves alert/ticket deep-link context from platform MySQL before forwarding
+    title = body.title
+    initial_context = body.initial_context
+    if body.source_type in ("alert", "ticket") and body.source_id and not initial_context:
+        resolved = resolve_deeplink_context(body.source_type, body.source_id)
+        title = title or resolved["title"]
+        initial_context = resolved["context_markdown"]
+
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(
+            request,
+            "/api/v1/conversations",
+            user,
+            override_json={
+                "profile": body.profile,
+                "title": title,
+                "source_type": body.source_type,
+                "source_id": body.source_id,
+                "initial_context": initial_context,
+            },
+        )
+
+    conv = mock_bridge.create_conversation(
+        user=user,
+        profile_name=body.profile,
+        title=title,
+        source_type=body.source_type,
+        source_id=body.source_id,
+        initial_context=initial_context,
+    )
+    return {"conversation": conv}
+
+
+@app.patch("/api/v1/conversations/{conversation_id}/archive")
+async def archive_conversation(
+    request: Request,
+    conversation_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/conversations/{conversation_id}/archive", user)
+    conv = mock_bridge.get_conversation_owned(conversation_id, user)
+    conv["archived"] = True
+    return {"conversation": conv}
+
+
+@app.get("/api/v1/conversations/{conversation_id}/messages")
+async def get_conversation_messages(
+    request: Request,
+    conversation_id: str,
+    after_seq: int = Query(default=0),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/conversations/{conversation_id}/messages", user)
+    items = mock_bridge.get_messages(conversation_id, after_seq, user)
+    conv = mock_bridge.get_conversation_owned(conversation_id, user)
+    return {"items": items, "last_seq": conv["last_seq"]}
+
+
+@app.get("/api/v1/messages/{message_id}/tool-output")
+async def get_tool_output(
+    request: Request,
+    message_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/messages/{message_id}/tool-output", user)
+    output = mock_bridge.tool_full_outputs.get(message_id)
+    if output is None:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "未找到该工具调用的全文结果")
+    return {"message_id": message_id, "output": output}
+
+
+# ==================== 1b. WebSocket 1:1 Passthrough ====================
+
+
+@app.websocket("/ws/v1/conversations/{conversation_id}")
+async def conversation_ws(
+    websocket: WebSocket,
+    conversation_id: str,
+    after_seq: int = Query(default=0),
+):
+    try:
+        user = await get_current_ws_user(websocket)
+    except PlatformApiError as exc:
+        await websocket.accept()
+        await websocket.send_json(
+            {"seq": after_seq, "type": "error", "code": exc.code, "message": exc.message}
+        )
+        await websocket.close(code=1008)
+        return
+
+    if settings.bridge_mode == "remote":
+        await proxy_ws_1to1(websocket, conversation_id, after_seq, user)
+    else:
+        await mock_bridge.handle_mock_ws(websocket, conversation_id, after_seq, user)
+
+
+# ==================== 2. Profiles (1 Agent = 1 Profile) ====================
+
+
+@app.get("/api/v1/profiles")
+async def list_profiles(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/profiles", user)
+    return {"items": mock_bridge.list_profiles()}
+
+
+@app.post("/api/v1/profiles")
+async def create_profile(
+    request: Request,
+    body: CreateProfileBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/profiles", user)
+    profile = mock_bridge.create_profile(body.dict(), user)
+    return {"profile": profile}
+
+
+@app.get("/api/v1/profiles/{name}")
+async def get_profile(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+    return {"profile": mock_bridge.get_profile(name)}
+
+
+@app.patch("/api/v1/profiles/{name}")
+async def update_profile(
+    request: Request,
+    name: str,
+    body: UpdateProfileBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+    profile = mock_bridge.update_profile(name, body.dict(exclude_unset=True), user)
+    return {"profile": profile}
+
+
+@app.put("/api/v1/profiles/{name}/prompts")
+async def update_prompts(
+    request: Request,
+    name: str,
+    body: UpdatePromptsBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/prompts", user)
+    profile = mock_bridge.update_profile(name, body.dict(), user)
+    return {"profile": profile}
+
+
+@app.delete("/api/v1/profiles/{name}")
+async def delete_profile(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
+    mock_bridge.delete_profile(name, user)
+    return {"ok": True}
+
+
+@app.post("/api/v1/profiles/{name}/restart")
+async def restart_profile(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/restart", user)
+    profile = mock_bridge.restart_profile(name, user)
+    return {"profile": profile}
+
+
+# ==================== 3. Skills (OpenViking Shared + Machine/Profile) ====================
+
+
+@app.get("/api/v1/skills/shared")
+async def list_shared_skills(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/skills/shared", user)
+    return {"items": mock_bridge.shared_skills}
+
+
+@app.post("/api/v1/skills/shared/{name}")
+async def create_shared_skill(
+    request: Request,
+    name: str,
+    body: SharedSkillBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/skills/shared/{name}", user)
+    skill = mock_bridge.create_or_update_shared_skill(name, body.dict(), user, is_create=True)
+    return {"skill": skill}
+
+
+@app.put("/api/v1/skills/shared/{name}")
+async def update_shared_skill(
+    request: Request,
+    name: str,
+    body: SharedSkillBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/skills/shared/{name}", user)
+    skill = mock_bridge.create_or_update_shared_skill(name, body.dict(), user, is_create=False)
+    return {"skill": skill}
+
+
+@app.delete("/api/v1/skills/shared/{name}")
+async def delete_shared_skill(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/skills/shared/{name}", user)
+    mock_bridge.delete_shared_skill(name, user)
+    return {"ok": True}
+
+
+@app.get("/api/v1/skills/machine")
+async def list_machine_skills(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/skills/machine", user)
+    return {"items": mock_bridge.machine_skills}
+
+
+@app.post("/api/v1/profiles/{name}/skills/sync")
+async def sync_profile_skills(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/skills/sync", user)
+    return mock_bridge.sync_profile_skills(name, user)
+
+
+# ==================== 4. Tools & Per-Profile MCP ====================
+
+
+@app.get("/api/v1/toolsets/metadata")
+async def list_toolset_metadata(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/toolsets/metadata", user)
+    return {"items": mock_bridge.toolsets_metadata}
+
+
+@app.patch("/api/v1/toolsets/metadata")
+async def update_toolset_metadata(
+    request: Request,
+    body: UpdateToolsetMetaBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/toolsets/metadata", user)
+    item = mock_bridge.update_toolset_metadata(
+        body.toolset_id, body.dict(exclude_unset=True), user
+    )
+    return {"item": item}
+
+
+@app.get("/api/v1/profiles/{name}/mcp-servers")
+async def list_profile_mcp(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers", user)
+    p = mock_bridge.get_profile(name)
+    return {"items": p["mcp_servers"]}
+
+
+@app.post("/api/v1/profiles/{name}/mcp-servers")
+async def add_profile_mcp(
+    request: Request,
+    name: str,
+    body: CreateMcpBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers", user)
+    server = mock_bridge.add_mcp_server(name, body.dict(), user)
+    return {"server": server}
+
+
+@app.delete("/api/v1/profiles/{name}/mcp-servers/{mcp_id}")
+async def delete_profile_mcp(
+    request: Request,
+    name: str,
+    mcp_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers/{mcp_id}", user)
+    mock_bridge.delete_mcp_server(name, mcp_id, user)
+    return {"ok": True}
+
+
+@app.post("/api/v1/profiles/{name}/mcp-servers/{mcp_id}/test")
+async def test_profile_mcp(
+    request: Request,
+    name: str,
+    mcp_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers/{mcp_id}/test", user)
+    p = mock_bridge.get_profile(name)
+    srv = next((m for m in p["mcp_servers"] if m["id"] == mcp_id), None)
+    if not srv:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "MCP 配置不存在")
+    return {
+        "ok": True,
+        "latency_ms": 42,
+        "discovered_tools": srv["tools"],
+    }
+
+
+@app.post("/api/v1/profiles/{name}/mcp-servers/copy")
+async def copy_profile_mcp(
+    request: Request,
+    name: str,
+    body: CopyMcpBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/mcp-servers/copy", user)
+    return mock_bridge.copy_mcp_server(name, body.mcp_id, body.target_profiles, user)
+
+
+# ==================== 5. OpenViking Knowledge Bases & Per-Agent Memory ====================
+
+
+@app.get("/api/v1/knowledge-bases")
+async def list_kbs(request: Request, user: CurrentUser = Depends(get_current_user)):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/knowledge-bases", user)
+    return {"items": mock_bridge.knowledge_bases}
+
+
+@app.post("/api/v1/knowledge-bases")
+async def create_kb(
+    request: Request,
+    body: CreateKbBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/knowledge-bases", user)
+    return {"knowledge_base": mock_bridge.create_kb(body.dict(), user)}
+
+
+@app.post("/api/v1/knowledge-bases/{kb_id}/documents")
+async def upload_kb_document(
+    request: Request,
+    kb_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/knowledge-bases/{kb_id}/documents", user)
+
+    form = await request.form()
+    file = form.get("file")
+    if file is None or not hasattr(file, "read"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "请通过 multipart 表单字段 file 上传文档")
+
+    # Stream-read in chunks to enforce MAX_UPLOAD_MB without loading oversized files
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 256)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > settings.max_upload_bytes:
+            raise_api_error(
+                413,
+                ErrorCode.FILE_TOO_LARGE,
+                f"文件超过单文件上传上限（{settings.max_upload_mb} MB）",
+            )
+    doc = mock_bridge.add_kb_document(kb_id, getattr(file, "filename", None) or "untitled.md", total, user)
+    return {"document": doc}
+
+
+@app.delete("/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}")
+async def delete_kb_document(
+    request: Request,
+    kb_id: str,
+    doc_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/knowledge-bases/{kb_id}/documents/{doc_id}", user)
+    mock_bridge.delete_kb_document(kb_id, doc_id)
+    return {"ok": True}
+
+
+@app.post("/api/v1/knowledge-bases/{kb_id}/reindex")
+async def reindex_kb(
+    request: Request, kb_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/knowledge-bases/{kb_id}/reindex", user)
+    return {"ok": True, "kb_id": kb_id, "message": "OpenViking 已触发增量重索引"}
+
+
+@app.post("/api/v1/knowledge-bases/recall")
+async def recall_kb(
+    request: Request,
+    body: RecallBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/knowledge-bases/recall", user)
+    return {"hits": mock_bridge.recall_kb(body.query, body.profile)}
+
+
+@app.get("/api/v1/profiles/{name}/memories")
+async def list_profile_memories(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/memories", user)
+    mock_bridge.get_profile(name)
+    return {
+        "profile": name,
+        "viking_uri": f"viking://user/{name}/memories/",
+        "items": mock_bridge.agent_memories.get(name, []),
+    }
+
+
+@app.delete("/api/v1/profiles/{name}/memories/{memory_id}")
+async def delete_profile_memory(
+    request: Request,
+    name: str,
+    memory_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/memories/{memory_id}", user)
+    items = mock_bridge.agent_memories.get(name, [])
+    mock_bridge.agent_memories[name] = [m for m in items if m["id"] != memory_id]
+    return {"ok": True}
+
+
+# ==================== 6. Models & Write-Only Providers ====================
+
+
+@app.get("/api/v1/providers")
+async def list_providers(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/providers", user)
+    return {"items": mock_bridge.providers}
+
+
+@app.post("/api/v1/providers/apply")
+async def apply_provider(
+    request: Request,
+    body: ApplyProviderBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/providers/apply", user)
+    return mock_bridge.apply_provider_secret(
+        body.provider_id, body.api_key, body.base_url, body.target_profiles, user
+    )
+
+
+# ==================== 7. Single-Shot Tasks (Debug / Future W5) ====================
+
+
+@app.get("/api/v1/tasks")
+async def list_tasks(request: Request, user: CurrentUser = Depends(get_current_user)):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/tasks", user)
+    items = list(mock_bridge.tasks.values())
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    return {"items": items}
+
+
+@app.post("/api/v1/tasks")
+async def submit_task(
+    request: Request,
+    body: SubmitTaskBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/tasks", user)
+    status_code, task = mock_bridge.submit_task(body.dict(), user)
+    return JSONResponse(status_code=status_code, content={"task": task})
+
+
+@app.get("/api/v1/tasks/{task_id}")
+async def get_task(
+    request: Request, task_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/tasks/{task_id}", user)
+    task = mock_bridge.tasks.get(task_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "任务不存在")
+    return {"task": task}
+
+
+@app.post("/api/v1/tasks/{task_id}/cancel")
+async def cancel_task(
+    request: Request, task_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/tasks/{task_id}/cancel", user)
+    return {"task": mock_bridge.cancel_task(task_id)}
+
+
+# ==================== 8. Runtime Processes, Snapshots & Audits ====================
+
+
+@app.get("/api/v1/runtime/processes")
+async def list_runtime_processes(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/runtime/processes", user)
+    items = [
+        {
+            "profile": p["name"],
+            "display_name": p["display_name"],
+            "tier": p["tier"],
+            "task_concurrency_limit": p["task_concurrency_limit"],
+            **p["runtime"],
+        }
+        for p in mock_bridge.profiles.values()
+    ]
+    return {
+        "max_processes": mock_bridge.max_processes,
+        "idle_timeout_min": mock_bridge.idle_timeout_min,
+        "hermes_version": "0.23.1",
+        "items": items,
+    }
+
+
+@app.get("/api/v1/snapshots")
+async def list_snapshots(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/snapshots", user)
+    return {"items": mock_bridge.snapshots}
+
+
+@app.post("/api/v1/snapshots/{snapshot_id}/rollback")
+async def rollback_snapshot(
+    request: Request, snapshot_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/snapshots/{snapshot_id}/rollback", user)
+    return mock_bridge.rollback_snapshot(snapshot_id, user)
+
+
+@app.get("/api/v1/audit/permissions")
+async def list_permission_audit(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/audit/permissions", user)
+    return {"items": mock_bridge.permission_logs}
+
+
+@app.get("/api/v1/audit/management")
+async def list_mgmt_audit(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/audit/management", user)
+    return {"items": mock_bridge.mgmt_audits}

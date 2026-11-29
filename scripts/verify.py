@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""
+Hermes SecOps v1.2 Minimal Verification CLI (`scripts/verify.py`).
+
+Subcommands:
+  doctor      L3 runtime health check (4 ports, /tmp/hermes-venv, .pydeps 0 symlinks, ACP pool).
+  run         Run risk-driven layers: --layer L0|L1|L3|L4|all [--group <domains>].
+  cleanup     Clean temporary `vrf-` test records and verify default seed profiles & KBs remain intact.
+  check-diff  Lightweight L5 maintenance: map git diff files -> affected domains & recommended layers.
+
+All evidence is written to `artifacts/verify/latest/` (gitignored, secrets sanitized).
+"""
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Set, Tuple
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+EVIDENCE_DIR = ROOT / "artifacts" / "verify" / "latest"
+BRIDGE_DATA_DIR = Path(os.getenv("BRIDGE_DATA_DIR", str(ROOT / ".runtime_data" / "bridge")))
+DB_PATH = BRIDGE_DATA_DIR / "bridge.db"
+BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:3000")
+
+SEED_PROFILES = ["incident-triage", "sec-product-ops", "biz-consult"]
+SEED_KBS = ["kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"]
+
+# Lightweight source-to-domain mapping aligned with .verification/features.md
+DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
+    (
+        "preview",
+        ["server.ts", "vite.config.ts", "index.html", "src/main.ts", "src/App.vue", "src/api/"],
+        ["L0", "L1", "L3"],
+    ),
+    (
+        "auth",
+        ["backend/main.py", "backend/auth.py", "backend/errors.py", "backend/config.py"],
+        ["L1", "L3"],
+    ),
+    (
+        "profile",
+        [
+            "bridge/process_pool.py",
+            "bridge/storage.py",
+            "src/components/AgentsView.vue",
+            "src/components/OpsCenterView.vue",
+        ],
+        ["L0", "L1", "L3", "L4"],
+    ),
+    (
+        "chat",
+        ["bridge/main.py", "bridge/acp_client.py", "src/components/ChatWorkspace.vue"],
+        ["L0", "L1", "L3", "L4"],
+    ),
+    (
+        "task",
+        [
+            "bridge/main.py",
+            "bridge/fake_openai_server.py",
+            "bridge/fake_acp_server.py",
+            "src/components/TaskDebugView.vue",
+        ],
+        ["L0", "L1", "L4"],
+    ),
+    (
+        "kb-skill",
+        [
+            "bridge/storage.py",
+            "src/components/KnowledgeView.vue",
+            "src/components/SkillsLibrary.vue",
+            "src/components/ToolsView.vue",
+        ],
+        ["L0", "L1"],
+    ),
+]
+
+_SECRET_PATTERNS = [
+    re.compile(r"(X-Bridge-Token[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
+    re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]+)", re.IGNORECASE),
+    re.compile(r"(sk-[A-Za-z0-9_\-]{6,})"),
+]
+
+
+def _sanitize(text: str) -> str:
+    out = text
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub(lambda m: (m.group(1) + "***") if m.lastindex and m.lastindex >= 2 else "sk-***", out)
+    return out
+
+
+def _write_evidence(name: str, content: Any) -> Path:
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    path = EVIDENCE_DIR / name
+    if isinstance(content, (dict, list)):
+        raw = json.dumps(content, ensure_ascii=False, indent=2)
+    else:
+        raw = str(content)
+    path.write_text(_sanitize(raw), encoding="utf-8")
+    return path
+
+
+def _http_json(url: str, timeout: float = 5.0) -> Tuple[int, Any]:
+    req = Request(url, headers={"Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(body)
+            except json.JSONDecodeError:
+                return resp.status, body[:200]
+    except URLError as exc:
+        return 0, str(exc)
+    except Exception as exc:
+        return 0, str(exc)
+
+
+def _py_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    pydeps = str(ROOT / ".pydeps")
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{pydeps}:{ROOT}" + (f":{existing}" if existing else "")
+    return env
+
+
+def _run_cmd(cmd: List[str], env: Dict[str, str] | None = None) -> Tuple[int, str, int]:
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        env=env or os.environ.copy(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    ms = int((time.perf_counter() - t0) * 1000)
+    return proc.returncode, proc.stdout, ms
+
+
+# ==================== Subcommand: doctor (L3) ====================
+
+
+def cmd_doctor() -> int:
+    checks: Dict[str, Any] = {}
+    failures: List[str] = []
+
+    # 1. Check 4 runtime ports
+    endpoints = {
+        "express_proxy_3000": f"{BASE_URL}/api/health",
+        "platform_backend_18080": "http://127.0.0.1:18080/api/health",
+        "agent_bridge_19000": "http://127.0.0.1:19000/bridge/health",
+        "fake_llm_18999": "http://127.0.0.1:18999/health",
+    }
+    ports_status: Dict[str, Any] = {}
+    for name, url in endpoints.items():
+        code, payload = _http_json(url)
+        ok = code == 200
+        ports_status[name] = {"ok": ok, "status": code, "detail": payload}
+        if not ok:
+            failures.append(f"port check failed: {name} ({code})")
+    checks["ports"] = ports_status
+
+    # 2. Check real trimmed hermes binary outside /app/applet
+    hermes_bin = Path("/tmp/hermes-venv/bin/hermes")
+    hermes_ok = hermes_bin.exists() and os.access(hermes_bin, os.X_OK)
+    checks["hermes_venv"] = {"ok": hermes_ok, "path": str(hermes_bin)}
+    if not hermes_ok:
+        failures.append("missing executable /tmp/hermes-venv/bin/hermes (run bash scripts/fetch_slim_hermes.sh)")
+
+    # 3. Check .pydeps has 0 symlinks
+    pydeps_dir = ROOT / ".pydeps"
+    symlinks = 0
+    if pydeps_dir.exists():
+        for p in pydeps_dir.rglob("*"):
+            if p.is_symlink():
+                symlinks += 1
+    checks["pydeps_symlinks"] = {"ok": symlinks == 0, "count": symlinks}
+    if symlinks != 0:
+        failures.append(f".pydeps contains {symlinks} symlink(s)")
+
+    # 4. Check ACP process pool via Platform Backend
+    proc_code, proc_payload = _http_json(f"{BASE_URL}/api/v1/runtime/processes")
+    running_procs = []
+    if proc_code == 200 and isinstance(proc_payload, dict):
+        running_procs = [
+            {
+                "profile": p["profile"],
+                "status": p["status"],
+                "pid": p.get("pid"),
+                "rss_mb": p.get("memory_rss_mb"),
+            }
+            for p in proc_payload.get("items", [])
+            if p.get("status") in ("running", "pending_recycle")
+        ]
+    pool_ok = proc_code == 200 and len(running_procs) >= 1
+    checks["acp_pool"] = {"ok": pool_ok, "running": running_procs}
+    if not pool_ok:
+        failures.append("no active ACP resident process detected via /api/v1/runtime/processes")
+
+    ok_all = len(failures) == 0
+    report = {
+        "layer": "L3",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "passed": ok_all,
+        "classification": "pass" if ok_all else "env_issue",
+        "failures": failures,
+        "checks": checks,
+    }
+    out_path = _write_evidence("doctor.json", report)
+    print(f"[L3 doctor] {'PASS' if ok_all else 'FAIL'} | evidence: {out_path.relative_to(ROOT)}")
+    for k, v in ports_status.items():
+        print(f"  - {k}: {'OK' if v['ok'] else 'FAIL'} (HTTP {v['status']})")
+    print(f"  - hermes_venv: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
+    print(f"  - pydeps_symlinks: {symlinks}")
+    print(f"  - running_acp: {len(running_procs)} {running_procs}")
+    if failures:
+        for f in failures:
+            print(f"  [!] {f}")
+    return 0 if ok_all else 1
+
+
+# ==================== Subcommand: run (L0 / L1 / L3 / L4 / all) ====================
+
+
+def _run_l0() -> Dict[str, Any]:
+    rc_lint, out_lint, ms_lint = _run_cmd(["npm", "run", "lint"])
+    _write_evidence("l0_lint.log", out_lint)
+
+    rc_build, out_build, ms_build = _run_cmd(["npm", "run", "build"])
+    _write_evidence("l0_build.log", out_build)
+
+    ok = rc_lint == 0 and rc_build == 0
+    print(
+        f"[L0 static/build] {'PASS' if ok else 'FAIL'} "
+        f"(lint={rc_lint} in {ms_lint}ms, build={rc_build} in {ms_build}ms)"
+    )
+    return {
+        "layer": "L0",
+        "passed": ok,
+        "classification": "pass" if ok else "product_bug",
+        "lint_rc": rc_lint,
+        "build_rc": rc_build,
+        "duration_ms": ms_lint + ms_build,
+    }
+
+
+def _run_l1(group: str) -> Dict[str, Any]:
+    json_out = EVIDENCE_DIR / "l1_e2e.json"
+    cmd = [sys.executable, str(ROOT / "tests" / "test_v12_e2e.py"), "--report-json", str(json_out)]
+    if group:
+        cmd.extend(["--group", group])
+    rc, out, ms = _run_cmd(cmd, env=_py_env())
+    _write_evidence("l1_e2e.log", out)
+    # Print compact tail summary
+    for line in out.strip().splitlines():
+        if line.startswith(("===", "  [FAIL]")):
+            print(line)
+    ok = rc == 0
+    classification = "pass" if ok else ("env_issue" if "ConnectError" in out else "product_bug")
+    print(f"[L1 e2e] {'PASS' if ok else 'FAIL'} ({ms}ms) | evidence: {json_out.relative_to(ROOT)}")
+    return {
+        "layer": "L1",
+        "group": group or "all",
+        "passed": ok,
+        "classification": classification,
+        "duration_ms": ms,
+    }
+
+
+def _run_l4() -> Dict[str, Any]:
+    json_out = EVIDENCE_DIR / "l4_boundaries.json"
+    cmd = [
+        sys.executable,
+        str(ROOT / "tests" / "test_high_risk_boundaries.py"),
+        "--report-json",
+        str(json_out),
+    ]
+    rc, out, ms = _run_cmd(cmd, env=_py_env())
+    _write_evidence("l4_boundaries.log", out)
+    for line in out.strip().splitlines():
+        if line.startswith(("===", "  [PASS]", "  [FAIL]")):
+            print(line)
+    ok = rc == 0
+    print(f"[L4-lite boundaries] {'PASS' if ok else 'FAIL'} ({ms}ms) | evidence: {json_out.relative_to(ROOT)}")
+    return {
+        "layer": "L4",
+        "passed": ok,
+        "classification": "pass" if ok else "product_bug",
+        "duration_ms": ms,
+    }
+
+
+def cmd_run(layer: str, group: str) -> int:
+    layer = layer.upper()
+    summary: List[Dict[str, Any]] = []
+    if layer in ("L3", "ALL"):
+        rc = cmd_doctor()
+        summary.append({"layer": "L3", "passed": rc == 0})
+    if layer in ("L0", "ALL"):
+        summary.append(_run_l0())
+    if layer in ("L4", "ALL"):
+        summary.append(_run_l4())
+    if layer in ("L1", "ALL"):
+        summary.append(_run_l1(group))
+
+    all_ok = all(item["passed"] for item in summary)
+    out_path = _write_evidence(
+        "summary.json",
+        {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "requested_layer": layer,
+            "group": group or "all",
+            "passed": all_ok,
+            "results": summary,
+        },
+    )
+    print(f"\n=== VERIFY RUN ({layer}): {'PASS' if all_ok else 'FAIL'} | {out_path.relative_to(ROOT)} ===")
+    return 0 if all_ok else 1
+
+
+# ==================== Subcommand: cleanup ====================
+
+
+def cmd_cleanup() -> int:
+    removed: Dict[str, int] = {
+        "profiles": 0,
+        "conversations": 0,
+        "tasks": 0,
+        "shared_skills": 0,
+        "kb_docs": 0,
+    }
+
+    # 1. Remove leftover vrf- profiles via disk + API-safe cleanup
+    profiles_dir = BRIDGE_DATA_DIR / "profiles"
+    if profiles_dir.exists():
+        for d in profiles_dir.iterdir():
+            if d.is_dir() and d.name.startswith("vrf-"):
+                import shutil
+
+                shutil.rmtree(d, ignore_errors=True)
+                removed["profiles"] += 1
+
+    # 2. Remove leftover vrf- shared skills
+    shared_dir = BRIDGE_DATA_DIR / "shared_skills"
+    if shared_dir.exists():
+        for f in shared_dir.glob("vrf-*"):
+            f.unlink(missing_ok=True)
+            removed["shared_skills"] += 1
+
+    # 3. Clean vrf- records in SQLite without ever touching default seed KBs/profiles
+    seed_check: Dict[str, Any] = {"profiles_ok": False, "kbs_ok": False}
+    if DB_PATH.exists():
+        conn = sqlite3.connect(str(DB_PATH))
+        try:
+            cur = conn.cursor()
+            # Clean vrf- conversations & their messages
+            cur.execute(
+                "SELECT id FROM conversations WHERE title LIKE 'vrf-%' OR source_id LIKE 'vrf-%'"
+            )
+            conv_ids = [r[0] for r in cur.fetchall()]
+            if conv_ids:
+                placeholders = ",".join("?" for _ in conv_ids)
+                cur.execute(f"DELETE FROM messages WHERE conversation_id IN ({placeholders})", conv_ids)
+                cur.execute(f"DELETE FROM conversations WHERE id IN ({placeholders})", conv_ids)
+                removed["conversations"] = len(conv_ids)
+
+            # Clean vrf- tasks
+            cur.execute("DELETE FROM tasks WHERE idempotency_key LIKE 'vrf-%'")
+            removed["tasks"] = cur.rowcount
+
+            # Scrub any vrf- documents from kv_state knowledge_bases JSON (never delete the row!)
+            row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()
+            if row:
+                kbs = json.loads(row[0])
+                changed = False
+                for kb in kbs:
+                    docs = kb.get("documents") or []
+                    kept = [d for d in docs if not str(d.get("filename", "")).startswith("vrf-")]
+                    if len(kept) != len(docs):
+                        removed["kb_docs"] += len(docs) - len(kept)
+                        kb["documents"] = kept
+                        changed = True
+                if changed:
+                    cur.execute(
+                        "UPDATE kv_state SET value = ? WHERE key = 'knowledge_bases'",
+                        (json.dumps(kbs, ensure_ascii=False),),
+                    )
+                kb_ids = {k.get("id") for k in kbs}
+                seed_check["kbs_ok"] = set(SEED_KBS).issubset(kb_ids)
+            conn.commit()
+        finally:
+            conn.close()
+
+    # Verify seed profiles still exist on disk
+    seed_check["profiles_ok"] = all((profiles_dir / p).is_dir() for p in SEED_PROFILES)
+
+    ok = seed_check["profiles_ok"] and seed_check["kbs_ok"]
+    report = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "passed": ok,
+        "removed": removed,
+        "seed_integrity": seed_check,
+    }
+    out_path = _write_evidence("cleanup.json", report)
+    print(f"[cleanup] {'PASS' if ok else 'FAIL'} | removed={removed} | seeds={seed_check} | {out_path.relative_to(ROOT)}")
+    return 0 if ok else 1
+
+
+# ==================== Subcommand: check-diff (Lightweight L5) ====================
+
+
+def cmd_check_diff(diff_range: str, files_arg: str = "") -> int:
+    changed_files: Set[str] = set()
+    git_available = (ROOT / ".git").exists()
+
+    if files_arg:
+        for item in files_arg.split(","):
+            item = item.strip()
+            if item:
+                changed_files.add(item)
+    elif git_available:
+        cmds = (
+            [["git", "diff", "--name-only", diff_range]]
+            if diff_range
+            else [
+                ["git", "diff", "--name-only"],
+                ["git", "diff", "--cached", "--name-only"],
+                ["git", "ls-files", "--others", "--exclude-standard"],
+            ]
+        )
+        for c in cmds:
+            rc, out, _ = _run_cmd(c)
+            if rc == 0:
+                for line in out.splitlines():
+                    line = line.strip()
+                    if line:
+                        changed_files.add(line)
+
+    affected_domains: Set[str] = set()
+    recommended_layers: Set[str] = set()
+    unmapped_code_files: List[str] = []
+
+    for f in sorted(changed_files):
+        if f.startswith((".verification/", "docs/", "artifacts/", "tests/", "scripts/")):
+            continue
+        matched = False
+        for domain, prefixes, layers in DOMAIN_RULES:
+            if any(f == p or f.startswith(p) for p in prefixes):
+                affected_domains.add(domain)
+                recommended_layers.update(layers)
+                matched = True
+        if not matched and f.endswith((".ts", ".tsx", ".vue", ".py")):
+            unmapped_code_files.append(f)
+
+    domains_list = sorted(affected_domains)
+    layers_list = [l for l in ("L0", "L3", "L4", "L1") if l in recommended_layers]
+    suggested_cmds: List[str] = []
+    if "L0" in layers_list:
+        suggested_cmds.append("python3 scripts/verify.py run --layer L0")
+    if "L3" in layers_list:
+        suggested_cmds.append("python3 scripts/verify.py doctor")
+    if "L4" in layers_list:
+        suggested_cmds.append("python3 scripts/verify.py run --layer L4")
+    if "L1" in layers_list:
+        grp = f" --group {','.join(domains_list)}" if domains_list else ""
+        suggested_cmds.append(f"python3 scripts/verify.py run --layer L1{grp}")
+
+    plan = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "git_repo_detected": git_available,
+        "changed_files": sorted(changed_files),
+        "changed_files_count": len(changed_files),
+        "affected_domains": domains_list,
+        "recommended_layers": layers_list,
+        "suggested_commands": suggested_cmds,
+        "potential_map_drift_files": unmapped_code_files,
+    }
+    out_path = _write_evidence("diff_plan.json", plan)
+    print(f"[L5 check-diff] changed={len(changed_files)} | domains={domains_list} | layers={layers_list}")
+    if not git_available and not files_arg:
+        print("  Note: No .git directory in workspace; pass --files path1,path2 to compute targeted plan.")
+    elif suggested_cmds:
+        print("  Recommended commands:")
+        for sc in suggested_cmds:
+            print(f"    $ {sc}")
+    else:
+        print("  No core app source files changed; no layer rerun required.")
+    if unmapped_code_files:
+        print(f"  [Map Drift Notice] Unmapped source files (consider updating .verification/features.md): {unmapped_code_files}")
+    print(f"  evidence: {out_path.relative_to(ROOT)}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 Minimal Verification CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("doctor", help="L3 runtime health check")
+
+    p_run = sub.add_parser("run", help="Run verification layers")
+    p_run.add_argument("--layer", default="all", choices=["L0", "L1", "L3", "L4", "all"])
+    p_run.add_argument("--group", default="", help="Optional comma-separated L1 groups")
+
+    sub.add_parser("cleanup", help="Clean vrf-* test residues and verify seed integrity")
+
+    p_diff = sub.add_parser("check-diff", help="Lightweight L5 diff-to-layer mapper")
+    p_diff.add_argument("--range", dest="diff_range", default="", help="Optional git diff range (e.g. HEAD~1..HEAD)")
+    p_diff.add_argument("--files", dest="files_arg", default="", help="Comma-separated changed file paths (works without .git)")
+
+    args = parser.parse_args()
+    if args.command == "doctor":
+        return cmd_doctor()
+    if args.command == "run":
+        return cmd_run(args.layer, args.group)
+    if args.command == "cleanup":
+        return cmd_cleanup()
+    if args.command == "check-diff":
+        return cmd_check_diff(args.diff_range, args.files_arg)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,347 @@
+import { spawn, ChildProcess } from 'child_process';
+import fs from 'fs';
+import http from 'http';
+import net from 'net';
+import path from 'path';
+import express from 'express';
+
+const PORT = 3000;
+const FASTAPI_HOST = '127.0.0.1';
+const FASTAPI_PORT = Number(process.env.FASTAPI_PORT || 18080);
+const BRIDGE_HOST = '127.0.0.1';
+const BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 19000);
+const FAKE_LLM_PORT = Number(process.env.FAKE_LLM_PORT || 18999);
+const SLIM_HERMES_BIN = '/tmp/hermes-venv/bin/hermes';
+
+const SHOULD_SPAWN_LOCAL_BRIDGE =
+  process.env.BRIDGE_MODE !== 'mock' && !process.env.BRIDGE_BASE_URL;
+const HAS_REAL_HERMES = fs.existsSync(SLIM_HERMES_BIN);
+const SHOULD_SPAWN_FAKE_LLM =
+  SHOULD_SPAWN_LOCAL_BRIDGE &&
+  HAS_REAL_HERMES &&
+  !process.env.OPENAI_BASE_URL &&
+  !process.env.ACP_COMMAND;
+
+let fakeLlmProcess: ChildProcess | null = null;
+let bridgeProcess: ChildProcess | null = null;
+let pyProcess: ChildProcess | null = null;
+
+function buildPythonPath(): string {
+  const pyDepsDir = path.resolve(process.cwd(), '.pydeps');
+  return [pyDepsDir, process.cwd(), process.env.PYTHONPATH]
+    .filter(Boolean)
+    .join(path.delimiter);
+}
+
+async function waitForHttpReady(url: string, label: string, retries = 60): Promise<void> {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // retry until uvicorn is listening
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  console.warn(`[server] ${label} health check timed out; continuing anyway.`);
+}
+
+function pipeChildLogs(proc: ChildProcess, tag: string): void {
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    process.stdout.write(`[${tag}] ${chunk.toString()}`);
+  });
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString();
+    // Route benign INFO/WARNING uvicorn lifecycle lines to stdout; keep real errors on stderr
+    if (/\b(ERROR|CRITICAL|Traceback|Exception)\b/.test(text) && !/\[INFO\]/.test(text)) {
+      process.stderr.write(`[${tag}] ${text}`);
+    } else {
+      process.stdout.write(`[${tag}] ${text}`);
+    }
+  });
+}
+
+function startFakeOpenAiServer(): void {
+  fakeLlmProcess = spawn(
+    'python3',
+    [
+      '-m',
+      'uvicorn',
+      'bridge.fake_openai_server:app',
+      '--host',
+      BRIDGE_HOST,
+      '--port',
+      String(FAKE_LLM_PORT),
+      '--log-level',
+      'warning',
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PYTHONPATH: buildPythonPath(),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  pipeChildLogs(fakeLlmProcess, 'fake-llm');
+}
+
+function startLocalAgentBridge(): void {
+  const effectiveAcpCommand =
+    process.env.ACP_COMMAND ??
+    (HAS_REAL_HERMES ? `${SLIM_HERMES_BIN} --yolo acp` : '');
+
+  bridgeProcess = spawn(
+    'python3',
+    [
+      '-m',
+      'uvicorn',
+      'bridge.main:app',
+      '--host',
+      BRIDGE_HOST,
+      '--port',
+      String(BRIDGE_PORT),
+      '--log-level',
+      'warning',
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PYTHONPATH: buildPythonPath(),
+        BRIDGE_HOST,
+        BRIDGE_PORT: String(BRIDGE_PORT),
+        BRIDGE_SERVICE_TOKEN: process.env.BRIDGE_SERVICE_TOKEN || 'dev-bridge-token',
+        ACP_COMMAND: effectiveAcpCommand,
+        OPENAI_BASE_URL:
+          process.env.OPENAI_BASE_URL || `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1`,
+        OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'sk-stage2-local-dummy',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  pipeChildLogs(bridgeProcess, 'agent-bridge');
+
+  bridgeProcess.on('exit', (code) => {
+    if (code !== null && code !== 0) {
+      console.error(`[agent-bridge] exited with code ${code}`);
+    }
+  });
+}
+
+function startFastApiBackend(): void {
+  const effectiveBridgeMode =
+    process.env.BRIDGE_MODE || (SHOULD_SPAWN_LOCAL_BRIDGE ? 'remote' : 'mock');
+  const effectiveBridgeUrl =
+    process.env.BRIDGE_BASE_URL || `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+
+  pyProcess = spawn(
+    'python3',
+    [
+      '-m',
+      'uvicorn',
+      'backend.main:app',
+      '--host',
+      FASTAPI_HOST,
+      '--port',
+      String(FASTAPI_PORT),
+      '--log-level',
+      'warning',
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PYTHONPATH: buildPythonPath(),
+        BRIDGE_MODE: effectiveBridgeMode,
+        BRIDGE_BASE_URL: effectiveBridgeUrl,
+        BRIDGE_SERVICE_TOKEN: process.env.BRIDGE_SERVICE_TOKEN || 'dev-bridge-token',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  pipeChildLogs(pyProcess, 'fastapi');
+
+  pyProcess.on('exit', (code) => {
+    if (code !== null && code !== 0) {
+      console.error(`[fastapi] exited with code ${code}`);
+    }
+  });
+}
+
+function cleanup(): void {
+  if (pyProcess && !pyProcess.killed) {
+    pyProcess.kill('SIGTERM');
+  }
+  if (bridgeProcess && !bridgeProcess.killed) {
+    bridgeProcess.kill('SIGTERM');
+  }
+  if (fakeLlmProcess && !fakeLlmProcess.killed) {
+    fakeLlmProcess.kill('SIGTERM');
+  }
+}
+
+process.on('exit', cleanup);
+process.on('SIGINT', () => {
+  cleanup();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  cleanup();
+  process.exit(0);
+});
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailers',
+  'upgrade',
+  'expect',
+]);
+
+function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
+  const isBodyless = req.method === 'GET' || req.method === 'HEAD';
+  const forwardHeaders: http.OutgoingHttpHeaders = {};
+  for (const [rawKey, val] of Object.entries(req.headers)) {
+    const key = rawKey.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(key)) continue;
+    if (isBodyless && (key === 'content-length' || key === 'transfer-encoding')) {
+      continue;
+    }
+    if (val !== undefined) {
+      forwardHeaders[rawKey] = val;
+    }
+  }
+  forwardHeaders.host = `${FASTAPI_HOST}:${FASTAPI_PORT}`;
+
+  const proxyReq = http.request(
+    {
+      hostname: FASTAPI_HOST,
+      port: FASTAPI_PORT,
+      path: req.originalUrl,
+      method: req.method,
+      headers: forwardHeaders,
+    },
+    (proxyRes) => {
+      res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+      proxyRes.pipe(res);
+    }
+  );
+
+  proxyReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.status(502).json({
+        code: 'BRIDGE_UNREACHABLE',
+        message: '平台后端（FastAPI）暂时不可达',
+        detail: { error: err.message },
+      });
+    }
+  });
+
+  if (isBodyless) {
+    proxyReq.end();
+  } else {
+    req.pipe(proxyReq);
+  }
+}
+
+async function startServer(): Promise<void> {
+  if (SHOULD_SPAWN_FAKE_LLM) {
+    startFakeOpenAiServer();
+    await waitForHttpReady(
+      `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1/models`,
+      'Fake OpenAI LLM'
+    );
+  }
+  if (SHOULD_SPAWN_LOCAL_BRIDGE) {
+    startLocalAgentBridge();
+    await waitForHttpReady(
+      `http://${BRIDGE_HOST}:${BRIDGE_PORT}/bridge/health`,
+      'Agent-Bridge'
+    );
+  }
+  startFastApiBackend();
+  await waitForHttpReady(
+    `http://${FASTAPI_HOST}:${FASTAPI_PORT}/api/health`,
+    'Platform Backend'
+  );
+
+  const app = express();
+  app.set('trust proxy', true);
+
+  // Stream /api/* directly to FastAPI so multipart/form-data uploads and JSON both pass cleanly
+  app.use('/api', (req, res) => {
+    proxyHttpToFastApi(req, res);
+  });
+
+  const server = http.createServer(app);
+
+  // Transparently pipe /ws/* WebSocket upgrade requests to FastAPI (1:1 WS passthrough)
+  server.on('upgrade', (req, socket, head) => {
+    const reqUrl = req.url || '';
+    if (!reqUrl.startsWith('/ws/')) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const upstream = net.connect(FASTAPI_PORT, FASTAPI_HOST, () => {
+      const headerLines = [`${req.method} ${reqUrl} HTTP/${req.httpVersion}`];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const key = req.rawHeaders[i];
+        const val = req.rawHeaders[i + 1];
+        if (key.toLowerCase() === 'host') {
+          headerLines.push(`Host: ${FASTAPI_HOST}:${FASTAPI_PORT}`);
+        } else {
+          headerLines.push(`${key}: ${val}`);
+        }
+      }
+      upstream.write(`${headerLines.join('\r\n')}\r\n\r\n`);
+      if (head && head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(socket);
+      socket.pipe(upstream);
+    });
+
+    upstream.on('error', () => {
+      socket.destroy();
+    });
+    socket.on('error', () => {
+      upstream.destroy();
+    });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: false,
+        hmr: false,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Hermes SecOps v1.2 (Vue 3.5 + TinyRobot + FastAPI Platform Backend) on http://localhost:${PORT}`
+    );
+  });
+}
+
+startServer();

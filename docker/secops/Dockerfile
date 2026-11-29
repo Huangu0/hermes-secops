@@ -1,0 +1,70 @@
+# syntax=docker/dockerfile:1.7
+# Container: secops (Platform Frontend Vue 3.5 + Express Proxy + FastAPI Platform Backend)
+# Multi-arch compatible: linux/amd64 & linux/arm64
+
+# ==================== Stage 1: Build Frontend & Server Bundle ====================
+FROM node:22-slim AS frontend-builder
+
+WORKDIR /build
+
+COPY package.json ./
+RUN npm install --no-audit --no-fund
+
+COPY index.html tsconfig.json vite.config.ts server.ts ./
+COPY public ./public
+COPY src ./src
+
+RUN npm run build && \
+    npx esbuild server.ts \
+      --bundle \
+      --platform=node \
+      --format=esm \
+      --external:express \
+      --external:vite \
+      --outfile=dist-server/server.mjs
+
+# ==================== Stage 2: Unified Runtime (Node + Python FastAPI) ====================
+FROM node:22-slim AS runtime
+
+WORKDIR /app
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      python3 \
+      python3-venv \
+      python3-pip \
+      curl \
+      tini && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install minimal runtime Node dependency (express only; Vite is excluded in production)
+COPY package.json ./
+RUN npm install --no-audit --no-fund --no-save express && \
+    rm -rf /root/.npm
+
+# Install FastAPI Platform Backend dependencies into isolated venv
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN python3 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir -r backend/requirements.txt
+
+# Copy built frontend, bundled Express server, and Platform Backend source
+COPY --from=frontend-builder /build/dist ./dist
+COPY --from=frontend-builder /build/dist-server/server.mjs ./dist-server/server.mjs
+COPY backend ./backend
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    NODE_ENV="production" \
+    FASTAPI_PORT="18080" \
+    BRIDGE_MODE="remote" \
+    BRIDGE_BASE_URL="http://agent-runtime:19000" \
+    AUTH_MODE="dev" \
+    MAX_UPLOAD_MB="50" \
+    PYTHONUNBUFFERED="1"
+
+EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+  CMD curl -sf http://127.0.0.1:3000/api/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "dist-server/server.mjs"]

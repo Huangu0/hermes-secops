@@ -1,0 +1,327 @@
+export type ViewId =
+  | 'chat'
+  | 'agents'
+  | 'skills'
+  | 'tools'
+  | 'knowledge'
+  | 'tasks'
+  | 'models';
+
+export type CoreErrorCode =
+  | 'AGENT_UNAVAILABLE'
+  | 'COLD_START_TIMEOUT'
+  | 'EXECUTION_TIMEOUT'
+  | 'EXECUTION_FAILED'
+  | 'SCHEMA_PARSE_FAILED'
+  | 'POOL_EXHAUSTED'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
+  | 'NOT_FOUND'
+  | 'BAD_REQUEST'
+  | 'FILE_TOO_LARGE'
+  | 'BRIDGE_UNREACHABLE';
+
+export interface ApiErrorBody {
+  code: CoreErrorCode | string;
+  message: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface PlatformUser {
+  user_id: string;
+  username: string;
+  role: 'platform_admin' | 'agent_admin' | 'readonly';
+  allowed_profiles: string[];
+}
+
+export interface PlatformMePayload {
+  user: PlatformUser;
+  bridge_mode: 'mock' | 'remote';
+  auth_mode: 'dev' | 'platform';
+  max_upload_mb: number;
+}
+
+export interface RuntimeStatusInfo {
+  status: 'running' | 'stopped' | 'pending_recycle';
+  pid: number | null;
+  active_sessions: number;
+  active_tasks: number;
+  memory_rss_mb: number;
+  last_active_at: string;
+  pending_config_change: boolean;
+}
+
+export interface McpServerItem {
+  id: string;
+  name: string;
+  category: string;
+  transport: 'http' | 'stdio';
+  target: string;
+  status: 'connected' | 'error';
+  secret_configured: boolean;
+  secret_masked: string;
+  tools: string[];
+}
+
+export interface ProfileItem {
+  name: string;
+  display_name: string;
+  description: string;
+  enabled: boolean;
+  tier: 'resident' | 'on_demand';
+  task_concurrency_limit: number;
+  model: string;
+  provider_id: string;
+  reasoning_effort: 'Off' | 'Low' | 'Medium' | 'High';
+  agents_md: string;
+  soul_md: string;
+  enabled_toolsets: string[];
+  shared_skills: string[];
+  synced_shared_skills: string[];
+  last_skill_sync_at: string | null;
+  profile_skills: string[];
+  bound_kb_ids: string[];
+  mcp_servers: McpServerItem[];
+  runtime: RuntimeStatusInfo;
+}
+
+export interface WorkbenchAgentItem {
+  name: string;
+  display_name: string;
+  description: string;
+  tier: 'resident' | 'on_demand';
+  runtime_status: 'running' | 'stopped' | 'pending_recycle';
+  model: string;
+  bound_kb_ids: string[];
+}
+
+export interface ConversationItem {
+  id: string;
+  profile: string;
+  creator_id: string;
+  title: string;
+  source_type: 'manual' | 'alert' | 'ticket';
+  source_id: string | null;
+  archived: boolean;
+  created_at: string;
+  last_active_at: string;
+  last_seq: number;
+}
+
+export interface MessageItem {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  event_type: 'text' | 'tool_call';
+  content?: string;
+  call_id?: string;
+  tool_name?: string;
+  args_summary?: string;
+  status?: 'running' | 'ok' | 'error';
+  result_summary?: string;
+  has_full_output?: boolean;
+  created_at?: string;
+}
+
+export type WsDownstreamEvent =
+  | {
+      seq: number;
+      type: 'status';
+      state: 'agent_starting' | 'ready' | 'interrupted';
+      message: string;
+    }
+  | {
+      seq: number;
+      type: 'text_delta';
+      message_id: string;
+      delta: string;
+    }
+  | {
+      seq: number;
+      type: 'tool_call_start';
+      message_id: string;
+      call_id: string;
+      tool_name: string;
+      args_summary: string;
+    }
+  | {
+      seq: number;
+      type: 'tool_call_end';
+      message_id: string;
+      call_id: string;
+      tool_name?: string;
+      args_summary?: string;
+      status: 'ok' | 'error';
+      result_summary: string;
+      has_full_output: boolean;
+    }
+  | {
+      seq: number;
+      type: 'turn_end';
+      message_id: string;
+    }
+  | {
+      seq: number;
+      type: 'error';
+      code: string;
+      message: string;
+    }
+  | {
+      seq: number;
+      type: 'pong';
+    };
+
+export interface SharedSkillItem {
+  name: string;
+  title: string;
+  category: string;
+  viking_uri: string;
+  description: string;
+  allowed_tools: string[];
+  tags: string[];
+  updated_at: string;
+  content: string;
+}
+
+export interface MachineSkillItem {
+  name: string;
+  title: string;
+  category: string;
+  source: 'machine';
+  read_only: boolean;
+  version: string;
+  description: string;
+  content: string;
+}
+
+export interface ToolsetMetadataItem {
+  id: string;
+  name: string;
+  category: string;
+  desc: string;
+  risk_level: 'low' | 'medium' | 'high';
+  is_default: boolean;
+}
+
+export interface KbDocumentItem {
+  id: string;
+  filename: string;
+  size_kb: number;
+  status: 'indexed' | 'syncing';
+  chunks: number;
+  updated_at: string;
+}
+
+export interface KnowledgeBaseItem {
+  id: string;
+  name: string;
+  viking_uri: string;
+  description: string;
+  status: 'ready' | 'indexing';
+  documents: KbDocumentItem[];
+}
+
+export interface RecallHitItem {
+  kb_id: string;
+  kb_name: string;
+  viking_uri: string;
+  filename: string;
+  score: number;
+  snippet: string;
+}
+
+export interface OpenVikingMemoryItem {
+  id: string;
+  viking_uri: string;
+  category: string;
+  summary: string;
+  source_conversation_id: string;
+  committed_at: string;
+}
+
+export interface ProviderModelItem {
+  id: string;
+  display_name: string;
+  context_window: string;
+  capability: string;
+  enabled: boolean;
+}
+
+export interface ProviderItem {
+  id: string;
+  name: string;
+  protocol: string;
+  base_url: string;
+  configured: boolean;
+  api_key_masked: string;
+  latency_ms: number;
+  applied_profiles: string[];
+  models: ProviderModelItem[];
+}
+
+export interface TaskRunItem {
+  task_id: string;
+  idempotency_key: string;
+  agent: string;
+  caller: string;
+  input: string;
+  output_schema: Record<string, unknown>;
+  timeout_sec: number;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'timeout';
+  queue_position: number;
+  result_text: string | null;
+  result_json: Record<string, unknown> | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  finished_at: string | null;
+  deduplicated?: boolean;
+}
+
+export interface RuntimeProcessItem extends RuntimeStatusInfo {
+  profile: string;
+  display_name: string;
+  tier: 'resident' | 'on_demand';
+  task_concurrency_limit: number;
+}
+
+export interface ConfigSnapshotItem {
+  id: string;
+  commit_hash: string;
+  trigger_action: string;
+  summary: string;
+  operator: string;
+  created_at: string;
+  retention_days: number;
+}
+
+export interface PermissionLogItem {
+  id: string;
+  target_type: 'conversation' | 'task_run';
+  target_id: string;
+  profile: string;
+  user_id: string;
+  tool_name: string;
+  args_summary: string;
+  decision: 'yolo_auto_allow';
+  risk_level: 'low' | 'medium' | 'high';
+  timestamp: string;
+}
+
+export interface MgmtAuditItem {
+  id: string;
+  operator: string;
+  profile: string;
+  endpoint: string;
+  summary: string;
+  snapshot_id: string;
+  high_risk: boolean;
+  timestamp: string;
+}
+
+export interface ToastItem {
+  id: string;
+  message: string;
+  type: 'info' | 'success' | 'warn';
+}
