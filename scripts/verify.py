@@ -107,6 +107,7 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/storage.py",
             "bridge/config.py",
             "bridge/fake_openai_server.py",
+            "src/api/endpoints.ts",
             "src/components/swarms/",
         ],
         ["L0", "L1", "L3", "L4"],
@@ -513,15 +514,23 @@ def cmd_cleanup() -> int:
             cur.execute("DELETE FROM tasks WHERE idempotency_key LIKE 'vrf-%'")
             removed["tasks"] = cur.rowcount
 
-            # Clean vrf- swarm_index rows (table may not exist on older DBs)
+            # Clean vrf- swarm_index rows & any matching board directories (table may not exist on older DBs)
             has_swarm_tbl = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_index'"
             ).fetchone()
             if has_swarm_tbl:
                 cur.execute(
-                    "DELETE FROM swarm_index WHERE id LIKE 'vrf-%' OR title LIKE 'vrf-%'"
+                    "SELECT id FROM swarm_index WHERE id LIKE 'vrf-%' OR title LIKE 'vrf-%' OR idempotency_key LIKE 'vrf-%'"
                 )
-                removed["swarms"] = max(removed["swarms"], cur.rowcount)
+                swarm_ids = [r[0] for r in cur.fetchall()]
+                if swarm_ids:
+                    for sid in swarm_ids:
+                        sdir = boards_dir / sid
+                        if sdir.exists():
+                            shutil.rmtree(sdir, ignore_errors=True)
+                    placeholders = ",".join("?" for _ in swarm_ids)
+                    cur.execute(f"DELETE FROM swarm_index WHERE id IN ({placeholders})", swarm_ids)
+                    removed["swarms"] = max(removed["swarms"], len(swarm_ids))
 
             # Scrub any vrf- custom KBs & documents from kv_state knowledge_bases JSON (never delete the row!)
             row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()

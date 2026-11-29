@@ -1378,12 +1378,162 @@ async def tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore(client: http
     return f"invalid done Synthesizer -> failed -> new synth card {new_synth_id} -> completed -> archive/restore ok"
 
 
+async def tc_j4_swarm_list_prefill_idempotency_and_guards(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    title = f"vrf-协作列表幂等与延续-{uniq}"
+    idem_key = f"vrf-swarm-j4-{uniq}"
+    payload = {
+        "title": title,
+        "goal": "核查 ALT-J4 告警并验证幂等去重、列表筛选与继续调查",
+        "source_type": "alert",
+        "source_id": "ALT-J4",
+        "source_url": "/alerts/ALT-J4",
+        "related_objects": ["ALT-J4", "10.9.9.9"],
+        "criteria": [
+            {"id": "c1", "title": "核对知识库研判依据"},
+            {"id": "c2", "title": "确认受影响资产与缺口"},
+        ],
+        "workers": [
+            {"profile": "incident-triage", "title": "告警时间线核查"},
+        ],
+        "verifier": "biz-consult",
+        "synthesizer": "incident-triage",
+        "timeout_sec": 300,
+        "idempotency_key": idem_key,
+        "board_prefix": "vrf-msn",
+    }
+
+    cr1 = await client.post("/api/v1/swarms", json=payload)
+    assert cr1.status_code == 201, cr1.text
+    sid = cr1.json()["swarm"]["id"]
+
+    # 1. Idempotency dedup: repeating same idempotency_key returns existing swarm cleanly
+    cr2 = await client.post("/api/v1/swarms", json=payload)
+    assert cr2.status_code == 201, cr2.text
+    dup = cr2.json()["swarm"]
+    assert dup["id"] == sid and dup.get("deduplicated") is True, dup
+
+    # Wait for parent swarm completion so status filter & continuation prefill have final_result
+    done = await _poll_swarm_until(client, sid, {"completed", "failed"}, timeout_sec=150.0)
+    assert done["status"] == "completed", (done["status"], done.get("failure_reason"))
+
+    # 2. List search, status filter & pagination
+    lst_match = await client.get(
+        "/api/v1/swarms",
+        params={"view": "active", "q": title, "status": "completed", "page": 1, "page_size": 5},
+    )
+    assert lst_match.status_code == 200, lst_match.text
+    lm = lst_match.json()
+    assert lm["total"] == 1 and lm["items"][0]["id"] == sid, lm
+    assert lm["items"][0]["source_url"] == "/alerts/ALT-J4"
+    assert lm["items"][0]["related_objects"] == ["ALT-J4", "10.9.9.9"]
+    assert lm["items"][0]["criteria_progress"]["total"] >= 2
+
+    lst_miss = await client.get(
+        "/api/v1/swarms",
+        params={"view": "active", "q": title, "status": "cancelled", "page": 1, "page_size": 5},
+    )
+    assert lst_miss.status_code == 200 and lst_miss.json()["total"] == 0, lst_miss.text
+
+    # 3. Parent continuation prefill ("基于此任务继续调查") & child swarm linking
+    pf_child = await client.get("/api/v1/swarms/prefill", params={"parent_swarm_id": sid})
+    assert pf_child.status_code == 200, pf_child.text
+    pfc = pf_child.json()
+    assert pfc["parent_swarm_ids"] == [sid] and pfc["source_id"] == "ALT-J4", pfc
+    assert pfc["source_url"] == "/alerts/ALT-J4" and sid in pfc["background"], pfc
+
+    child_cr = await client.post(
+        "/api/v1/swarms",
+        json={
+            "title": f"vrf-延续调查-{uniq}",
+            "goal": "[sim:swarm_slow] 基于来源任务继续深挖",
+            "source_type": pfc["source_type"],
+            "source_id": pfc["source_id"],
+            "source_url": pfc["source_url"],
+            "related_objects": pfc["related_objects"],
+            "parent_swarm_ids": [sid],
+            "workers": [{"profile": "incident-triage", "title": "延续核查"}],
+            "verifier": "biz-consult",
+            "synthesizer": "incident-triage",
+            "idempotency_key": f"vrf-swarm-j4-child-{uniq}",
+            "board_prefix": "vrf-msn",
+        },
+    )
+    assert child_cr.status_code == 201, child_cr.text
+    child_id = child_cr.json()["swarm"]["id"]
+    try:
+        child_det = await client.get(f"/api/v1/swarms/{child_id}")
+        assert child_det.status_code == 200
+        assert any(p["id"] == sid for p in child_det.json()["swarm"]["parent_swarms"])
+        # Non-archived swarm restore -> 409
+        bad_rest = await client.post(f"/api/v1/swarms/{child_id}/control", json={"action": "restore"})
+        assert bad_rest.status_code == 409, bad_rest.text
+    finally:
+        await client.post(f"/api/v1/swarms/{child_id}/control", json={"action": "cancel"})
+
+    # 4. Full-stack HTTP error & validation boundaries (404 / 400 / 503 / 409)
+    assert (await client.get("/api/v1/swarms/vrf-msn-nonexistent")).status_code == 404
+    assert (await client.get(f"/api/v1/swarms/{sid}/nodes/t_notonboard/log")).status_code == 404
+    assert (await client.get(f"/api/v1/swarms/{sid}/nodes/../etc/log")).status_code in (400, 404)
+
+    for bad_body in (
+        {"title": "vrf-empty", "goal": "   ", "board_prefix": "vrf-msn"},
+        {"title": "vrf-bad-url", "goal": "Check", "source_url": "javascript:alert(1)", "board_prefix": "vrf-msn"},
+        {
+            "title": "vrf-too-many-parents",
+            "goal": "Check",
+            "parent_swarm_ids": [f"vrf-msn-{i}" for i in range(9)],
+            "board_prefix": "vrf-msn",
+        },
+    ):
+        r_bad = await client.post("/api/v1/swarms", json=bad_body)
+        assert r_bad.status_code == 400, (bad_body, r_bad.status_code, r_bad.text)
+
+    # Disabled profile -> 503 AGENT_UNAVAILABLE
+    dis_slug = f"vrf-prof-swdis-{uniq}"
+    cp = await client.post(
+        "/api/v1/profiles",
+        json={"name": dis_slug, "display_name": "vrf-Swarm停用节点"},
+    )
+    assert cp.status_code == 200, cp.text
+    try:
+        dp = await client.patch(f"/api/v1/profiles/{dis_slug}", json={"enabled": False})
+        assert dp.status_code == 200, dp.text
+        r_dis = await client.post(
+            "/api/v1/swarms",
+            json={
+                "title": "vrf-disabled-worker",
+                "goal": "Should fail 503",
+                "workers": [{"profile": dis_slug, "title": "disabled"}],
+                "verifier": "biz-consult",
+                "synthesizer": "incident-triage",
+                "board_prefix": "vrf-msn",
+            },
+        )
+        assert r_dis.status_code == 503 and r_dis.json()["code"] == "AGENT_UNAVAILABLE", r_dis.text
+    finally:
+        await client.delete(f"/api/v1/profiles/{dis_slug}")
+
+    # Archive completed parent -> then comment while archived must return 409
+    arch_ok = await client.post(f"/api/v1/swarms/{sid}/control", json={"action": "archive"})
+    assert arch_ok.status_code == 200, arch_ok.text
+    cm_arch = await client.post(f"/api/v1/swarms/{sid}/comments", json={"content": "归档后应拒绝补充"})
+    assert cm_arch.status_code == 409, cm_arch.text
+
+    return f"Swarm {sid} idempotency/list/pagination/parent-prefill/{child_id} & 400/404/409/503 guards verified"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
         "--group",
         default="",
-        help="Comma-separated core domain groups to run: auth,profile,chat,kb-skill,task,preview (default: all)",
+        help="Comma-separated core domain groups to run: auth,profile,chat,kb-skill,task,preview,swarms (default: all)",
+    )
+    parser.add_argument(
+        "--case",
+        default="",
+        help="Optional comma-separated test case IDs to run (e.g. TC-J4)",
     )
     parser.add_argument(
         "--report-json",
@@ -1436,6 +1586,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-J1", "swarms", "多智能体协作任务", "原生 Kanban Swarm 全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
+        ("TC-J4", "swarms", "多智能体协作任务", "协作任务幂等去重、列表筛选分页、派生继续调查与 400/404/409/503 边界", tc_j4_swarm_list_prefill_idempotency_and_guards),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}
@@ -1447,6 +1598,10 @@ async def main(argv: Optional[List[str]] = None) -> int:
 
     if selected_groups:
         cases = [c for c in cases if c[1] in selected_groups]
+
+    selected_cases = {c.strip() for c in args.case.split(",") if c.strip()}
+    if selected_cases:
+        cases = [c for c in cases if c[0] in selected_cases]
 
     scope_label = ",".join(sorted(selected_groups)) if selected_groups else "all"
     print(f"=== Running {len(cases)} E2E Test Cases (group={scope_label}) against {BASE_URL} ===")

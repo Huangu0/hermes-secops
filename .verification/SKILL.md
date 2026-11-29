@@ -38,15 +38,15 @@ description: Hermes SecOps v1.2 可持续风险驱动验证工程技能。任何
 | :--- | :--- | :--- |
 | 前端 / 代理（`preview`） | `.venv/bin/python scripts/verify.py run --layer L0` + `--layer L1 --group preview` | `vue-tsc`、`vite build`、Preview Host 放行、全模块无 400 |
 | 后端 / Bridge / 鉴权（`auth`） | `.venv/bin/python scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、Python `3.14` 与锁定版本、RBAC 越权、`X-Bridge-Token` |
-| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 14 项高风险边界、四版本锁定与双平台一致性单测（< 2s） |
-| 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E |
+| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 18 项高风险边界、四版本锁定与双平台一致性单测（< 2s） |
+| 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E（含 `swarms`） |
 | 重大变更 / 发布前 / 多域改动 | `.venv/bin/python scripts/verify.py run --layer all` | 全量串行执行 `L3 -> L0 -> L4 -> L1` |
 
 ### Step 4：测试用例可持续增补规则（随功能同步演进）
 新增能力或修复线上缺陷时，必须同步补充回归防线，禁止“只改功能不补测试”：
 1. **状态机 / 隔离 / 安全红线 / 容器一致类**：优先在 `tests/test_high_risk_boundaries.py` 新增 `L4-B*` 用例（纯内存或 `tempfile` 隔离，不干扰线上进程）；
-2. **REST / WS / ACP / OpenViking 端到端契约类**：在 `tests/test_v12_e2e.py` 新增 `TC-*` 用例并归入对应 `--group`；
-3. **测试隔离规范**：所有动态创建的 Profile、知识库、会话、共享技能、任务幂等键、文档文件名 **必须以 `vrf-` 开头**；
+2. **REST / WS / ACP / OpenViking / Kanban Swarm 端到端契约类**：在 `tests/test_v12_e2e.py` 新增 `TC-*` 用例并归入对应 `--group`；
+3. **测试隔离规范**：所有动态创建的 Profile、知识库、会话、共享技能、任务幂等键、文档文件名以及协作任务看板前缀/标识 **必须以 `vrf-` 开头**（Swarm 使用 `board_prefix: "vrf-msn"`）；
 4. **种子保护红线**：严禁修改或删除 3 个默认 Profile（`incident-triage`、`sec-product-ops`、`biz-consult`）及 3 个默认知识库（`kb-soc-runbooks`、`kb-sec-products`、`kb-biz-compliance`）的既有基准数据，严禁直接 `DELETE` SQLite `kv_state` 整行。
 
 ### Step 5：清理与双门禁验收

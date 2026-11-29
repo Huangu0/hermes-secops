@@ -12,7 +12,7 @@
   - `3000`：`server.ts`（Express 代理 + Vue SPA 宿主，对外入口）
   - `18080`：`backend/main.py`（极简 FastAPI 平台后端；**严禁占用 8000**）
   - `19000`：`bridge/main.py`（独立 Agent-Bridge；容器部署时仅内网 `expose`，不对宿主机暴露）
-  - `1933`：`openviking`（独立 OpenViking 服务容器）
+  - `1933`：`openviking`（独立 OpenViking 服务容器；容器部署时仅内网 `expose`，启用 `trusted` 模式按 Profile 透传身份头，不对宿主机暴露）
   - `18999`：`bridge/fake_openai_server.py`（仅开发/测试用的零成本本地 Mock OpenAI LLM）
 - **三容器拓扑与双平台一致性**：
   - 容器命名固定为 **`secops`**（平台前后端）、**`agent-runtime`**（桥接层 + 精简 `hermes-agent`）、**`openviking`**（OpenViking 独立容器）。

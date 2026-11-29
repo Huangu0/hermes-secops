@@ -103,23 +103,29 @@ def _build_session_mcp_servers(
     if "openviking_search" in (cfg.get("enabled_toolsets") or []):
         mcp_script = str(Path(__file__).resolve().parent / "openviking_mcp.py")
         bound_ids = ",".join(str(x) for x in (cfg.get("bound_kb_ids") or []))
+        mcp_env = [
+            {"name": "PROFILE_NAME", "value": cfg["name"]},
+            {"name": "BOUND_KB_IDS", "value": bound_ids},
+            {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
+            {"name": "OPENVIKING_URL", "value": bridge_settings.openviking_url},
+            {"name": "OPENVIKING_AUTH_MODE", "value": bridge_settings.openviking_auth_mode},
+            {"name": "OPENVIKING_ACCOUNT", "value": bridge_settings.openviking_account},
+            {
+                "name": "OPENVIKING_STRICT_REMOTE",
+                "value": "true" if bridge_settings.openviking_strict_remote else "false",
+            },
+        ]
+        if (
+            bridge_settings.openviking_auth_mode == "api_key"
+            and bridge_settings.openviking_api_key
+        ):
+            mcp_env.append({"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key})
         servers.append(
             {
                 "name": "openviking_kb",
                 "command": sys.executable,
                 "args": ["-u", mcp_script],
-                "env": [
-                    {"name": "PROFILE_NAME", "value": cfg["name"]},
-                    {"name": "BOUND_KB_IDS", "value": bound_ids},
-                    {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
-                    {"name": "OPENVIKING_URL", "value": bridge_settings.openviking_url},
-                    {"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key},
-                    {"name": "OPENVIKING_ACCOUNT", "value": bridge_settings.openviking_account},
-                    {
-                        "name": "OPENVIKING_STRICT_REMOTE",
-                        "value": "true" if bridge_settings.openviking_strict_remote else "false",
-                    },
-                ],
+                "env": mcp_env,
             }
         )
 
@@ -301,6 +307,7 @@ async def bridge_health():
         "acp_command": bridge_settings.acp_command,
         "data_dir": str(bridge_settings.data_dir),
         "openviking_url": ov_health["url"],
+        "openviking_auth_mode": bridge_settings.openviking_auth_mode,
         "openviking_mode": ov_health["mode"],
         "openviking_status": ov_health["status"],
     }

@@ -325,6 +325,35 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     denied = json.loads(fn({"uri": "viking://resources/kb-biz-compliance/secret.md"}))
                     assert "越权拦截" in denied.get("error", ""), denied
 
+                # trusted mode MCP headers assert Profile user identity and NEVER attach X-API-Key
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "OPENVIKING_AUTH_MODE": "trusted",
+                        "OPENVIKING_ACCOUNT": "secops-tenant",
+                        "OPENVIKING_API_KEY": "vrf-should-not-leak",
+                    },
+                    clear=False,
+                ):
+                    mcp_hdrs = ov_mcp_mod._ov_headers()
+                    assert mcp_hdrs.get("X-OpenViking-Account") == "secops-tenant", mcp_hdrs
+                    assert mcp_hdrs.get("X-OpenViking-User") == "incident-triage", mcp_hdrs
+                    assert mcp_hdrs.get("X-OpenViking-Role") == "user", mcp_hdrs
+                    assert "X-API-Key" not in mcp_hdrs, mcp_hdrs
+
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "OPENVIKING_AUTH_MODE": "api_key",
+                        "OPENVIKING_API_KEY": "vrf-explicit-user-key",
+                    },
+                    clear=False,
+                ):
+                    mcp_key_hdrs = ov_mcp_mod._ov_headers()
+                    assert mcp_key_hdrs.get("X-API-Key") == "vrf-explicit-user-key", mcp_key_hdrs
+                    assert "X-OpenViking-User" not in mcp_key_hdrs, mcp_key_hdrs
+                    assert "X-OpenViking-Account" not in mcp_key_hdrs, mcp_key_hdrs
+
     # 2. Verify OpenVikingClient remote HTTP mode (temp_file_id upload, remote error propagation, delete cleanup, 404 session auto-create, memories schema, L1/L2 scope)
     seen_requests: List[tuple[str, str, Dict[str, str], bytes]] = []
     session_created = False
@@ -405,7 +434,8 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
     remote_settings = replace(
         ov_client_mod.bridge_settings,
         openviking_url="http://openviking:1933",
-        openviking_api_key="vrf-ov-key",
+        openviking_auth_mode="trusted",
+        openviking_api_key="vrf-ov-root-key",
         openviking_account="secops-tenant",
     )
     mock_http = httpx.AsyncClient(
@@ -496,13 +526,49 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
 
                     mem = await ov.prefetch_memories("incident-triage", "185.220.101.42")
                     assert "185.220.101.42" in mem, mem
-                    find_req = next(r for r in seen_requests if r[1] == "/api/v1/search/find")
-                    assert find_req[2].get("x-api-key") == "vrf-ov-key"
-                    assert find_req[2].get("x-openviking-account") == "secops-tenant"
-                    assert find_req[2].get("x-openviking-user") == "incident-triage"
+                    await ov.prefetch_memories("sec-product-ops", "waf")
+
+                    # Verify trusted mode header isolation:
+                    # 1. Platform-admin writes carry Role=admin + User=admin + X-API-Key
+                    admin_upload_req = next(r for r in seen_requests if r[1] == "/api/v1/resources")
+                    assert admin_upload_req[2].get("x-openviking-account") == "secops-tenant", admin_upload_req[2]
+                    assert admin_upload_req[2].get("x-openviking-user") == "admin", admin_upload_req[2]
+                    assert admin_upload_req[2].get("x-openviking-role") == "admin", admin_upload_req[2]
+                    assert admin_upload_req[2].get("x-api-key") == "vrf-ov-root-key", admin_upload_req[2]
+
+                    # 2. Profile-scoped requests carry X-OpenViking-User=<profile> + Role=user and NO X-API-Key
+                    profile_paths = (
+                        "/api/v1/search/find",
+                        "/api/v1/content/overview",
+                        "/api/v1/content/read",
+                        "/api/v1/fs/ls",
+                        "/api/v1/sessions",
+                        "/api/v1/sessions/conv-vrf-99/commit",
+                    )
+                    for ppath in profile_paths:
+                        req_item = next(r for r in seen_requests if r[1] == ppath)
+                        assert req_item[2].get("x-openviking-account") == "secops-tenant", (ppath, req_item[2])
+                        assert req_item[2].get("x-openviking-user") == "incident-triage", (ppath, req_item[2])
+                        assert req_item[2].get("x-openviking-role") == "user", (ppath, req_item[2])
+                        assert "x-api-key" not in req_item[2], (ppath, req_item[2])
+
+                    # 3. Distinct profiles assert distinct X-OpenViking-User identities (never collapsed to admin)
+                    find_users = {
+                        r[2].get("x-openviking-user")
+                        for r in seen_requests
+                        if r[1] == "/api/v1/search/find"
+                    }
+                    assert {"incident-triage", "sec-product-ops"}.issubset(find_users), find_users
+                    assert "admin" not in find_users, find_users
+
+                # 4. api_key mode omits ignored X-OpenViking-User/Account headers and uses X-API-Key
+                key_settings = replace(remote_settings, openviking_auth_mode="api_key")
+                with patch.object(ov_client_mod, "bridge_settings", key_settings):
+                    ak_hdrs = ov._headers("incident-triage")
+                    assert ak_hdrs == {"X-API-Key": "vrf-ov-root-key"}, ak_hdrs
             finally:
                 await ov.close()
-    return "verified L0/L1/L2 isolation, 2-step temp_upload, 404 session create, & memory schema"
+    return "verified trusted-mode per-Profile isolation (no admin key on profile ops), L0/L1/L2 scope, 2-step upload, & 404 session create"
 
 
 async def b8_session_mcp_and_history_boundaries() -> str:
@@ -518,10 +584,21 @@ async def b8_session_mcp_and_history_boundaries() -> str:
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
             st.write_profile_env_secret("incident-triage", {"MCP_MCP_SIEM_RO_SECRET": "tok-vrf-secret"})
-            with patch.object(bridge_main_mod, "storage", st):
+            trusted_ov_settings = replace(
+                tmp_settings,
+                openviking_auth_mode="trusted",
+                openviking_api_key="vrf-ov-root-secret",
+            )
+            with (
+                patch.object(bridge_main_mod, "storage", st),
+                patch.object(bridge_main_mod, "bridge_settings", trusted_ov_settings),
+            ):
                 # With reachability check enabled, dummy *.internal host is safely skipped (no hang)
                 safe_servers = _build_session_mcp_servers("incident-triage", check_reachable=True)
                 assert [s["name"] for s in safe_servers] == ["openviking_kb"], safe_servers
+                ov_env = {e["name"]: e["value"] for e in safe_servers[0]["env"]}
+                assert ov_env.get("OPENVIKING_AUTH_MODE") == "trusted", ov_env
+                assert "OPENVIKING_API_KEY" not in ov_env, "Admin OPENVIKING_API_KEY must not leak into ACP MCP env in trusted mode"
 
                 # With reachability check bypassed, HttpMcpServer wire schema + Bearer header are emitted
                 full_servers = _build_session_mcp_servers("incident-triage", check_reachable=False)
@@ -742,6 +819,16 @@ async def b11_container_parity_and_runtime_invariants() -> str:
         assert 'HERMES_GIT_REF: "${HERMES_GIT_REF:-v0.23.1}"' in compose_text
         assert 'HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"' in compose_text
         assert 'OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"' in compose_text
+        assert 'OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"' in compose_text
+        # Plan A security invariant: openviking must be internal-only (`expose: "1933"`), NEVER host-mapped via `ports:`
+        ov_block = compose_text.split("  agent-runtime:", 1)[0]
+        assert '    expose:\n      - "1933"' in ov_block, ov_block
+        assert "ports:" not in ov_block, f"openviking must not expose host port 1933 in trusted mode: {ov_block}"
+        assert "OPENVIKING_PORT" not in compose_text, "OPENVIKING_PORT host mapping must be removed"
+
+    ov_conf_ex = json.loads((root / "docker" / "openviking" / "ov.conf.example").read_text(encoding="utf-8"))
+    assert ov_conf_ex.get("server", {}).get("auth_mode") == "trusted", ov_conf_ex
+    assert ov_conf_ex.get("server", {}).get("root_api_key"), ov_conf_ex
 
     fetch_sh = (root / "scripts" / "fetch_slim_hermes.sh").read_text(encoding="utf-8")
     assert 'HERMES_GIT_REF="${HERMES_GIT_REF:-v0.23.1}"' in fetch_sh
@@ -752,11 +839,13 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     env_ex = (root / ".env.example").read_text(encoding="utf-8")
     env_docker_ex = (root / ".env.docker.example").read_text(encoding="utf-8")
     assert 'HERMES_LOCKED_VERSION="0.23.1"' in env_ex and 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in env_ex
+    assert 'OPENVIKING_AUTH_MODE="trusted"' in env_ex
     assert "HERMES_LOCKED_VERSION=0.23.1" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
+    assert "OPENVIKING_AUTH_MODE=trusted" in env_docker_ex and "OPENVIKING_PORT=" not in env_docker_ex
 
     return (
         f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), "
-        "Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, CLI arg order, & PYTHONPATH isolation"
+        "internal-only OpenViking trusted mode, Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, & PYTHONPATH isolation"
     )
 
 
@@ -949,6 +1038,8 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             profiles_dir=tmp_root / "profiles",
             openviking_dir=tmp_root / "openviking",
             db_path=tmp_root / "bridge.db",
+            openviking_auth_mode="trusted",
+            openviking_api_key="vrf-ov-root-do-not-leak",
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
@@ -1005,13 +1096,28 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             assert "- terminal" in cli_exec_part and "- code_execution" in cli_exec_part, cli_exec_part
             assert "mcp-openviking_kb" in cli_exec_part, cli_exec_part
 
-            # 3. mcp_servers contains openviking_kb & external HTTP MCP with ${VAR} (never plaintext secret)
+            # 3. mcp_servers contains openviking_kb & external HTTP MCP with ${VAR} (never plaintext secret or admin OV key)
             assert "mcp_servers:" in raw_yaml and "openviking_kb:" in raw_yaml, raw_yaml
+            assert 'OPENVIKING_AUTH_MODE: "trusted"' in raw_yaml, raw_yaml
+            assert "OPENVIKING_API_KEY" not in raw_yaml, raw_yaml
+            assert "vrf-ov-root-do-not-leak" not in env_path.read_text(encoding="utf-8"), "Admin OV key leaked into profile .env!"
             assert f"  {mcp_id}:" in raw_yaml, raw_yaml
             assert secret_val not in raw_yaml, "Plaintext MCP secret leaked into config.yaml!"
             assert f"${{{env_key}}}" in raw_yaml, raw_yaml
             assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
-    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets (including exec when configured) + mcp, & ${VAR} 0600 secret"
+
+            # 4. Pre-existing volume upgrade: stale OPENVIKING_API_KEY in .env/config.yaml is scrubbed on startup migration
+            st.write_profile_env_secret("incident-triage", {"OPENVIKING_API_KEY": "vrf-stale-admin-key"})
+            cfg_path.write_text(
+                raw_yaml.replace('OPENVIKING_AUTH_MODE: "trusted"', 'OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"'),
+                encoding="utf-8",
+            )
+            st._ensure_eager_mcp_config()
+            migrated_yaml = cfg_path.read_text(encoding="utf-8")
+            assert 'OPENVIKING_AUTH_MODE: "trusted"' in migrated_yaml and "OPENVIKING_API_KEY" not in migrated_yaml
+            assert "OPENVIKING_API_KEY=" not in env_path.read_text(encoding="utf-8")
+            assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
+    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets + mcp, trusted OV migration & no admin key leak, & ${VAR} 0600 secret"
 
 
 async def b16_swarm_synthesizer_schema_and_path_url_guards() -> str:
@@ -1161,6 +1267,195 @@ async def b17_swarm_archive_terminal_and_restore_guard() -> str:
     return "verified running swarm archive=409 CONFLICT, terminal archive sets archived_at, restore returns prior state"
 
 
+async def b18_swarm_dispatch_lock_idempotency_and_validation_guards() -> str:
+    from backend.errors import PlatformApiError
+    import bridge.swarm_service as swarm_mod
+
+    with tempfile.TemporaryDirectory(prefix="vrf-swarm-b18-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with (
+            patch.object(storage_mod, "bridge_settings", tmp_settings),
+            patch.object(swarm_mod, "bridge_settings", tmp_settings),
+        ):
+            st = BridgeStorage()
+            with patch.object(swarm_mod, "storage", st):
+                svc = swarm_mod.SwarmService()
+
+                # 1. Default prefill has empty constraints_note (no forced read-only downgrade)
+                pf_default = svc.get_prefill()
+                assert pf_default["scope"]["constraints_note"] == "", pf_default["scope"]
+
+                # 2. Validation guards on create_swarm
+                base_kwargs = {
+                    "title": "vrf-b18-guard",
+                    "goal": "Check guards",
+                    "background": "",
+                    "mission_type": "incident_triage",
+                    "source_type": "manual",
+                    "source_id": None,
+                    "source_url": None,
+                    "related_objects": [],
+                    "scope": {},
+                    "criteria": [],
+                    "workers": [{"profile": "incident-triage", "title": "w1"}],
+                    "verifier": "biz-consult",
+                    "synthesizer": "incident-triage",
+                    "parent_swarm_ids": [],
+                    "timeout_sec": 300,
+                    "idempotency_key": None,
+                    "creator_id": "dev-admin",
+                    "board_prefix": "vrf-msn",
+                }
+                for label, bad_patch, exp_status in (
+                    ("empty_goal", {"goal": "   "}, 400),
+                    ("too_many_parents", {"parent_swarm_ids": [f"vrf-msn-{i}" for i in range(9)]}, 400),
+                    ("bad_prefix", {"board_prefix": "../bad"}, 400),
+                ):
+                    got = 0
+                    try:
+                        await svc.create_swarm(**{**base_kwargs, **bad_patch})
+                    except PlatformApiError as exc:
+                        got = exc.status_code
+                    assert got == exp_status, (label, got, exp_status)
+
+                # Disabled profile must fail with 503 AGENT_UNAVAILABLE
+                dis_cfg = dict(st.get_profile_config("incident-triage"))
+                dis_cfg["name"] = "vrf-prof-b18dis"
+                dis_cfg["display_name"] = "Disabled"
+                dis_cfg["enabled"] = False
+                st._write_profile_files(dis_cfg)
+                got_503 = 0
+                try:
+                    await svc.create_swarm(
+                        **{
+                            **base_kwargs,
+                            "workers": [{"profile": "vrf-prof-b18dis", "title": "disabled"}],
+                        }
+                    )
+                except PlatformApiError as exc:
+                    got_503 = exc.status_code
+                assert got_503 == 503, f"Expected 503 for disabled profile, got {got_503}"
+
+                # 3. Insert an existing swarm with idempotency_key + verify dedup & no CLI spawn
+                st.insert_swarm_index(
+                    {
+                        "id": "vrf-msn-b18-parent",
+                        "title": "vrf-b18-parent",
+                        "mission_type": "incident_triage",
+                        "source_type": "alert",
+                        "source_id": "ALT-B18",
+                        "source_url": "/alerts/ALT-B18",
+                        "related_objects": ["ALT-B18", "10.1.2.3"],
+                        "original_goal": "Parent investigation",
+                        "scope": {"tenant": "default", "targets": ["ALT-B18"], "time_window": "近 24 小时", "constraints_note": ""},
+                        "criteria_spec": [{"id": "c1", "title": "check"}],
+                        "root_task_id": "t_root01",
+                        "verifier_task_id": "t_ver01",
+                        "synthesizer_task_id": "t_syn01",
+                        "profiles": ["incident-triage", "biz-consult"],
+                        "parent_swarm_ids": [],
+                        "creator_id": "dev-admin",
+                        "timeout_sec": 300,
+                        "idempotency_key": "vrf-idem-b18",
+                    }
+                )
+                cli_calls: List[List[str]] = []
+
+                async def _spy_cli(args: List[str], **kwargs: Any) -> Any:
+                    cli_calls.append(args)
+                    raise AssertionError(f"_run_kanban_cli must not be called here: {args}")
+
+                with patch.object(svc, "_run_kanban_cli", side_effect=_spy_cli):
+                    dedup = await svc.create_swarm(**{**base_kwargs, "idempotency_key": "vrf-idem-b18"})
+                    assert dedup["id"] == "vrf-msn-b18-parent" and dedup.get("deduplicated") is True, dedup
+
+                    # 4. dispatch_board_once skips cancelled or archived or terminal boards
+                    completed_snap = {
+                        "tasks": [
+                            {"id": "t_root01", "title": "root", "status": "done", "assignee": "incident-triage"},
+                            {"id": "t_ver01", "title": "ver", "status": "done", "assignee": "biz-consult"},
+                            {
+                                "id": "t_syn01",
+                                "title": "syn",
+                                "status": "done",
+                                "assignee": "incident-triage",
+                                "result": json.dumps(
+                                    {
+                                        "verdict": "suspicious",
+                                        "summary": "Confirmed issue",
+                                        "criteria_results": [{"id": "c1", "title": "check", "status": "satisfied"}],
+                                        "unresolved_items": ["Check firewall"],
+                                    }
+                                ),
+                            },
+                        ],
+                        "links": [],
+                        "comments": [],
+                        "runs": [],
+                        "events": [],
+                    }
+                    with patch.object(svc, "_read_board_snapshot_sync", return_value=completed_snap):
+                        await svc.dispatch_board_once("vrf-msn-b18-parent")  # terminal -> skipped
+
+                    st.update_swarm_index("vrf-msn-b18-parent", cancelled_at="2026-11-29T01:00:00Z")
+                    await svc.dispatch_board_once("vrf-msn-b18-parent")  # cancelled -> skipped
+
+                    # 5. retry on completed -> 409 CONFLICT; comment/retry on archived -> 409 CONFLICT
+                    st.update_swarm_index("vrf-msn-b18-parent", cancelled_at=None)
+                    with patch.object(svc, "_read_board_snapshot_sync", return_value=completed_snap):
+                        # 5a. Prefill follow-up inherits context from parent swarm
+                        pf_child = svc.get_prefill(parent_swarm_id="vrf-msn-b18-parent")
+                        assert pf_child["parent_swarm_ids"] == ["vrf-msn-b18-parent"], pf_child
+                        assert pf_child["source_id"] == "ALT-B18" and pf_child["source_url"] == "/alerts/ALT-B18", pf_child
+                        assert "Check firewall" in pf_child["background"], pf_child["background"]
+
+                        got_409_done = 0
+                        try:
+                            await svc.retry_swarm("vrf-msn-b18-parent", operator="dev-admin")
+                        except PlatformApiError as exc:
+                            got_409_done = exc.status_code
+                        assert got_409_done == 409, f"Expected 409 on completed retry, got {got_409_done}"
+
+                    st.update_swarm_index("vrf-msn-b18-parent", archived_at="2026-11-29T02:00:00Z")
+                    await svc.dispatch_board_once("vrf-msn-b18-parent")  # archived -> skipped
+                    for fn_call in (
+                        svc.add_comment("vrf-msn-b18-parent", "late clue", author="dev-admin"),
+                        svc.retry_swarm("vrf-msn-b18-parent", operator="dev-admin"),
+                    ):
+                        got_409_arch = 0
+                        try:
+                            await fn_call
+                        except PlatformApiError as exc:
+                            got_409_arch = exc.status_code
+                        assert got_409_arch == 409, got_409_arch
+
+                    # 6. read_node_log rejects valid task_id not on this board & missing parent_swarm_id raises 404
+                    with patch.object(svc, "_read_board_snapshot_sync", return_value=completed_snap):
+                        got_404_task = 0
+                        try:
+                            svc.read_node_log("vrf-msn-b18-parent", "t_other_board_99")
+                        except PlatformApiError as exc:
+                            got_404_task = exc.status_code
+                        assert got_404_task == 404, got_404_task
+
+                    got_404_parent = 0
+                    try:
+                        svc.get_prefill(parent_swarm_id="vrf-msn-missing")
+                    except PlatformApiError as exc:
+                        got_404_parent = exc.status_code
+                    assert got_404_parent == 404, got_404_parent
+
+                    assert cli_calls == [], f"CLI unexpectedly invoked: {cli_calls}"
+    return "verified Swarm idempotency dedup, dispatch skip lock, parent prefill inheritance, 503/400/404/409 guards"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -1184,6 +1479,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B15", "Swarm 原生 CLI Profile 权限继承、MCP 配置与单调度入口校验", b15_swarm_profile_cli_mcp_and_single_dispatcher),
         ("L4-B16", "Swarm Synthesizer Schema 校验、安全 URL 协议与日志路径隔离", b16_swarm_synthesizer_schema_and_path_url_guards),
         ("L4-B17", "Swarm 终态归档守卫(运行中 409)与无损还原状态机校验", b17_swarm_archive_terminal_and_restore_guard),
+        ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
     ]
 
     results: List[BoundaryResult] = []

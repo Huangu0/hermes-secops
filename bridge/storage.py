@@ -402,11 +402,15 @@ class BridgeStorage:
                     f"      BOUND_KB_IDS: {json.dumps(bound_ids)}",
                     f"      BRIDGE_DATA_DIR: {json.dumps(str(bridge_settings.data_dir))}",
                     f"      OPENVIKING_URL: {json.dumps(bridge_settings.openviking_url)}",
+                    f"      OPENVIKING_AUTH_MODE: {json.dumps(bridge_settings.openviking_auth_mode)}",
                     f"      OPENVIKING_ACCOUNT: {json.dumps(bridge_settings.openviking_account)}",
                     f"      OPENVIKING_STRICT_REMOTE: {json.dumps('true' if bridge_settings.openviking_strict_remote else 'false')}",
                 ]
             )
-            if bridge_settings.openviking_api_key:
+            if (
+                bridge_settings.openviking_auth_mode == "api_key"
+                and bridge_settings.openviking_api_key
+            ):
                 env_secret_updates["OPENVIKING_API_KEY"] = bridge_settings.openviking_api_key
                 mcp_yaml_lines.append('      OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"')
 
@@ -576,6 +580,13 @@ class BridgeStorage:
             cfg_file = child / "config.yaml"
             if cfg_file.exists():
                 text = cfg_file.read_text(encoding="utf-8", errors="ignore")
+                needs_ov_migration = "openviking_kb:" in text and (
+                    f'OPENVIKING_AUTH_MODE: "{bridge_settings.openviking_auth_mode}"' not in text
+                    or (
+                        bridge_settings.openviking_auth_mode == "trusted"
+                        and "OPENVIKING_API_KEY" in text
+                    )
+                )
                 if (
                     "tool_search:" not in text
                     or "platform_toolsets:" not in text
@@ -583,11 +594,20 @@ class BridgeStorage:
                     or "  cli:" not in text
                     or "dispatch_in_gateway: false" not in text
                     or "- write_file" in text
+                    or needs_ov_migration
                 ):
                     cfg = self._read_profile_files(child.name)
                     if cfg:
                         self._write_profile_files(cfg)
                         updated = True
+            if bridge_settings.openviking_auth_mode == "trusted":
+                env_file = child / ".env"
+                if env_file.exists():
+                    env_lines = env_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    cleaned = [ln for ln in env_lines if not ln.strip().startswith("OPENVIKING_API_KEY=")]
+                    if len(cleaned) != len(env_lines):
+                        env_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
+                        os.chmod(env_file, 0o600)
             if self._ensure_swarm_builtin_skills(child):
                 updated = True
         if updated:
@@ -595,7 +615,7 @@ class BridgeStorage:
                 operator="system-migration",
                 profile="*",
                 endpoint="startup/acp-toolsets-migration",
-                summary="升级 Profile config.yaml（同步 platform_toolsets.cli、dispatch_in_gateway=false 与只读 MCP）",
+                summary="升级 Profile config.yaml（同步 platform_toolsets.cli、dispatch_in_gateway=false 与 OpenViking trusted 隔离配置）",
             )
 
     def _read_profile_files(self, slug: str) -> Optional[Dict[str, Any]]:

@@ -10,12 +10,12 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **`secops`** | 平台前端（Vue 3.5 + Express）+ 平台后端（FastAPI `127.0.0.1:18080`） | `docker/secops/Dockerfile` | `3000`（对外暴露） | 无状态 |
 | **`agent-runtime`** | 独立桥接层（`bridge/`）+ 精简 `hermes-agent`（`--yolo acp`） | `docker/agent-runtime/Dockerfile` | `19000`（仅容器内网） | `agent-runtime-data:/data/bridge` |
-| **`openviking`** | 独立 OpenViking 服务（知识库 / 长期记忆 / 共享技能） | `${OPENVIKING_IMAGE}` | `1933` | `openviking-data:/app/.openviking` |
+| **`openviking`** | 独立 OpenViking 服务（知识库 / 长期记忆 / 共享技能） | `${OPENVIKING_IMAGE}` | `1933`（仅容器内网 `expose`） | `openviking-data:/app/.openviking` |
 
 调用链路与安全隔离：
 - 外部流量仅访问 **`secops:3000`**；
 - **`secops`** 内部 Express 将 `/api/*` 与 `/ws/*` 转发给同容器内的 FastAPI（`127.0.0.1:18080`），完成鉴权与 RBAC 后携带 `X-Bridge-Token` 请求内网 **`agent-runtime:19000`**；
-- **`agent-runtime`** 内使用 `tini`（`init: true`）作为 PID 1 托管并回收 `hermes --yolo acp` 子进程，连接独立容器 **`openviking:1933`**（通过 `OPENVIKING_URL` 注入）。
+- **`agent-runtime`** 内使用 `tini`（`init: true`）作为 PID 1 托管并回收 `hermes --yolo acp` 子进程，在内网 `secops-net` 中以 `trusted` 模式连接 **`openviking:1933`**（按 Profile 透传 `X-OpenViking-Account` / `X-OpenViking-User`，且不对宿主机暴露 `1933` 端口）。
 
 ---
 
@@ -47,7 +47,6 @@ cp .env.docker.example .env.docker
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `SECOPS_PORT` | `3000` | 宿主机对外访问端口 |
-| `OPENVIKING_PORT` | `1933` | OpenViking 宿主机映射端口 |
 | `BRIDGE_SERVICE_TOKEN` | `REPLACE_WITH_INTERNAL_BRIDGE_TOKEN` | `secops` 与 `agent-runtime` 间鉴权令牌，**生产务必替换为高强度随机串** |
 | `AUTH_MODE` | `platform` | 生产默认 `platform`（严格校验平台网关身份头）；本地开发可显式切为 `dev` |
 | `PLATFORM_GATEWAY_SECRET` | 空 | `AUTH_MODE=platform` 时要求受信平台网关在 HTTP/WS 注入的共享密钥头 `X-Platform-Gateway-Secret` |
@@ -65,10 +64,11 @@ cp .env.docker.example .env.docker
 | `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:v0.5.6.2` | 锁定的 OpenViking 容器镜像版本（国内可替换对应镜像源同版本 tag） |
 | `OPENVIKING_LOCKED_VERSION` | `0.5.6.2` | 平台健康探测与配置对齐锁定的 OpenViking 版本号 |
 | `OPENVIKING_STRICT_REMOTE` | `true` | 生产默认 `true`，远端 OpenViking 失败时直接报错而不静默降级为本地缓存 |
+| `OPENVIKING_AUTH_MODE` | `trusted` | OpenViking 鉴权模式，默认 `trusted`（仅内网 `secops-net` 可达，Profile 级请求按 `X-OpenViking-User=<profile>` 隔离且不附带 `X-API-Key`） |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
-| `OPENVIKING_API_KEY` | 空 | OpenViking 服务端可选鉴权 Key（通过 `X-API-Key` 透传） |
+| `OPENVIKING_API_KEY` | 空 | 仅由 Bridge 在平台管理写操作（共享知识库/共享技能）使用的可选 `root_api_key`，`trusted` 模式下严禁下发给 Agent 子进程或 Profile `.env` |
 
-> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `storage`、`embedding.dense` 与 `vlm` 端点）。`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`：`hermes --yolo acp` 会按需调用 `kb_find`（L0）/`kb_overview`（L1）/`kb_read`（L2）并严格受限于当前 Profile 的 `bound_kb_ids`。
+> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `server.auth_mode: "trusted"`、`server.root_api_key`、`storage`、`embedding.dense` 与 `vlm` 端点）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`，按 Profile 隔离 `viking://user/<profile>/memories/` 与会话，并严格受限于当前 Profile 的 `bound_kb_ids`。
 
 ### 3.2 构建与启动
 
@@ -87,13 +87,13 @@ docker compose --env-file .env.docker -f docker-compose.amd64.yml up -d --build
 ### 3.3 启动后验证与健康检查
 
 ```bash
-# 一键全链路容器健康探测（3000 + 1933 + agent-runtime 内网 19000）
+# 一键全链路容器健康探测（3000 + openviking 内网 1933 + agent-runtime 内网 19000）
 make ps
 make docker-health
 
 # 或手动分步检查：
 curl -sf http://127.0.0.1:3000/api/health
-curl -sf http://127.0.0.1:1933/health
+docker exec openviking python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:1933/health', timeout=3).read().decode())"
 docker exec agent-runtime curl -sf http://127.0.0.1:19000/bridge/health
 ```
 

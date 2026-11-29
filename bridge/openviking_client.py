@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from backend.errors import ErrorCode, raise_api_error
+from backend.errors import ErrorCode, PlatformApiError, raise_api_error
 from bridge.config import bridge_settings
 from bridge.storage import storage, validate_slug
 
@@ -62,14 +62,28 @@ class OpenVikingClient:
     def is_remote(self) -> bool:
         return bool(bridge_settings.openviking_url)
 
-    def _headers(self, profile: Optional[str] = None) -> Dict[str, str]:
-        headers: Dict[str, str] = {
+    def _headers(self, profile: Optional[str] = None, *, admin: bool = False) -> Dict[str, str]:
+        if bridge_settings.openviking_auth_mode == "api_key":
+            headers: Dict[str, str] = {}
+            if bridge_settings.openviking_api_key:
+                headers["X-API-Key"] = bridge_settings.openviking_api_key
+            return headers
+
+        # Default `trusted` mode (internal secops-net only):
+        # - Profile-scoped requests assert X-OpenViking-Account + X-OpenViking-User=<profile> + Role=user
+        #   and NEVER attach X-API-Key so OpenViking strictly isolates each Profile's memories/sessions.
+        # - Platform-admin operations (shared KB/skill writes) assert Role=admin and attach optional root/admin key.
+        headers = {
             "X-OpenViking-Account": bridge_settings.openviking_account,
         }
         if profile:
             headers["X-OpenViking-User"] = profile
-        if bridge_settings.openviking_api_key:
-            headers["X-API-Key"] = bridge_settings.openviking_api_key
+            headers["X-OpenViking-Role"] = "user"
+        elif admin:
+            headers["X-OpenViking-User"] = "admin"
+            headers["X-OpenViking-Role"] = "admin"
+            if bridge_settings.openviking_api_key:
+                headers["X-API-Key"] = bridge_settings.openviking_api_key
         return headers
 
     def _http(self) -> httpx.AsyncClient:
@@ -127,7 +141,7 @@ class OpenVikingClient:
             for kb in storage.list_kbs():
                 await client.post(
                     "/api/v1/fs/mkdir",
-                    headers=self._headers(),
+                    headers=self._headers(admin=True),
                     json={"uri": kb["viking_uri"]},
                 )
             for sk in storage.list_shared_skills():
@@ -177,7 +191,7 @@ class OpenVikingClient:
             try:
                 await self._http().post(
                     "/api/v1/fs/mkdir",
-                    headers=self._headers(),
+                    headers=self._headers(admin=True),
                     json={"uri": kb["viking_uri"]},
                 )
             except Exception as exc:
@@ -202,7 +216,7 @@ class OpenVikingClient:
             try:
                 up_res = await client.post(
                     "/api/v1/resources/temp_upload",
-                    headers=self._headers(),
+                    headers=self._headers(admin=True),
                     files=files,
                 )
             except Exception as exc:
@@ -247,7 +261,7 @@ class OpenVikingClient:
             try:
                 res = await client.post(
                     "/api/v1/resources",
-                    headers=self._headers(),
+                    headers=self._headers(admin=True),
                     json={
                         "temp_file_id": temp_file_id,
                         "to": target_uri,
@@ -343,7 +357,7 @@ class OpenVikingClient:
             try:
                 res = await self._http().delete(
                     "/api/v1/fs",
-                    headers=self._headers(),
+                    headers=self._headers(admin=True),
                     params={"uri": target_uri, "recursive": "true"},
                 )
             except Exception as exc:
@@ -368,7 +382,7 @@ class OpenVikingClient:
         try:
             await self._http().post(
                 "/api/v1/relations/wait",
-                headers=self._headers(),
+                headers=self._headers(admin=True),
                 json={"target": f"viking://resources/{kb_id}/"},
             )
         except Exception as exc:
@@ -639,7 +653,7 @@ class OpenVikingClient:
         try:
             await self._http().post(
                 "/api/v1/skills",
-                headers=self._headers(),
+                headers=self._headers(admin=True),
                 json={
                     "data": {
                         "name": slug,
@@ -659,7 +673,7 @@ class OpenVikingClient:
         try:
             await self._http().delete(
                 "/api/v1/fs",
-                headers=self._headers(),
+                headers=self._headers(admin=True),
                 params={"uri": f"viking://agent/skills/{slug}/", "recursive": "true"},
             )
         except Exception as exc:

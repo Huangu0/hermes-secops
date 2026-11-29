@@ -1,4 +1,10 @@
 {
+  "server": {
+    "host": "0.0.0.0",
+    "port": 1933,
+    "auth_mode": "trusted",
+    "root_api_key": "REPLACE_WITH_OPENVIKING_ROOT_API_KEY"
+  },
   "storage": {
     "workspace": "/app/.openviking/workspace"
   },

@@ -7,8 +7,8 @@ services:
     container_name: openviking
     image: ${OPENVIKING_IMAGE:-ghcr.io/volcengine/openviking:v0.5.6.2}
     platform: linux/arm64
-    ports:
-      - "${OPENVIKING_PORT:-1933}:1933"
+    expose:
+      - "1933"
     environment:
       OPENVIKING_SERVER_PORT: "1933"
     volumes:
@@ -53,6 +53,7 @@ services:
       SWARM_DISPATCH_INTERVAL_SEC: "${SWARM_DISPATCH_INTERVAL_SEC:-3.0}"
       SWARM_DEFAULT_TIMEOUT_SEC: "${SWARM_DEFAULT_TIMEOUT_SEC:-900}"
       OPENVIKING_URL: "http://openviking:1933"
+      OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"
       OPENVIKING_API_KEY: "${OPENVIKING_API_KEY:-}"
       OPENVIKING_ACCOUNT: "${OPENVIKING_ACCOUNT:-default}"
       OPENVIKING_STRICT_REMOTE: "${OPENVIKING_STRICT_REMOTE:-true}"

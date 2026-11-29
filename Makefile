@@ -52,7 +52,7 @@ help: ## 显示所有可用的 Make 命令及变量说明
 	@echo ""
 	@echo "常用变量覆盖示例:"
 	@echo "  ARCH=amd64|arm64|auto   ENV_FILE=.env.docker   OV_URL=http://127.0.0.1:1933"
-	@echo "  GROUP=chat,kb-skill     FILES=bridge/main.py   SERVICE=agent-runtime"
+	@echo "  GROUP=chat,kb-skill,swarms  FILES=bridge/main.py  SERVICE=agent-runtime"
 	@echo ""
 	@awk 'BEGIN {FS = ":.*## "}; /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
@@ -117,7 +117,7 @@ docker-build: check-compose setup-env ## 按 ARCH 构建容器镜像（可传 SE
 up: check-compose setup-env ## 按 ARCH 构建并后台启动三容器拓扑（openviking / agent-runtime / secops）
 	$(COMPOSE_CMD) up -d --build $(SERVICE)
 
-up-ov: setup-env ## 仅启动独立 OpenViking 容器（1933 端口，供本地 make dev-ov 联调）
+up-ov: setup-env ## 仅启动独立 OpenViking 容器（容器内网 1933 端口，trusted 模式）
 	$(COMPOSE_CMD) up -d openviking
 
 restart: check-compose setup-env ## 平滑重建并更新应用容器（secops + agent-runtime，保留 openviking 数据卷）
@@ -154,10 +154,10 @@ check-diff: ## L5 改动映射受影响域与防漂移检查（无 .git 时传 F
 test-l0: ## L0 静态类型检查与前端构建验证
 	$(PYTHON) scripts/verify.py run --layer L0
 
-test-l4: ## L4-lite 高风险状态机、隔离契约与容器一致性单测（11 项）
+test-l4: ## L4-lite 高风险状态机、隔离契约与容器一致性单测（18 项）
 	$(PYTHON) scripts/verify.py run --layer L4
 
-test-e2e: ## L1 端到端回归测试（40 用例，可传 GROUP=chat,kb-skill 定向执行）
+test-e2e: ## L1 端到端回归测试（44 用例，可传 GROUP=chat,kb-skill,swarms 定向执行）
 	@if [ -n "$(GROUP)" ]; then \
 		$(PYTHON) scripts/verify.py run --layer L1 --group "$(GROUP)"; \
 	else \
@@ -196,9 +196,9 @@ hermes-check: ## 直接校验精简版 hermes acp --check 运行时可用性
 	fi
 	"$(HERMES_BIN)" acp --check
 
-docker-health: ## 容器模式下全链路健康校验（3000 + 1933 + agent-runtime 内网 19000）
+docker-health: ## 容器模式下全链路健康校验（3000 + openviking 内网 1933 + agent-runtime 内网 19000）
 	@echo "[docker-health] secops (3000):" && curl -sf "$(BASE_URL)/api/health" && echo ""
-	@echo "[docker-health] openviking (1933):" && curl -sf "$(OV_URL)/health" && echo ""
+	@echo "[docker-health] openviking (internal 1933):" && docker exec openviking python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:1933/health', timeout=3).read().decode())"
 	@echo "[docker-health] agent-runtime (internal 19000):" && docker exec agent-runtime curl -sf http://127.0.0.1:19000/bridge/health && echo ""
 
 shell: ## 进入运行中容器终端（默认 SHELL_SERVICE=agent-runtime，可覆盖）

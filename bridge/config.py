@@ -22,6 +22,7 @@ class BridgeSettings:
     openviking_url: str
     openviking_api_key: str
     openviking_account: str
+    openviking_auth_mode: str = "trusted"
     openviking_locked_version: str = "0.5.6.2"
     openviking_strict_remote: bool = False
     hermes_bin: str = ""
@@ -68,6 +69,8 @@ def load_bridge_settings() -> BridgeSettings:
     openviking_url = os.getenv("OPENVIKING_URL", "").strip().rstrip("/")
     openviking_api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
     openviking_account = os.getenv("OPENVIKING_ACCOUNT", "default").strip() or "default"
+    raw_ov_auth_mode = os.getenv("OPENVIKING_AUTH_MODE", "trusted").strip().lower()
+    openviking_auth_mode = raw_ov_auth_mode if raw_ov_auth_mode in ("trusted", "api_key") else "trusted"
     openviking_locked_version = (
         os.getenv("OPENVIKING_LOCKED_VERSION", "0.5.6.2").strip() or "0.5.6.2"
     )
@@ -102,6 +105,7 @@ def load_bridge_settings() -> BridgeSettings:
         openviking_url=openviking_url,
         openviking_api_key=openviking_api_key,
         openviking_account=openviking_account,
+        openviking_auth_mode=openviking_auth_mode,
         openviking_locked_version=openviking_locked_version,
         openviking_strict_remote=openviking_strict_remote,
         hermes_bin=hermes_bin,

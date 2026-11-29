@@ -52,15 +52,21 @@ def _bridge_data_dir() -> Path:
     return Path(os.getenv("BRIDGE_DATA_DIR", ".runtime_data/bridge")).resolve()
 
 
+def _auth_mode() -> str:
+    raw = os.getenv("OPENVIKING_AUTH_MODE", "trusted").strip().lower()
+    return raw if raw in ("trusted", "api_key") else "trusted"
+
+
 def _ov_headers() -> Dict[str, str]:
-    headers = {
-        "Content-Type": "application/json",
-        "X-OpenViking-Account": os.getenv("OPENVIKING_ACCOUNT", "default") or "default",
-        "X-OpenViking-User": _profile_name(),
-    }
-    api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
-    if api_key:
-        headers["X-API-Key"] = api_key
+    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    if _auth_mode() == "api_key":
+        api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
+        if api_key:
+            headers["X-API-Key"] = api_key
+        return headers
+    headers["X-OpenViking-Account"] = os.getenv("OPENVIKING_ACCOUNT", "default") or "default"
+    headers["X-OpenViking-User"] = _profile_name()
+    headers["X-OpenViking-Role"] = "user"
     return headers
 
 
