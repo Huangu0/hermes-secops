@@ -21,9 +21,11 @@ COPY backend/requirements.txt ./requirements.txt
 RUN python3 -m venv /opt/bridge-venv && \
     /opt/bridge-venv/bin/pip install --no-cache-dir -r requirements.txt
 
-# 2. Fetch, trim, and install real hermes-agent[acp] (Python 3.14 via uv; auto-matches amd64/arm64)
+# 2. Fetch, trim, and install pinned real hermes-agent[acp] (Python 3.14 via uv; auto-matches amd64/arm64)
+ARG HERMES_GIT_REF=v0.23.1
 COPY scripts/fetch_slim_hermes.sh /tmp/fetch_slim_hermes.sh
-RUN UV_BIN=/usr/local/bin/uv \
+RUN HERMES_GIT_REF="${HERMES_GIT_REF}" \
+    UV_BIN=/usr/local/bin/uv \
     UV_CACHE_DIR=/tmp/uv-cache \
     UV_PYTHON_INSTALL_DIR=/opt/uv-python \
     bash /tmp/fetch_slim_hermes.sh /opt/hermes-slim /opt/hermes-venv && \
@@ -40,10 +42,13 @@ ENV BRIDGE_HOST="0.0.0.0" \
     BRIDGE_PORT="19000" \
     BRIDGE_DATA_DIR="/data/bridge" \
     ACP_COMMAND="/opt/hermes-venv/bin/hermes --yolo acp" \
+    HERMES_LOCKED_VERSION="0.23.1" \
     MAX_ACP_PROCESSES="6" \
     IDLE_TIMEOUT_MIN="30" \
     ACP_COLD_START_TIMEOUT_SEC="30" \
     OPENVIKING_URL="http://openviking:1933" \
+    OPENVIKING_STRICT_REMOTE="true" \
+    ENABLE_FAKE_LLM="false" \
     PYTHONUNBUFFERED="1"
 
 EXPOSE 19000

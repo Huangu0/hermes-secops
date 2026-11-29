@@ -132,7 +132,13 @@ async def tc_a3_rbac(client: httpx.AsyncClient) -> str:
         json={"description": orig},
     )
     assert r4.status_code == 200, (r4.status_code, r4.text)
-    return "readonly=403, agent_admin cross-profile=403, allowed=200"
+
+    # readonly cannot access deferred tasks or runtime ops endpoints
+    r5 = await client.get("/api/v1/tasks", headers={"X-Dev-Role": "readonly"})
+    assert r5.status_code == 403 and r5.json()["code"] == "FORBIDDEN", (r5.status_code, r5.text)
+    r6 = await client.get("/api/v1/runtime/processes", headers={"X-Dev-Role": "readonly"})
+    assert r6.status_code == 403 and r6.json()["code"] == "FORBIDDEN", (r6.status_code, r6.text)
+    return "readonly=403(mutate/tasks/runtime), agent_admin cross-profile=403, allowed=200"
 
 
 async def tc_a4_bridge_token(client: httpx.AsyncClient) -> str:
@@ -425,9 +431,18 @@ async def tc_c6_tool_output_and_ws_cancel_guard(client: httpx.AsyncClient) -> st
         to_res = await client.get(f"/api/v1/messages/{tool_msgs[0]['id']}/tool-output")
         assert to_res.status_code == 200 and len(to_res.json().get("output", "")) > 0, to_res.text
         tool_out_len = len(to_res.json()["output"])
+        # Cross-user readonly must be rejected with 403 FORBIDDEN
+        other_res = await client.get(
+            f"/api/v1/messages/{tool_msgs[0]['id']}/tool-output",
+            headers={"X-Dev-User-Id": "vrf-other-analyst", "X-Dev-Role": "readonly"},
+        )
+        assert other_res.status_code == 403 and other_res.json()["code"] == "FORBIDDEN", (
+            other_res.status_code,
+            other_res.text,
+        )
 
     await client.patch(f"/api/v1/conversations/{cid}/archive")
-    return f"tool-output(404+len={tool_out_len}), missing WS=NOT_FOUND, interrupted={saw_interrupted}"
+    return f"tool-output(404+cross403+len={tool_out_len}), missing WS=NOT_FOUND, interrupted={saw_interrupted}"
 
 
 # ==================== Suite D: Shared Skills & Mirror Sync ====================

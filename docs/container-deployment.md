@@ -49,14 +49,21 @@ cp .env.docker.example .env.docker
 | `SECOPS_PORT` | `3000` | 宿主机对外访问端口 |
 | `OPENVIKING_PORT` | `1933` | OpenViking 宿主机映射端口 |
 | `BRIDGE_SERVICE_TOKEN` | `REPLACE_WITH_INTERNAL_BRIDGE_TOKEN` | `secops` 与 `agent-runtime` 间鉴权令牌，**生产务必替换为高强度随机串** |
-| `AUTH_MODE` | `dev` | `dev`（本地开发模拟用户）或 `platform`（接入企业 SSO/JWT 请求头） |
+| `AUTH_MODE` | `platform` | 生产默认 `platform`（严格校验平台网关身份头）；本地开发可显式切为 `dev` |
+| `PLATFORM_GATEWAY_SECRET` | 空 | `AUTH_MODE=platform` 时要求受信平台网关在 HTTP/WS 注入的共享密钥头 `X-Platform-Gateway-Secret` |
+| `CORS_ALLOWED_ORIGINS` | 空 | 生产显式允许的跨域来源（逗号分隔），不再使用通配符 `*` |
+| `ALERT_API_URL` | 空 | 平台真实告警查询接口模板（如 `http://soc-api.internal/api/alerts/{source_id}`），`platform` 模式未配置或上游无权/不存在将返回明确错误 |
+| `ALERT_API_TOKEN` | 空 | 访问 `ALERT_API_URL` 的可选服务端 Bearer 凭据 |
 | `MAX_UPLOAD_MB` | `50` | 知识库文档流式上传上限（MB） |
+| `HERMES_GIT_REF` | `v0.23.1` | 镜像构建与 `fetch_slim_hermes.sh` 锁定的 Hermes 版本标签 |
 | `ACP_COMMAND` | `/opt/hermes-venv/bin/hermes --yolo acp` | 容器内预装的精简 Hermes ACP 启动命令（参数顺序固定） |
 | `MAX_ACP_PROCESSES` | `6` | 最大并发 ACP 子进程数，超限自动 LRU 驱逐空闲 `on_demand` 或返回 `503 POOL_EXHAUSTED` |
-| `OPENAI_BASE_URL` | 空 | 上游 OpenAI 兼容模型网关地址；留空且 `ENABLE_FAKE_LLM=true` 时自动启用内置零成本 Fake LLM |
-| `OPENAI_API_KEY` | 空 | 上游模型网关凭据（生产配置真实 Key） |
-| `ENABLE_FAKE_LLM` | `true` | ARM 开发/离线联调设为 `true`；生产对接真实网关建议设为 `false` |
-| `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:latest` | 国内环境可改为 `openviking-cn-beijing.cr.volces.com/volcengine/openviking:latest` |
+| `OPENAI_BASE_URL` | 空 | 上游 OpenAI 兼容模型网关地址；启动时自动同步到默认 Provider 与 Profile 配置 |
+| `OPENAI_API_KEY` | 空 | 上游模型网关凭据（只写写入 `0600` `.env`，严禁回显或入日志） |
+| `OPENAI_MODEL` | `qwen3-72b-secops` | 部署默认推理模型名 |
+| `ENABLE_FAKE_LLM` | `false` | 生产默认 `false`；仅离线开发联调可设为 `true` |
+| `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:v0.5.6.2` | 锁定的 OpenViking 容器镜像版本（国内可替换对应镜像源同版本 tag） |
+| `OPENVIKING_STRICT_REMOTE` | `true` | 生产默认 `true`，远端 OpenViking 失败时直接报错而不静默降级为本地缓存 |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
 | `OPENVIKING_API_KEY` | 空 | OpenViking 服务端可选鉴权 Key（通过 `X-API-Key` 透传） |
 

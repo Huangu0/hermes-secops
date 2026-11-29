@@ -111,6 +111,10 @@ def _build_session_mcp_servers(
                     {"name": "OPENVIKING_URL", "value": bridge_settings.openviking_url},
                     {"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key},
                     {"name": "OPENVIKING_ACCOUNT", "value": bridge_settings.openviking_account},
+                    {
+                        "name": "OPENVIKING_STRICT_REMOTE",
+                        "value": "true" if bridge_settings.openviking_strict_remote else "false",
+                    },
                 ],
             }
         )
@@ -373,11 +377,9 @@ async def get_messages(
 @app.get("/api/v1/messages/{message_id}/tool-output")
 async def get_tool_output(
     message_id: str,
-    _caller: CallerContext = Depends(verify_bridge_caller),
+    caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    output = storage.get_tool_output(message_id)
-    if output is None:
-        raise_api_error(404, ErrorCode.NOT_FOUND, "未找到该工具调用的全文结果")
+    output = storage.get_tool_output_owned(message_id, caller.user_id, caller.role)
     return {"message_id": message_id, "output": output}
 
 
@@ -480,7 +482,7 @@ async def ws_conversation(
             user_seq = storage.next_seq(conversation_id)
             storage.save_message(
                 {
-                    "id": f"msg-{int(time.time() * 1000)}-u",
+                    "id": f"msg-{uuid.uuid4().hex[:12]}-u",
                     "conversation_id": conversation_id,
                     "seq": user_seq,
                     "role": "user",
@@ -534,7 +536,7 @@ async def ws_conversation(
             # Track streamed assistant buffers and tool calls during this turn
             text_buffers: Dict[str, str] = {}
             tool_meta: Dict[str, Dict[str, Any]] = {}
-            turn_reply_id = f"msg-{int(time.time() * 1000)}-a"
+            turn_reply_id = f"msg-{uuid.uuid4().hex[:12]}-a"
             last_reply_id: Optional[str] = None
 
             async def on_acp_update(update: Dict[str, Any]) -> None:
@@ -551,7 +553,7 @@ async def ws_conversation(
                         if isinstance(raw_in, dict)
                         else str(raw_in)[:120]
                     )
-                    msg_id = f"msg-tc-{tc_id}"
+                    msg_id = f"msg-tc-{uuid.uuid4().hex[:12]}"
                     tool_meta[tc_id] = {
                         "message_id": msg_id,
                         "tool_name": tool_name,
@@ -578,7 +580,7 @@ async def ws_conversation(
                     meta = tool_meta.get(
                         tc_id,
                         {
-                            "message_id": f"msg-tc-{tc_id or uuid.uuid4().hex[:8]}",
+                            "message_id": f"msg-tc-{uuid.uuid4().hex[:12]}",
                             "tool_name": str(update.get("title") or "tool"),
                             "args_summary": "",
                         },
@@ -658,11 +660,11 @@ async def ws_conversation(
             history_lines: List[str] = []
             total_hist_chars = 0
             for m in recent_msgs:
-                snippet = str(m.get("content") or "").strip()[:400]
+                snippet = str(m.get("content") or "").strip()[:1500]
                 if not snippet:
                     continue
                 line = f"[{m['role']}] {snippet}"
-                if total_hist_chars + len(line) > 2000:
+                if total_hist_chars + len(line) > 4500:
                     break
                 history_lines.append(line)
                 total_hist_chars += len(line)

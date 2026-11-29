@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from typing import Tuple
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,10 @@ class PlatformSettings:
     bridge_service_token: str
     auth_mode: str
     max_upload_mb: int
+    gateway_shared_secret: str = ""
+    alert_api_url: str = ""
+    alert_api_token: str = ""
+    cors_allowed_origins: Tuple[str, ...] = ()
 
     @property
     def max_upload_bytes(self) -> int:
@@ -30,14 +35,27 @@ def load_settings() -> PlatformSettings:
     bridge_ws_base_url = os.getenv("BRIDGE_WS_BASE_URL", default_ws).rstrip("/")
     bridge_service_token = os.getenv("BRIDGE_SERVICE_TOKEN", "dev-bridge-token")
 
-    auth_mode = os.getenv("AUTH_MODE", "dev").strip().lower()
+    is_prod_env = (
+        os.getenv("NODE_ENV", "").strip().lower() == "production"
+        or os.getenv("APP_ENV", "").strip().lower() == "production"
+    )
+    default_auth_mode = "platform" if is_prod_env else "dev"
+    auth_mode = os.getenv("AUTH_MODE", default_auth_mode).strip().lower()
     if auth_mode not in ("dev", "platform"):
-        auth_mode = "dev"
+        auth_mode = "platform" if is_prod_env else "dev"
 
     try:
         max_upload_mb = max(1, int(os.getenv("MAX_UPLOAD_MB", "50")))
     except ValueError:
         max_upload_mb = 50
+
+    gateway_shared_secret = os.getenv("PLATFORM_GATEWAY_SECRET", "").strip()
+    alert_api_url = os.getenv("ALERT_API_URL", "").strip()
+    alert_api_token = os.getenv("ALERT_API_TOKEN", "").strip()
+    cors_raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
+    cors_allowed_origins = tuple(
+        origin.strip().rstrip("/") for origin in cors_raw.split(",") if origin.strip()
+    )
 
     return PlatformSettings(
         bridge_mode=bridge_mode,
@@ -46,7 +64,12 @@ def load_settings() -> PlatformSettings:
         bridge_service_token=bridge_service_token,
         auth_mode=auth_mode,
         max_upload_mb=max_upload_mb,
+        gateway_shared_secret=gateway_shared_secret,
+        alert_api_url=alert_api_url,
+        alert_api_token=alert_api_token,
+        cors_allowed_origins=cors_allowed_origins,
     )
 
 
 settings = load_settings()
+

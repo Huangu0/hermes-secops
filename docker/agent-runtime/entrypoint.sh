@@ -9,8 +9,8 @@ export ACP_COMMAND="${ACP_COMMAND:-/opt/hermes-venv/bin/hermes --yolo acp}"
 
 mkdir -p "${BRIDGE_DATA_DIR}"
 
-# Optional zero-cost local Fake OpenAI LLM when OPENAI_BASE_URL is not configured (handy for dev/smoke)
-if [ -z "${OPENAI_BASE_URL:-}" ] && [ "${ENABLE_FAKE_LLM:-true}" = "true" ]; then
+# Optional zero-cost local Fake OpenAI LLM when OPENAI_BASE_URL is not configured (explicit opt-in for dev/smoke)
+if [ -z "${OPENAI_BASE_URL:-}" ] && [ "${ENABLE_FAKE_LLM:-false}" = "true" ]; then
   FAKE_LLM_PORT="${FAKE_LLM_PORT:-18999}"
   echo "[agent-runtime] OPENAI_BASE_URL not set; starting built-in fake OpenAI LLM on 127.0.0.1:${FAKE_LLM_PORT}"
   /opt/bridge-venv/bin/uvicorn bridge.fake_openai_server:app \

@@ -40,9 +40,14 @@ import type {
 } from '../types';
 import RichText from './RichText.vue';
 
+const props = defineProps<{
+  initialProfile?: string | null;
+}>();
+
 const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
   (e: 'open-audit'): void;
+  (e: 'consumed-initial-profile'): void;
 }>();
 
 const agents = ref<WorkbenchAgentItem[]>([]);
@@ -67,6 +72,8 @@ const bubbleListRef = ref<HTMLDivElement | null>(null);
 
 let wsClient: ConversationWsClient | null = null;
 let lastKnownSeq = 0;
+let openRequestSeq = 0;
+let wasWsDisconnected = false;
 
 const activeConversation = computed(
   () =>
@@ -198,6 +205,14 @@ async function loadInitial() {
       await handleCreateConversation(targetProfile, dlType, dlId);
       // Clear query so page refresh doesn't duplicate deep-link session
       window.history.replaceState({}, '', window.location.pathname);
+    } else if (
+      props.initialProfile &&
+      agents.value.some((a) => a.name === props.initialProfile)
+    ) {
+      selectedNewAgent.value = props.initialProfile;
+      const target = props.initialProfile;
+      emit('consumed-initial-profile');
+      await handleCreateConversation(target);
     } else if (conversations.value.length > 0) {
       activeConvId.value = conversations.value[0].id;
     }
@@ -217,6 +232,7 @@ function disconnectWs() {
     wsClient.close();
     wsClient = null;
   }
+  wasWsDisconnected = false;
   wsState.value = 'closed';
   isStreaming.value = false;
   runtimeNotice.value = null;
@@ -224,6 +240,10 @@ function disconnectWs() {
 
 function handleWsEvent(event: WsDownstreamEvent) {
   if (event.type === 'pong') return;
+  if (typeof event.seq === 'number' && event.seq > 0) {
+    if (event.seq <= lastKnownSeq) return;
+    lastKnownSeq = event.seq;
+  }
 
   if (event.type === 'status') {
     if (event.state === 'agent_starting') {
@@ -326,35 +346,77 @@ function handleWsEvent(event: WsDownstreamEvent) {
   }
 }
 
+async function handleWsStateChange(
+  st: 'connecting' | 'open' | 'reconnecting' | 'closed',
+  convId: string,
+  reqSeq: number
+) {
+  if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
+  wsState.value = st;
+  if (st === 'reconnecting') {
+    wasWsDisconnected = true;
+    isStreaming.value = false;
+    runtimeNotice.value = '连接已断开，正在尝试重连...';
+    return;
+  }
+  if (st === 'open' && wasWsDisconnected) {
+    wasWsDisconnected = false;
+    isStreaming.value = false;
+    try {
+      const res = await platformApi.getMessages(convId, 0);
+      if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
+      messages.value = res.items;
+      lastKnownSeq = res.last_seq;
+      wsClient?.updateLastSeq(res.last_seq);
+      scrollToBottom();
+      runtimeNotice.value =
+        '连接已恢复并同步已保存的历史消息；若上一轮未完成，请手动重新发送。';
+    } catch {
+      if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
+      runtimeNotice.value = '连接已恢复，请点击右下角「重新同步历史」刷新消息。';
+    }
+  }
+}
+
 async function openConversation(convId: string) {
+  const reqSeq = ++openRequestSeq;
   disconnectWs();
   wsErrorBanner.value = null;
+  messages.value = [];
+  lastKnownSeq = 0;
   if (!convId) {
-    messages.value = [];
+    loadingMessages.value = false;
     return;
   }
   loadingMessages.value = true;
   try {
     const res = await platformApi.getMessages(convId, 0);
+    if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
     messages.value = res.items;
     lastKnownSeq = res.last_seq;
     scrollToBottom();
 
     wsClient = new ConversationWsClient(convId, lastKnownSeq, {
-      onEvent: handleWsEvent,
+      onEvent: (ev) => {
+        if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
+        handleWsEvent(ev);
+      },
       onConnectionState: (st) => {
-        wsState.value = st;
+        handleWsStateChange(st, convId, reqSeq);
       },
     });
     wsClient.connect();
   } catch (err) {
+    if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
     emit(
       'toast',
       err instanceof Error ? err.message : '加载历史消息失败',
       'warn'
     );
   } finally {
-    loadingMessages.value = false;
+    if (reqSeq === openRequestSeq) {
+      loadingMessages.value = false;
+    }
   }
 }
 
@@ -364,6 +426,21 @@ watch(
     openConversation(id);
   },
   { immediate: false }
+);
+
+watch(
+  () => props.initialProfile,
+  (profileName) => {
+    if (
+      profileName &&
+      !loadingList.value &&
+      agents.value.some((a) => a.name === profileName)
+    ) {
+      selectedNewAgent.value = profileName;
+      emit('consumed-initial-profile');
+      handleCreateConversation(profileName);
+    }
+  }
 );
 
 async function handleCreateConversation(
@@ -424,7 +501,8 @@ function handleSend(val?: string) {
   }
 
   wsErrorBanner.value = null;
-  const optimisticId = `local-${Date.now()}`;
+  runtimeNotice.value = null;
+  const optimisticId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   messages.value = [
     ...messages.value,
     {

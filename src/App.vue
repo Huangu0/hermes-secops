@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { TrThemeProvider } from '@opentiny/tiny-robot';
 import {
   AlertTriangle,
@@ -37,6 +37,7 @@ const toasts = ref<ToastItem[]>([]);
 const knowledgeTab = ref<'kb' | 'memory'>('kb');
 const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
+const pendingChatProfile = ref<string | null>(null);
 
 watch(
   theme,
@@ -82,6 +83,19 @@ const navItems = [
   { id: 'models' as ViewId, label: '模型运维', icon: Sliders },
 ];
 
+const visibleNavItems = computed(() => {
+  const role = me.value?.user.role;
+  if (role === 'readonly') {
+    return navItems.filter((item) => item.id === 'chat' || item.id === 'knowledge');
+  }
+  return navItems;
+});
+
+function handleStartChat(profileName: string) {
+  pendingChatProfile.value = profileName;
+  activeView.value = 'chat';
+}
+
 function handleJumpMemory(profileName: string) {
   knowledgeProfile.value = profileName;
   knowledgeTab.value = 'memory';
@@ -89,6 +103,10 @@ function handleJumpMemory(profileName: string) {
 }
 
 function handleOpenAudit() {
+  if (me.value?.user.role === 'readonly') {
+    showToast('当前只读角色无权访问运维审计视图', 'warn');
+    return;
+  }
   modelsTab.value = 'audit';
   activeView.value = 'models';
 }
@@ -155,7 +173,7 @@ function handleOpenAudit() {
           class="w-[72px] shrink-0 bg-[#f8fafd] dark:bg-[#14171d] border-r border-slate-200 dark:border-[#2a2f3c] flex flex-col items-center py-3 px-1.5 gap-1.5 z-10"
         >
           <button
-            v-for="item in navItems"
+            v-for="item in visibleNavItems"
             :key="item.id"
             type="button"
             :class="[
@@ -175,13 +193,15 @@ function handleOpenAudit() {
         <main class="flex-1 min-w-0 min-h-0 flex overflow-hidden">
           <ChatWorkspace
             v-if="activeView === 'chat'"
+            :initial-profile="pendingChatProfile"
+            @consumed-initial-profile="pendingChatProfile = null"
             @toast="showToast"
             @open-audit="handleOpenAudit"
           />
           <AgentsView
             v-else-if="activeView === 'agents'"
             @toast="showToast"
-            @start-chat="activeView = 'chat'"
+            @start-chat="handleStartChat"
             @jump-memory="handleJumpMemory"
           />
           <SkillsLibrary

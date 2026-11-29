@@ -39,6 +39,15 @@ def _openviking_url() -> str:
     return os.getenv("OPENVIKING_URL", "").strip().rstrip("/")
 
 
+def _strict_remote() -> bool:
+    return os.getenv("OPENVIKING_STRICT_REMOTE", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def _bridge_data_dir() -> Path:
     return Path(os.getenv("BRIDGE_DATA_DIR", ".runtime_data/bridge")).resolve()
 
@@ -148,7 +157,9 @@ def _tool_kb_find(args: Dict[str, Any]) -> str:
     limit = max(1, min(12, int(args.get("limit") or 5)))
 
     hits: List[Dict[str, Any]] = []
+    source = "openviking_embedded"
     if _openviking_url():
+        remote_failed = False
         for kid in target_kbs:
             code, data = _http_json(
                 "POST",
@@ -172,6 +183,31 @@ def _tool_kb_find(args: Dict[str, Any]) -> str:
                             "l0_abstract": str(item.get("abstract") or item.get("snippet") or "")[:240],
                         }
                     )
+            else:
+                remote_failed = True
+        if hits:
+            source = "openviking_remote"
+        elif _strict_remote():
+            if remote_failed:
+                return json.dumps(
+                    {
+                        "error": "OpenViking 远端检索不可达或返回异常（严格远端模式已禁用本地缓存回退）",
+                        "source": "openviking_remote",
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    "profile": _profile_name(),
+                    "scoped_kbs": target_kbs,
+                    "query": query,
+                    "layer": "L0_abstract",
+                    "source": "openviking_remote",
+                    "hits": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
 
     if not hits:
         tokens = [t for t in re.split(r"[\s,，。;；/]+", query.lower()) if t]
@@ -190,7 +226,7 @@ def _tool_kb_find(args: Dict[str, Any]) -> str:
                 hits.append(
                     {
                         "kb_id": kid,
-                        "uri": f"viking://resources/{kid}/{fname}",
+                        "uri": doc.get("viking_uri") or f"viking://resources/{kid}/{fname}",
                         "score": round(score, 2),
                         "l0_abstract": abstract,
                     }
@@ -203,6 +239,7 @@ def _tool_kb_find(args: Dict[str, Any]) -> str:
             "scoped_kbs": target_kbs,
             "query": query,
             "layer": "L0_abstract",
+            "source": source,
             "hits": hits[:limit],
         },
         ensure_ascii=False,
@@ -222,7 +259,15 @@ def _tool_kb_overview(args: Dict[str, Any]) -> str:
         if code == 200 and isinstance(data, dict):
             ov = data.get("result") or data.get("overview") or data.get("content")
             if isinstance(ov, str) and ov.strip():
-                return json.dumps({"uri": uri, "layer": "L1_overview", "overview": ov[:2400]}, ensure_ascii=False)
+                return json.dumps(
+                    {"uri": uri, "layer": "L1_overview", "source": "openviking_remote", "overview": ov[:2400]},
+                    ensure_ascii=False,
+                )
+        if _strict_remote():
+            return json.dumps(
+                {"error": f"OpenViking 远端未找到或无法读取 L1 概览：{uri}", "source": "openviking_remote"},
+                ensure_ascii=False,
+            )
 
     filename = rel.split("/")[-1] if rel else ""
     text = _read_local_doc(kb_id, filename) if filename else None
@@ -234,7 +279,10 @@ def _tool_kb_overview(args: Dict[str, Any]) -> str:
     if headings:
         overview += "\n## 章节目录\n" + "\n".join(f"- {h.lstrip('#').strip()}" for h in headings[:20])
     overview += f"\n\n## 首段摘要\n{preview[:1600]}"
-    return json.dumps({"uri": uri, "layer": "L1_overview", "overview": overview[:2400]}, ensure_ascii=False)
+    return json.dumps(
+        {"uri": uri, "layer": "L1_overview", "source": "openviking_embedded", "overview": overview[:2400]},
+        ensure_ascii=False,
+    )
 
 
 def _tool_kb_read(args: Dict[str, Any]) -> str:
@@ -251,9 +299,19 @@ def _tool_kb_read(args: Dict[str, Any]) -> str:
             txt = data.get("result") or data.get("content")
             if isinstance(txt, str) and txt.strip():
                 return json.dumps(
-                    {"uri": uri, "layer": "L2_detail", "content": txt[:max_chars]},
+                    {
+                        "uri": uri,
+                        "layer": "L2_detail",
+                        "source": "openviking_remote",
+                        "content": txt[:max_chars],
+                    },
                     ensure_ascii=False,
                 )
+        if _strict_remote():
+            return json.dumps(
+                {"error": f"OpenViking 远端未找到或无法读取文档正文：{uri}", "source": "openviking_remote"},
+                ensure_ascii=False,
+            )
 
     filename = rel.split("/")[-1] if rel else ""
     text = _read_local_doc(kb_id, filename) if filename else None
@@ -263,6 +321,7 @@ def _tool_kb_read(args: Dict[str, Any]) -> str:
         {
             "uri": uri,
             "layer": "L2_detail",
+            "source": "openviking_embedded",
             "truncated": len(text) > max_chars,
             "content": text[:max_chars],
         },

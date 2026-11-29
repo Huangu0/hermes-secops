@@ -3,19 +3,19 @@
 # Multi-arch compatible: linux/amd64 & linux/arm64
 
 # ==================== Stage 1: Build Frontend & Server Bundle ====================
-FROM node:22-slim AS frontend-builder
+FROM oven/bun:1-slim AS frontend-builder
 
 WORKDIR /build
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY index.html tsconfig.json vite.config.ts server.ts ./
 COPY public ./public
 COPY src ./src
 
-RUN npm run build && \
-    npx esbuild server.ts \
+RUN bun run build && \
+    bunx esbuild server.ts \
       --bundle \
       --platform=node \
       --format=esm \
@@ -37,12 +37,11 @@ RUN apt-get update && \
       tini && \
     rm -rf /var/lib/apt/lists/*
 
-# Install minimal runtime Node dependency (express only; Vite is excluded in production)
-COPY package.json ./
-RUN npm install --no-audit --no-fund --no-save express && \
+# Install minimal runtime Node dependency matching bun.lock (express@4.22.3 only; Vite excluded in production)
+RUN npm install --no-audit --no-fund --no-save express@4.22.3 && \
     rm -rf /root/.npm
 
-# Install FastAPI Platform Backend dependencies into isolated venv
+# Install pinned FastAPI Platform Backend dependencies into isolated venv
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN python3 -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir -r backend/requirements.txt
@@ -57,7 +56,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     FASTAPI_PORT="18080" \
     BRIDGE_MODE="remote" \
     BRIDGE_BASE_URL="http://agent-runtime:19000" \
-    AUTH_MODE="dev" \
+    AUTH_MODE="platform" \
     MAX_UPLOAD_MB="50" \
     PYTHONUNBUFFERED="1"
 

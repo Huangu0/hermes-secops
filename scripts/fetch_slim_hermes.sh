@@ -6,6 +6,8 @@ set -euo pipefail
 TARGET_DIR="${1:-/tmp/hermes-slim}"
 VENV_DIR="${2:-/tmp/hermes-venv}"
 UV_BIN="${UV_BIN:-$(command -v uv || echo /tmp/uv-bin/uv)}"
+HERMES_REPO="${HERMES_REPO:-https://github.com/NousResearch/hermes-agent.git}"
+HERMES_GIT_REF="${HERMES_GIT_REF:-v0.23.1}"
 
 if [ ! -x "$UV_BIN" ]; then
   mkdir -p "$(dirname "$UV_BIN")"
@@ -15,8 +17,11 @@ fi
 TMP_CLONE="$(mktemp -d /tmp/hermes-raw-XXXXXX)"
 trap 'rm -rf "$TMP_CLONE"' EXIT
 
-echo "[1/3] Shallow-cloning NousResearch/hermes-agent into $TMP_CLONE ..."
-git clone --depth 1 https://github.com/NousResearch/hermes-agent.git "$TMP_CLONE"
+echo "[1/3] Shallow-fetching pinned NousResearch/hermes-agent (${HERMES_GIT_REF}) into $TMP_CLONE ..."
+git init -q "$TMP_CLONE"
+git -C "$TMP_CLONE" remote add origin "$HERMES_REPO"
+git -C "$TMP_CLONE" fetch --depth 1 origin "$HERMES_GIT_REF"
+git -C "$TMP_CLONE" checkout -q FETCH_HEAD
 
 echo "[2/3] Trimming non-runtime bloat (.git, tests, apps, website, ui-tui, locales, optional-skills, media) ..."
 rm -rf "$TARGET_DIR"

@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional
 from unittest.mock import patch
 
+import backend.config as backend_cfg_mod
+import backend.platform_deps as platform_deps_mod
 from backend.errors import ErrorCode, PlatformApiError
 import bridge.openviking_client as ov_client_mod
 import bridge.openviking_mcp as ov_mcp_mod
@@ -38,7 +40,7 @@ import httpx
 import bridge.main as bridge_main_mod
 from bridge.main import _build_session_mcp_servers, _validate_structured_output
 from bridge.openviking_client import OpenVikingClient
-from bridge.storage import BridgeStorage
+from bridge.storage import BridgeStorage, build_hermes_acp_toolset_config
 
 
 ASSUMPTIONS = [
@@ -322,19 +324,25 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     denied = json.loads(fn({"uri": "viking://resources/kb-biz-compliance/secret.md"}))
                     assert "越权拦截" in denied.get("error", ""), denied
 
-    # 2. Verify OpenVikingClient remote HTTP mode (2-step upload, 404 session auto-create, memories schema, L1/L2 scope)
+    # 2. Verify OpenVikingClient remote HTTP mode (temp_file_id upload, remote error propagation, delete cleanup, 404 session auto-create, memories schema, L1/L2 scope)
     seen_requests: List[tuple[str, str, Dict[str, str], bytes]] = []
     session_created = False
+    fail_next_upload = False
 
     def _mock_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal session_created
+        nonlocal session_created, fail_next_upload
         seen_requests.append((request.method, str(request.url.path), dict(request.headers), request.content))
         if request.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
         if request.url.path == "/api/v1/resources/temp_upload":
-            return httpx.Response(200, json={"result": {"temp_path": "/tmp/ov_stage/vrf-doc.md"}})
+            if fail_next_upload:
+                fail_next_upload = False
+                return httpx.Response(500, json={"error": "upstream storage full"})
+            return httpx.Response(200, json={"result": {"temp_file_id": "tmp-vrf-001"}})
         if request.url.path == "/api/v1/resources":
-            return httpx.Response(200, json={"result": {"uri": "viking://resources/kb-soc-runbooks/vrf-doc.md"}})
+            return httpx.Response(200, json={"result": {"root_uri": "viking://resources/kb-soc-runbooks/vrf-doc.md"}})
+        if request.url.path == "/api/v1/fs" and request.method == "DELETE":
+            return httpx.Response(200, json={"status": "deleted"})
         if request.url.path == "/api/v1/content/overview":
             return httpx.Response(200, json={"result": "# L1 Remote Overview\nSummary from container."})
         if request.url.path == "/api/v1/content/read":
@@ -424,13 +432,34 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     h = await ov.health()
                     assert h["mode"] == "remote" and h["status"] == "connected", h
 
-                    # 2-step upload_document -> temp_upload then /api/v1/resources
-                    await ov.upload_document("kb-soc-runbooks", "vrf-doc.md", b"# Test KB Doc\nBody")
+                    # 2-step upload_document -> temp_upload (temp_file_id) then /api/v1/resources (target, no path)
+                    uploaded_doc = await ov.upload_document("kb-soc-runbooks", "vrf-doc.md", b"# Test KB Doc\nBody")
+                    assert uploaded_doc["status"] == "indexed"
+                    assert uploaded_doc["viking_uri"] == "viking://resources/kb-soc-runbooks/vrf-doc.md", uploaded_doc
                     res_reqs = [r for r in seen_requests if r[1] == "/api/v1/resources"]
                     assert len(res_reqs) == 1, res_reqs
                     res_payload = json.loads(res_reqs[0][3].decode("utf-8"))
-                    assert res_payload["path"] == "/tmp/ov_stage/vrf-doc.md", res_payload
-                    assert res_payload["target"] == "viking://resources/kb-soc-runbooks/", res_payload
+                    assert res_payload["temp_file_id"] == "tmp-vrf-001", res_payload
+                    assert "path" not in res_payload, res_payload
+                    assert res_payload["target"] == "viking://resources/kb-soc-runbooks/vrf-doc.md", res_payload
+
+                    # Upstream upload failure must propagate 502 EXECUTION_FAILED and NOT save indexed doc
+                    fail_next_upload = True
+                    upload_err_ok = False
+                    try:
+                        await ov.upload_document("kb-soc-runbooks", "vrf-fail.md", b"should fail")
+                    except PlatformApiError as exc:
+                        upload_err_ok = exc.status_code == 502 and exc.code == ErrorCode.EXECUTION_FAILED
+                    assert upload_err_ok, "Expected 502 EXECUTION_FAILED on upstream upload error"
+                    kb_after_fail = next(k for k in st2.list_kbs() if k["id"] == "kb-soc-runbooks")
+                    assert all(d["filename"] != "vrf-fail.md" for d in kb_after_fail["documents"])
+
+                    # delete_document must call remote DELETE /api/v1/fs and unlink local cache
+                    local_cached = st2.openviking_dir / "resources" / "kb-soc-runbooks" / f"{uploaded_doc['id']}_vrf-doc.md"
+                    assert local_cached.exists(), f"Expected cached file at {local_cached}"
+                    await ov.delete_document("kb-soc-runbooks", uploaded_doc["id"])
+                    assert any(r[0] == "DELETE" and r[1] == "/api/v1/fs" for r in seen_requests)
+                    assert not local_cached.exists()
 
                     # find_l0 + overview_l1 + read_l2 + cross-KB 403
                     hits = await ov.find_l0("powershell", profile_name="incident-triage")
@@ -617,6 +646,19 @@ async def b10_openviking_unreachable_graceful_degradation() -> str:
                     await ov.record_turn_memory(
                         "incident-triage", "conv-vrf-502", "user ask", "assistant reply"
                     )
+
+                # With OPENVIKING_STRICT_REMOTE=true, unreachable remote MUST raise 502 instead of local fallback
+                strict_settings = replace(remote_settings, openviking_strict_remote=True)
+                with (
+                    patch.object(ov_client_mod, "bridge_settings", strict_settings),
+                    patch.object(ov_client_mod, "storage", st),
+                ):
+                    strict_blocked = False
+                    try:
+                        await ov.find_l0("powershell", profile_name="incident-triage")
+                    except PlatformApiError as exc:
+                        strict_blocked = exc.status_code == 502 and exc.code == ErrorCode.EXECUTION_FAILED
+                    assert strict_blocked, "Expected 502 EXECUTION_FAILED when openviking_strict_remote=True"
             finally:
                 await ov.close()
 
@@ -671,6 +713,186 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     return f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), CLI arg order, & PYTHONPATH isolation"
 
 
+async def b12_hermes_acp_readonly_toolset_enforcement() -> str:
+    # 1. Read-only profile config mapping must emit platform_toolsets.acp & disabled_toolsets blocking file/terminal/code_execution
+    acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(["openviking_search", "read_file"])
+    assert "file" not in acp_toolsets and "terminal" not in acp_toolsets, acp_toolsets
+    assert "file" in disabled_toolsets, disabled_toolsets
+    assert "terminal" in disabled_toolsets, disabled_toolsets
+    assert "code_execution" in disabled_toolsets, disabled_toolsets
+
+    # 2. Seed profiles on disk must include platform_toolsets.acp + agent.disabled_toolsets
+    with tempfile.TemporaryDirectory(prefix="vrf-acp-tools-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            for pname in ("incident-triage", "sec-product-ops", "biz-consult"):
+                cfg_text = (st.profile_dir(pname) / "config.yaml").read_text(encoding="utf-8")
+                assert "platform_toolsets:" in cfg_text, (pname, cfg_text)
+                assert "disabled_toolsets:" in cfg_text, (pname, cfg_text)
+                assert "- terminal" in cfg_text and "- file" in cfg_text, (pname, cfg_text)
+    return "verified read-only ACP platform_toolsets + disabled_toolsets block file/terminal/code_execution"
+
+
+async def b13_production_auth_boundary_and_tool_ownership() -> str:
+    from starlette.requests import Request
+
+    def _make_req(headers: Dict[str, str]) -> Request:
+        raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+        return Request({"type": "http", "method": "GET", "path": "/api/v1/me", "headers": raw_headers})
+
+    prod_cfg = replace(
+        backend_cfg_mod.settings,
+        auth_mode="platform",
+        gateway_shared_secret="vrf-gw-secret-01",
+    )
+    with (
+        patch.object(platform_deps_mod, "settings", prod_cfg),
+        patch.object(backend_cfg_mod, "settings", prod_cfg),
+    ):
+        # 1. Missing/wrong gateway secret rejected with 401
+        for bad_headers in [
+            {"X-Platform-User-Id": "alice"},
+            {"X-Platform-User-Id": "alice", "X-Platform-Gateway-Secret": "wrong"},
+            {"X-Dev-User-Id": "dev-admin", "X-Dev-Role": "platform_admin", "X-Platform-Gateway-Secret": "vrf-gw-secret-01"},
+        ]:
+            rejected = False
+            try:
+                await platform_deps_mod.get_current_user(_make_req(bad_headers))
+            except PlatformApiError as exc:
+                rejected = exc.status_code == 401 and exc.code == ErrorCode.UNAUTHORIZED
+            assert rejected, f"Expected 401 for headers={bad_headers}"
+
+        # 2. Valid gateway secret + platform user headers succeed
+        u = await platform_deps_mod.get_current_user(
+            _make_req(
+                {
+                    "X-Platform-Gateway-Secret": "vrf-gw-secret-01",
+                    "X-Platform-User-Id": "soc-alice",
+                    "X-Platform-Username": "Alice",
+                    "X-Platform-Role": "readonly",
+                    "X-Platform-Allowed-Profiles": "incident-triage",
+                }
+            )
+        )
+        assert u.user_id == "soc-alice" and u.role == "readonly", u
+
+    # 3. Conversation UUID uniqueness + tool-output ownership isolation
+    with tempfile.TemporaryDirectory(prefix="vrf-own-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            c1 = st.create_conversation("alice", "incident-triage", "c1", "manual", None, None)
+            c2 = st.create_conversation("bob", "incident-triage", "c2", "manual", None, None)
+            assert c1["id"] != c2["id"] and c1["id"].startswith("conv-"), (c1["id"], c2["id"])
+
+            s1 = st.next_seq(c1["id"])
+            st.save_message(
+                {
+                    "id": "msg-vrf-own-1",
+                    "conversation_id": c1["id"],
+                    "seq": s1,
+                    "role": "assistant",
+                    "event_type": "tool_call",
+                    "tool_name": "kb_find",
+                    "status": "ok",
+                    "has_full_output": True,
+                }
+            )
+            st.save_tool_output("msg-vrf-own-1", "alice-only-tool-output")
+            assert st.get_tool_output_owned("msg-vrf-own-1", "alice", "readonly") == "alice-only-tool-output"
+            cross_denied = False
+            try:
+                st.get_tool_output_owned("msg-vrf-own-1", "bob", "readonly")
+            except PlatformApiError as exc:
+                cross_denied = exc.status_code == 403 and exc.code == ErrorCode.FORBIDDEN
+            assert cross_denied, "Expected 403 FORBIDDEN on cross-user tool-output access"
+    return "verified platform gateway secret 401 guard, UUID conv IDs, & cross-user tool-output 403 isolation"
+
+
+async def b14_alert_api_deeplink_resolver() -> str:
+    test_user = platform_deps_mod.CurrentUser(
+        user_id="soc-alice",
+        username="Alice",
+        role="readonly",
+        allowed_profiles=["incident-triage"],
+    )
+
+    def _alert_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/ALT-OK-1"):
+            return httpx.Response(
+                200,
+                json={
+                    "title": "Suspicious PowerShell Beacon",
+                    "severity": "critical",
+                    "host": "10.20.14.88",
+                    "source_ip": "10.20.14.88",
+                    "dest_ip": "185.220.101.42",
+                    "rule_name": "EDR-PS-ENC-01",
+                    "summary": "Encoded PowerShell connecting to external C2",
+                },
+            )
+        if request.url.path.endswith("/ALT-403"):
+            return httpx.Response(403, json={"error": "forbidden"})
+        return httpx.Response(404, json={"error": "not found"})
+
+    # 1. Mock real ALERT_API_URL responses (200 / 403 / 404)
+    orig_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(_alert_handler)
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = mock_transport
+        return orig_async_client(*args, **kwargs)
+
+    cfg_with_api = replace(
+        backend_cfg_mod.settings,
+        auth_mode="platform",
+        alert_api_url="http://alert-api.internal/alerts/{source_id}",
+        alert_api_token="vrf-alert-tok",
+    )
+    with (
+        patch.object(platform_deps_mod, "settings", cfg_with_api),
+        patch.object(platform_deps_mod.httpx, "AsyncClient", side_effect=_patched_client),
+    ):
+        res = await platform_deps_mod.resolve_deeplink_context("alert", "ALT-OK-1", test_user)
+        title = res["title"]
+        ctx = res["context_markdown"]
+        assert "Suspicious PowerShell Beacon" in title and "ALT-OK-1" in ctx and "10.20.14.88" in ctx and "critical" in ctx, res
+
+        for aid, exp_status in (("ALT-403", 403), ("ALT-404", 404)):
+            got_status = 0
+            try:
+                await platform_deps_mod.resolve_deeplink_context("alert", aid, test_user)
+            except PlatformApiError as exc:
+                got_status = exc.status_code
+            assert got_status == exp_status, (aid, got_status, exp_status)
+
+    # 2. Unconfigured ALERT_API_URL in platform mode must fail explicitly with 503
+    cfg_no_api = replace(backend_cfg_mod.settings, auth_mode="platform", alert_api_url="")
+    with patch.object(platform_deps_mod, "settings", cfg_no_api):
+        got_503 = False
+        try:
+            await platform_deps_mod.resolve_deeplink_context("alert", "ALT-MISSING-CFG", test_user)
+        except PlatformApiError as exc:
+            got_503 = exc.status_code == 503
+        assert got_503, "Expected 503 when ALERT_API_URL is unconfigured in platform mode"
+    return "verified ALERT_API_URL 200 structured summary, 403/404 upstream propagation, & 503 unconfigured guard"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -686,8 +908,11 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B7", "Option C OpenViking MCP 知识库越权隔离与远端 HTTP 契约校验", b7_openviking_mcp_isolation_and_remote_http),
         ("L4-B8", "Per-Profile 外接 MCP 注入格式校验与多轮历史上下文裁剪", b8_session_mcp_and_history_boundaries),
         ("L4-B9", "知识库种子保护、0600 凭据隔离与定向记忆删除校验", b9_storage_seed_secret_and_memory_isolation),
-        ("L4-B10", "OpenViking 远端不可达时 L0/L1/L2/记忆优雅降级校验", b10_openviking_unreachable_graceful_degradation),
+        ("L4-B10", "OpenViking 远端不可达时降级与严格远端模式校验", b10_openviking_unreachable_graceful_degradation),
         ("L4-B11", "AMD64/ARM64 容器编排一致性与 Hermes 运行时红线校验", b11_container_parity_and_runtime_invariants),
+        ("L4-B12", "Hermes ACP 只读 Profile 工具白名单与危险工具禁用校验", b12_hermes_acp_readonly_toolset_enforcement),
+        ("L4-B13", "生产网关鉴权边界、UUID 会话 ID 与工具全文归属隔离校验", b13_production_auth_boundary_and_tool_ownership),
+        ("L4-B14", "真实告警深链 API 解析与 403/404/503 错误透传校验", b14_alert_api_deeplink_resolver),
     ]
 
     results: List[BoundaryResult] = []

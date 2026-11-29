@@ -22,6 +22,7 @@ class BridgeSettings:
     openviking_url: str
     openviking_api_key: str
     openviking_account: str
+    openviking_strict_remote: bool = False
 
 
 def load_bridge_settings() -> BridgeSettings:
@@ -49,6 +50,12 @@ def load_bridge_settings() -> BridgeSettings:
     openviking_url = os.getenv("OPENVIKING_URL", "").strip().rstrip("/")
     openviking_api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
     openviking_account = os.getenv("OPENVIKING_ACCOUNT", "default").strip() or "default"
+    openviking_strict_remote = os.getenv("OPENVIKING_STRICT_REMOTE", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
     return BridgeSettings(
         host=host,
@@ -67,6 +74,7 @@ def load_bridge_settings() -> BridgeSettings:
         openviking_url=openviking_url,
         openviking_api_key=openviking_api_key,
         openviking_account=openviking_account,
+        openviking_strict_remote=openviking_strict_remote,
     )
 
 

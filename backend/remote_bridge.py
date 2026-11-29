@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from typing import AsyncIterator, Dict, Optional
 import httpx
 import websockets
@@ -8,6 +9,13 @@ from fastapi.responses import StreamingResponse
 from backend.config import settings
 from backend.errors import ErrorCode, raise_api_error
 from backend.platform_deps import CurrentUser, build_bridge_headers
+
+_WS_CONNECT_PARAMS = inspect.signature(websockets.connect).parameters
+_WS_HEADERS_KWARG = (
+    "additional_headers"
+    if "additional_headers" in _WS_CONNECT_PARAMS
+    else "extra_headers"
+)
 
 
 async def _bounded_request_stream(
@@ -108,14 +116,17 @@ async def proxy_ws_1to1(
         f"{settings.bridge_ws_base_url}/ws/v1/conversations/{conversation_id}"
         f"?after_seq={after_seq}"
     )
-    extra_headers = build_bridge_headers(user)
+    bridge_headers = build_bridge_headers(user)
+    ws_kwargs = {
+        _WS_HEADERS_KWARG: bridge_headers,
+        "ping_interval": 20,
+        "ping_timeout": 20,
+    }
 
     try:
         async with websockets.connect(
             target_url,
-            extra_headers=extra_headers,
-            ping_interval=20,
-            ping_timeout=20,
+            **ws_kwargs,
         ) as bridge_ws:
             async def client_to_bridge() -> None:
                 try:

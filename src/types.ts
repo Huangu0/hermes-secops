@@ -211,6 +211,7 @@ export interface KbDocumentItem {
   status: 'indexed' | 'syncing';
   chunks: number;
   updated_at: string;
+  viking_uri?: string;
 }
 
 export interface KnowledgeBaseItem {

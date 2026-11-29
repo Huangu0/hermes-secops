@@ -56,16 +56,18 @@ export class ConversationWsClient {
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.manualClose || this.ws !== socket) return;
       this.reconnectAttempt = 0;
       this.callbacks.onConnectionState?.('open');
       this.pingTimer = setInterval(() => {
-        if (this.ws?.readyState === WebSocket.OPEN) {
+        if (this.ws === socket && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(JSON.stringify({ type: 'ping' }));
         }
       }, 25000);
     };
 
     socket.onmessage = (evt) => {
+      if (this.manualClose || this.ws !== socket) return;
       try {
         const parsed = JSON.parse(evt.data) as WsDownstreamEvent;
         if (typeof parsed.seq === 'number' && parsed.seq > this.lastSeq) {
@@ -78,6 +80,7 @@ export class ConversationWsClient {
     };
 
     socket.onclose = () => {
+      if (this.ws !== socket) return;
       this.clearTimers();
       if (this.manualClose) {
         this.callbacks.onConnectionState?.('closed');

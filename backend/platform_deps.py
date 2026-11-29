@@ -1,4 +1,8 @@
-from typing import Dict, List, Optional
+import hmac
+import json
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote
+import httpx
 from fastapi import Request, WebSocket
 from pydantic import BaseModel
 
@@ -31,16 +35,27 @@ def _parse_user_from_headers(headers: Dict[str, str]) -> CurrentUser:
             allowed_profiles=allowed,
         )
 
-    # AUTH_MODE == "platform": extract identity asserted by existing platform gateway/JWT/cookie
-    user_id = lower.get("x-platform-user-id") or lower.get("x-user-id")
+    # AUTH_MODE == "platform": strictly require trusted gateway boundary + asserted user identity
+    if settings.gateway_shared_secret:
+        provided_secret = (lower.get("x-platform-gateway-secret") or "").strip()
+        if not provided_secret or not hmac.compare_digest(
+            provided_secret, settings.gateway_shared_secret
+        ):
+            raise_api_error(
+                401,
+                ErrorCode.UNAUTHORIZED,
+                "请求未通过受信平台网关鉴权边界",
+            )
+
+    user_id = (lower.get("x-platform-user-id") or lower.get("x-user-id") or "").strip()
     if not user_id:
         raise_api_error(
             401,
             ErrorCode.UNAUTHORIZED,
             "未检测到平台登录态，请先登录安全运营平台",
         )
-    username = lower.get("x-platform-username", user_id)
-    role = lower.get("x-platform-role", "readonly")
+    username = (lower.get("x-platform-username") or user_id).strip()
+    role = (lower.get("x-platform-role") or "readonly").strip().lower()
     if role not in ("platform_admin", "agent_admin", "readonly"):
         role = "readonly"
     allowed_raw = lower.get("x-platform-allowed-profiles", "")
@@ -104,12 +119,138 @@ def build_bridge_headers(user: CurrentUser) -> Dict[str, str]:
     }
 
 
-def resolve_deeplink_context(source_type: str, source_id: str) -> Dict[str, str]:
+def _format_alert_markdown(source_id: str, payload: Dict[str, Any]) -> Dict[str, str]:
+    alert = payload.get("alert") if isinstance(payload.get("alert"), dict) else (
+        payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    )
+    alert_id = str(alert.get("id") or alert.get("alert_id") or source_id)
+    title_text = str(alert.get("title") or alert.get("rule_name") or alert.get("name") or "").strip()
+    severity = str(alert.get("severity") or alert.get("level") or "未知").strip()
+    asset = str(
+        alert.get("asset")
+        or alert.get("host")
+        or alert.get("hostname")
+        or alert.get("src_ip")
+        or ""
+    ).strip()
+    src_ip = str(alert.get("src_ip") or "").strip()
+    dst_ip = str(alert.get("dst_ip") or alert.get("target") or "").strip()
+    occurred_at = str(alert.get("occurred_at") or alert.get("created_at") or alert.get("timestamp") or "").strip()
+    summary = str(alert.get("summary") or alert.get("description") or "").strip()
+
+    lines = [f"### 关联告警上下文（{alert_id}）"]
+    if title_text:
+        lines.append(f"- **告警标题/规则**：{title_text}")
+    lines.append(f"- **告警级别**：{severity}")
+    if occurred_at:
+        lines.append(f"- **触发时间**：{occurred_at}")
+    if asset:
+        lines.append(f"- **受影响资产**：`{asset}`")
+    if src_ip and src_ip != asset:
+        lines.append(f"- **源地址**：`{src_ip}`")
+    if dst_ip:
+        lines.append(f"- **目的地址/外联目标**：`{dst_ip}`")
+    if summary:
+        lines.append(f"- **事件摘要**：{summary}")
+
+    extra_keys = [
+        k
+        for k in ("process", "command_line", "ioc", "iocs", "tags", "status")
+        if alert.get(k) not in (None, "", [], {})
+    ]
+    for k in extra_keys:
+        val = alert[k]
+        rendered = json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else str(val)
+        lines.append(f"- **{k}**：{rendered[:400]}")
+
+    lines.append("- **请协助**：结合授权知识库与告警字段输出只读研判结论与核查建议（只查不处置）。")
+    return {
+        "title": f"告警研判 · {title_text or alert_id}"[:60],
+        "context_markdown": "\n".join(lines),
+    }
+
+
+async def resolve_deeplink_context(
+    source_type: str,
+    source_id: str,
+    user: Optional[CurrentUser] = None,
+) -> Dict[str, str]:
     """
-    Thin deep-link context resolver (v1.2 §3.1).
-    In AUTH_MODE=platform, replace body with platform MySQL query against alerts/tickets tables.
+    Resolve alert/ticket deep-link context from platform Alert API (or dev fallback when unconfigured in dev mode).
+    In AUTH_MODE=platform, never fabricates mock alert data when the alert cannot be fetched.
     """
     if source_type == "alert":
+        if settings.alert_api_url:
+            encoded_id = quote(source_id, safe="")
+            if "{alert_id}" in settings.alert_api_url:
+                url = settings.alert_api_url.replace("{alert_id}", encoded_id)
+            else:
+                url = f"{settings.alert_api_url.rstrip('/')}/{encoded_id}"
+
+            req_headers: Dict[str, str] = {"Accept": "application/json"}
+            if settings.alert_api_token:
+                req_headers["Authorization"] = f"Bearer {settings.alert_api_token}"
+            if user:
+                req_headers["X-Platform-User-Id"] = user.user_id
+                req_headers["X-Platform-Role"] = user.role
+
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    res = await client.get(url, headers=req_headers)
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPError) as exc:
+                raise_api_error(
+                    502,
+                    ErrorCode.BRIDGE_UNREACHABLE,
+                    f"无法连接平台告警接口读取告警 [{source_id}]",
+                    {"source_id": source_id, "error": str(exc)},
+                )
+
+            if res.status_code in (401, 403):
+                raise_api_error(
+                    403,
+                    ErrorCode.FORBIDDEN,
+                    f"当前账号无权读取告警 [{source_id}]",
+                    {"source_id": source_id},
+                )
+            if res.status_code == 404:
+                raise_api_error(
+                    404,
+                    ErrorCode.NOT_FOUND,
+                    f"未找到告警 [{source_id}]，请核对告警编号",
+                    {"source_id": source_id},
+                )
+            if res.status_code >= 400:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"读取平台告警 [{source_id}] 失败（上游 HTTP {res.status_code}）",
+                    {"source_id": source_id, "upstream_status": res.status_code},
+                )
+
+            try:
+                payload = res.json()
+            except ValueError:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"平台告警接口返回非 JSON 响应，无法解析告警 [{source_id}]",
+                )
+            if not isinstance(payload, dict):
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"平台告警接口返回格式异常，无法解析告警 [{source_id}]",
+                )
+            return _format_alert_markdown(source_id, payload)
+
+        if settings.auth_mode == "platform":
+            raise_api_error(
+                503,
+                ErrorCode.AGENT_UNAVAILABLE,
+                f"平台告警接口尚未配置（ALERT_API_URL），无法读取告警 [{source_id}]",
+                {"source_id": source_id},
+            )
+
         return {
             "title": f"告警研判 · {source_id}",
             "context_markdown": (
@@ -121,7 +262,15 @@ def resolve_deeplink_context(source_type: str, source_id: str) -> Dict[str, str]
                 f"- **请协助**：结合 SIEM 日志、资产画像与威胁情报库输出研判结论与处置建议（只查不处置）。"
             ),
         }
+
     if source_type == "ticket":
+        if settings.auth_mode == "platform":
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                "一期暂未接入工单深链，请从告警入口发起研判会话",
+                {"source_type": source_type, "source_id": source_id},
+            )
         return {
             "title": f"工单协助 · {source_id}",
             "context_markdown": (
@@ -136,3 +285,4 @@ def resolve_deeplink_context(source_type: str, source_id: str) -> Dict[str, str]
         "title": f"深链会话 · {source_id}",
         "context_markdown": f"来源对象：`{source_type}:{source_id}`，请基于该对象开展安全分析。",
     }
+

@@ -58,8 +58,13 @@ help: ## 显示所有可用的 Make 命令及变量说明
 
 # ==================== 1. 环境初始化 (Setup) ====================
 
-setup: setup-env ## 一键初始化本地开发环境（模板、npm 依赖、精简 Hermes 与 .pydeps 校验）
-	$(NPM) install
+setup: setup-env ## 一键初始化本地开发环境（模板、冻结前端依赖、精简 Hermes 与 .pydeps 校验）
+	@if command -v bun >/dev/null 2>&1 && [ -f bun.lock ]; then \
+		echo "[setup] installing frozen dependencies via bun.lock ..."; \
+		bun install --frozen-lockfile; \
+	else \
+		$(NPM) install; \
+	fi
 	$(MAKE) setup-hermes
 	$(MAKE) check-pydeps
 

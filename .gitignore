@@ -1,15 +1,46 @@
+# Node & Frontend build outputs
 node_modules/
 build/
 dist/
 dist-server/
 coverage/
-.DS_Store
-*.log
+
+# Python caches, local venvs & vendored deps
+.pydeps/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local runtime state, verification artifacts & DB files
+.runtime_data/
+artifacts/
+third_party/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Environment & secret config files (keep templates)
 .env*
 !.env.example
 !.env.docker.example
-third_party/
-.runtime_data/
-artifacts/verify/
+docker/openviking/ov.conf
 
+# AI Studio temporary uploaded assets (unused by runtime)
+public/assets/aistudio/
 
+# OS, logs & editor files
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.swo
+.vscode/
+.idea/

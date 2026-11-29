@@ -17,6 +17,7 @@ import re
 import sqlite3
 import subprocess
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -25,6 +26,46 @@ from backend.errors import ErrorCode, raise_api_error
 from bridge.config import bridge_settings
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+_ALWAYS_DISABLED_HERMES_TOOLS = (
+    "file",
+    "browser",
+    "cronjob",
+    "delegation",
+    "computer_use",
+    "memory",
+    "todo",
+    "tts",
+    "image_gen",
+)
+
+
+def build_hermes_acp_toolset_config(
+    enabled_toolsets: Optional[List[str]],
+) -> Tuple[List[str], List[str]]:
+    """
+    Map platform Profile `enabled_toolsets` to real Hermes ACP config:
+    - `platform_toolsets.acp`: toolsets Hermes ACP (`acp_adapter/session.py`) actually reads.
+    - `agent.disabled_toolsets`: defense-in-depth denylist using exact Hermes toolset names.
+      Hermes's `file` toolset bundles `write_file`/`patch` inseparably, so it stays disabled;
+      read-only document access is served exclusively via the scoped `openviking_kb` MCP
+      attached through `session/new` `mcpServers` (`mcp-openviking_kb`).
+    """
+    granted = {str(t).strip() for t in (enabled_toolsets or []) if str(t).strip()}
+    acp_toolsets: List[str] = []
+    if "web_search" in granted:
+        acp_toolsets.append("search")
+    if "terminal" in granted:
+        acp_toolsets.append("terminal")
+    if "execute_code" in granted:
+        acp_toolsets.append("code_execution")
+
+    disabled: List[str] = list(_ALWAYS_DISABLED_HERMES_TOOLS)
+    if "terminal" not in granted:
+        disabled.append("terminal")
+    if "execute_code" not in granted:
+        disabled.append("code_execution")
+    return acp_toolsets, disabled
 
 
 def _now_iso() -> str:
@@ -61,6 +102,7 @@ class BridgeStorage:
         self._init_git_repo()
         self._init_db()
         self._seed_if_empty()
+        self._sync_deployment_provider_env()
         self._ensure_eager_mcp_config()
 
     # ==================== SQLite Connection ====================
@@ -297,18 +339,33 @@ class BridgeStorage:
             encoding="utf-8",
         )
 
-        # Write real Hermes-compatible config.yaml so `hermes --yolo acp` boots directly from HERMES_HOME
+        # Write real Hermes-compatible config.yaml so `hermes --yolo acp` enforces Profile toolsets
         providers = self.list_providers()
         prov = next((x for x in providers if x["id"] == p.get("provider_id")), None)
-        base_url = (prov or {}).get("base_url") or os.getenv("OPENAI_BASE_URL", "http://127.0.0.1:18999/v1")
-        model_name = p.get("model") or "qwen3-72b-secops"
+        env_base_url = os.getenv("OPENAI_BASE_URL", "").strip()
+        env_model = os.getenv("OPENAI_MODEL", "").strip()
+        base_url = (prov or {}).get("base_url") or env_base_url or "http://127.0.0.1:18999/v1"
+        model_name = p.get("model") or env_model or "qwen3-72b-secops"
+
+        acp_toolsets, disabled_toolsets = build_hermes_acp_toolset_config(
+            p.get("enabled_toolsets") or []
+        )
+        if acp_toolsets:
+            acp_block = "  acp:\n" + "".join(f"    - {t}\n" for t in acp_toolsets)
+        else:
+            acp_block = "  acp: []\n"
+        disabled_block = "".join(f"    - {t}\n" for t in disabled_toolsets)
+
         config_yaml = (
             "model:\n"
             "  provider: custom\n"
             f"  default: {model_name}\n"
             f"  base_url: {base_url}\n"
-            "toolsets:\n"
-            "  - file\n"
+            "platform_toolsets:\n"
+            f"{acp_block}"
+            "agent:\n"
+            "  disabled_toolsets:\n"
+            f"{disabled_block}"
             "tools:\n"
             "  tool_search:\n"
             "    enabled: off\n"
@@ -326,8 +383,62 @@ class BridgeStorage:
             )
             os.chmod(env_path, 0o600)
 
+    def _sync_deployment_provider_env(self) -> None:
+        """
+        Sync deployment-injected OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL into the default
+        provider and profile configs when a real external provider endpoint is configured.
+        Never echoes or logs plaintext credentials.
+        """
+        env_base = os.getenv("OPENAI_BASE_URL", "").strip()
+        env_key = os.getenv("OPENAI_API_KEY", "").strip()
+        env_model = os.getenv("OPENAI_MODEL", "").strip()
+        is_dummy_key = env_key in ("", "sk-stage2-local-dummy", "sk-container-local-dummy")
+        is_local_fake = env_base.startswith("http://127.0.0.1:18999") or env_base.startswith(
+            "http://localhost:18999"
+        )
+        if (not env_base or is_local_fake) and is_dummy_key and not env_model:
+            return
+
+        providers = self.list_providers()
+        prov = next((x for x in providers if x["id"] == "prov-internal-gateway"), None)
+        if prov:
+            if env_base and not is_local_fake:
+                prov["base_url"] = env_base
+            if not is_dummy_key:
+                prov["configured"] = True
+                prov["api_key_masked"] = (
+                    f"{env_key[:3]}-••••••{env_key[-4:]}" if len(env_key) >= 8 else "••••••"
+                )
+            if env_model and env_model not in (prov.get("models") or []):
+                prov.setdefault("models", []).insert(0, env_model)
+            self._set_kv("providers", providers)
+
+        updated_cfg = False
+        for cfg in self.list_profile_configs():
+            if cfg.get("provider_id") != "prov-internal-gateway":
+                continue
+            env_updates: Dict[str, str] = {}
+            if env_base and not is_local_fake:
+                env_updates["OPENAI_BASE_URL"] = env_base
+            if not is_dummy_key:
+                env_updates["OPENAI_API_KEY"] = env_key
+            if env_updates:
+                self.write_profile_env_secret(cfg["name"], env_updates)
+            if env_model and cfg.get("model") != env_model:
+                cfg["model"] = env_model
+            self._write_profile_files(cfg)
+            updated_cfg = True
+
+        if updated_cfg:
+            self.commit_snapshot(
+                operator="system-deployment",
+                profile="*",
+                endpoint="startup/provider-env-sync",
+                summary="同步部署环境变量中的模型提供商端点与默认模型配置",
+            )
+
     def _ensure_eager_mcp_config(self) -> None:
-        """Ensure pre-existing profile config.yaml files disable tool_search deferral for Option C MCP tools."""
+        """Ensure pre-existing profile config.yaml files enforce platform_toolsets.acp & eager MCP tools."""
         if not self.profiles_dir.exists():
             return
         updated = False
@@ -337,7 +448,12 @@ class BridgeStorage:
             cfg_file = child / "config.yaml"
             if cfg_file.exists():
                 text = cfg_file.read_text(encoding="utf-8", errors="ignore")
-                if "tool_search:" not in text:
+                if (
+                    "tool_search:" not in text
+                    or "platform_toolsets:" not in text
+                    or "disabled_toolsets:" not in text
+                    or "- write_file" in text
+                ):
                     cfg = self._read_profile_files(child.name)
                     if cfg:
                         self._write_profile_files(cfg)
@@ -346,8 +462,8 @@ class BridgeStorage:
             self.commit_snapshot(
                 operator="system-migration",
                 profile="*",
-                endpoint="startup/option-c-mcp",
-                summary="升级 Profile config.yaml（启用 Option C OpenViking MCP 工具直出）",
+                endpoint="startup/acp-toolsets-migration",
+                summary="升级 Profile config.yaml（写入真实 Hermes platform_toolsets.acp 只读清单与禁用表）",
             )
 
     def _read_profile_files(self, slug: str) -> Optional[Dict[str, Any]]:
@@ -1098,7 +1214,12 @@ class BridgeStorage:
         return kb
 
     def add_kb_document(
-        self, kb_id: str, filename: str, raw_bytes: bytes
+        self,
+        kb_id: str,
+        filename: str,
+        raw_bytes: bytes,
+        viking_uri: Optional[str] = None,
+        status: str = "indexed",
     ) -> Dict[str, Any]:
         kbs = self.list_kbs()
         kb = next((k for k in kbs if k["id"] == kb_id), None)
@@ -1109,11 +1230,13 @@ class BridgeStorage:
         kb_dir = self.openviking_dir / "resources" / kb_id
         kb_dir.mkdir(parents=True, exist_ok=True)
         (kb_dir / f"{doc_id}_{safe_name}").write_bytes(raw_bytes)
+        resolved_uri = (viking_uri or "").strip() or f"viking://resources/{kb_id}/{safe_name}"
         doc = {
             "id": doc_id,
             "filename": safe_name,
+            "viking_uri": resolved_uri,
             "size_kb": max(1, len(raw_bytes) // 1024),
-            "status": "indexed",
+            "status": status,
             "chunks": max(6, min(180, (len(raw_bytes) // 4096) + 8)),
             "updated_at": _now_iso(),
         }
@@ -1126,8 +1249,22 @@ class BridgeStorage:
         kb = next((k for k in kbs if k["id"] == kb_id), None)
         if not kb:
             raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        target = next((d for d in kb["documents"] if d["id"] == doc_id), None)
         kb["documents"] = [d for d in kb["documents"] if d["id"] != doc_id]
         self._set_kv("knowledge_bases", kbs)
+        # Clean local disk cache files for this document
+        if target:
+            kb_dir = self.openviking_dir / "resources" / kb_id
+            if kb_dir.exists():
+                for candidate in (
+                    kb_dir / f"{doc_id}_{target['filename']}",
+                    kb_dir / target["filename"],
+                ):
+                    if candidate.is_file():
+                        candidate.unlink(missing_ok=True)
+                for p in kb_dir.glob(f"{doc_id}_*"):
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
 
     def recall_kb(self, query: str, profile_name: Optional[str] = None) -> List[Dict[str, Any]]:
         allowed_kbs = None
@@ -1286,7 +1423,7 @@ class BridgeStorage:
         if not cfg.get("enabled", True):
             raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, f"智能体 [{profile}] 已停用")
 
-        conv_id = f"conv-{int(time.time() * 1000) % 10000000}"
+        conv_id = f"conv-{uuid.uuid4().hex[:12]}"
         now = _now_iso()
         conv_title = title or f"与「{cfg['display_name']}」的新对话"
         last_seq = 1 if initial_context else 0
@@ -1385,6 +1522,27 @@ class BridgeStorage:
                 "SELECT output FROM tool_outputs WHERE message_id = ?", (message_id,)
             ).fetchone()
             return str(row["output"]) if row else None
+
+    def get_tool_output_owned(
+        self, message_id: str, user_id: str, user_role: str
+    ) -> str:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT t.output AS output, c.creator_id AS creator_id
+                FROM tool_outputs t
+                LEFT JOIN messages m ON m.id = t.message_id
+                LEFT JOIN conversations c ON c.id = m.conversation_id
+                WHERE t.message_id = ?
+                """,
+                (message_id,),
+            ).fetchone()
+        if not row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "未找到该工具调用的全文结果")
+        creator_id = row["creator_id"]
+        if user_role != "platform_admin" and (not creator_id or creator_id != user_id):
+            raise_api_error(403, ErrorCode.FORBIDDEN, "无权访问其他分析师会话中的工具结果")
+        return str(row["output"])
 
     def get_messages(self, conv_id: str, after_seq: int) -> List[Dict[str, Any]]:
         with self._conn() as conn:

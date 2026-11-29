@@ -197,16 +197,6 @@ async function handleDeleteDoc(docId: string) {
   }
 }
 
-async function handleReindex() {
-  if (!activeKb.value) return;
-  try {
-    const res = await platformApi.reindexKb(activeKb.value.id);
-    emit('toast', res.message, 'info');
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '重索引失败', 'warn');
-  }
-}
-
 async function handleRecall() {
   if (!recallQuery.value.trim()) return;
   recalling.value = true;
@@ -386,14 +376,6 @@ onMounted(() => {
               />
               <button
                 type="button"
-                class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] inline-flex items-center gap-1"
-                @click="handleReindex"
-              >
-                <RefreshCw class="w-3.5 h-3.5" />
-                重索引
-              </button>
-              <button
-                type="button"
                 :disabled="uploading"
                 class="h-8 px-3.5 rounded-md bg-[#1476ff] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                 @click="fileInputRef?.click()"
@@ -433,7 +415,7 @@ onMounted(() => {
                   class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836]"
                   @click="
                     handleInspectLayer(
-                      `viking://resources/${activeKb.id}/${doc.filename}`,
+                      doc.viking_uri || `viking://resources/${activeKb.id}/${doc.filename}`,
                       'L1'
                     )
                   "
@@ -446,7 +428,7 @@ onMounted(() => {
                   class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#323846] text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836]"
                   @click="
                     handleInspectLayer(
-                      `viking://resources/${activeKb.id}/${doc.filename}`,
+                      doc.viking_uri || `viking://resources/${activeKb.id}/${doc.filename}`,
                       'L2'
                     )
                   "

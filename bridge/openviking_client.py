@@ -185,71 +185,142 @@ class OpenVikingClient:
         return kb
 
     async def upload_document(self, kb_id: str, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
-        doc = storage.add_kb_document(kb_id, filename, raw_bytes)
+        kbs = storage.list_kbs()
+        kb = next((k for k in kbs if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+
+        safe_name = Path(filename or "untitled.md").name.replace("..", "_")
+        remote_uri: Optional[str] = None
+
         if self.is_remote:
-            doc_path = self._local_doc_path(kb_id, doc)
+            client = self._http()
+            # Official OpenViking 2-step resource ingest API:
+            # 1) POST /api/v1/resources/temp_upload -> returns temp_file_id
+            # 2) POST /api/v1/resources with temp_file_id + target (no path field)
+            files = {"file": (safe_name, raw_bytes, "application/octet-stream")}
             try:
-                client = self._http()
-                # Cross-container 2-step ingest:
-                # 1) temp_upload streams bytes to OpenViking's local temp storage
-                # 2) /api/v1/resources registers & indexes temp_path into viking://resources/<kb_id>/
-                files = {"file": (doc["filename"], raw_bytes, "application/octet-stream")}
                 up_res = await client.post(
                     "/api/v1/resources/temp_upload",
                     headers=self._headers(),
                     files=files,
                 )
-                temp_path = ""
-                if up_res.status_code < 400:
-                    try:
-                        up_data = up_res.json()
-                        temp_path = str(
-                            (up_data.get("result") or {}).get("temp_path")
-                            or up_data.get("temp_path")
-                            or (up_data.get("result") or {}).get("path")
-                            or up_data.get("path")
-                            or ""
-                        )
-                    except Exception:
-                        temp_path = ""
+            except Exception as exc:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 临时上传失败：{exc}",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
 
-                target_path = temp_path or (str(doc_path) if doc_path else doc["filename"])
+            if up_res.status_code >= 400:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 临时上传失败（HTTP {up_res.status_code}）：{up_res.text[:200]}",
+                    {"kb_id": kb_id, "filename": safe_name, "upstream_status": up_res.status_code},
+                )
+
+            try:
+                up_data = up_res.json()
+            except ValueError:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    "OpenViking 临时上传返回非 JSON 响应，导入已中止",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
+            up_result = up_data.get("result") if isinstance(up_data.get("result"), dict) else {}
+            temp_file_id = str(
+                up_result.get("temp_file_id") or up_data.get("temp_file_id") or ""
+            ).strip()
+            if not temp_file_id:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    "OpenViking 临时上传未返回 temp_file_id，无法继续导入",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
+            target_uri = f"viking://resources/{kb_id}/{safe_name}"
+            try:
                 res = await client.post(
                     "/api/v1/resources",
                     headers=self._headers(),
                     json={
-                        "path": target_path,
-                        "target": f"viking://resources/{kb_id}/",
-                        "reason": f"Upload {doc['filename']} to {kb_id}",
+                        "temp_file_id": temp_file_id,
+                        "target": target_uri,
+                        "reason": f"Upload {safe_name} to {kb_id}",
                         "wait": True,
                     },
                 )
-                if res.status_code >= 400:
-                    logger.warning(
-                        "OpenViking add_resource returned HTTP %s for %s/%s: %s",
-                        res.status_code,
-                        kb_id,
-                        doc["filename"],
-                        res.text[:200],
-                    )
             except Exception as exc:
-                logger.warning("OpenViking add_resource warning for %s/%s: %s", kb_id, doc["filename"], exc)
-        return doc
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 文档导入请求异常：{exc}",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
+            if res.status_code >= 400:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 文档导入失败（HTTP {res.status_code}）：{res.text[:200]}",
+                    {"kb_id": kb_id, "filename": safe_name, "upstream_status": res.status_code},
+                )
+
+            try:
+                res_data = res.json()
+            except ValueError:
+                res_data = {}
+            res_obj = res_data.get("result") if isinstance(res_data.get("result"), dict) else {}
+            remote_uri = str(
+                res_obj.get("root_uri")
+                or res_obj.get("uri")
+                or res_data.get("root_uri")
+                or res_data.get("uri")
+                or target_uri
+            ).strip()
+
+        return storage.add_kb_document(
+            kb_id,
+            safe_name,
+            raw_bytes,
+            viking_uri=remote_uri,
+            status="indexed",
+        )
 
     async def delete_document(self, kb_id: str, doc_id: str) -> None:
         kbs = storage.list_kbs()
         kb = next((k for k in kbs if k["id"] == kb_id), None)
-        doc = next((d for d in (kb or {}).get("documents", []) if d["id"] == doc_id), None)
-        storage.delete_kb_document(kb_id, doc_id)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        doc = next((d for d in kb.get("documents", []) if d["id"] == doc_id), None)
         if self.is_remote and doc:
+            target_uri = doc.get("viking_uri") or f"viking://resources/{kb_id}/{doc['filename']}"
             try:
-                await self._http().delete(
+                res = await self._http().delete(
                     "/api/v1/fs",
                     headers=self._headers(),
-                    params={"uri": f"viking://resources/{kb_id}/{doc['filename']}", "recursive": "true"},
+                    params={"uri": target_uri, "recursive": "true"},
                 )
             except Exception as exc:
-                logger.warning("OpenViking delete_resource warning for %s/%s: %s", kb_id, doc_id, exc)
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 删除远端文档失败：{exc}",
+                    {"kb_id": kb_id, "doc_id": doc_id, "uri": target_uri},
+                )
+            if res.status_code >= 400 and res.status_code != 404:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 删除远端文档失败（HTTP {res.status_code}）：{res.text[:200]}",
+                    {"kb_id": kb_id, "doc_id": doc_id, "uri": target_uri},
+                )
+        storage.delete_kb_document(kb_id, doc_id)
 
     async def reindex_kb(self, kb_id: str) -> None:
         if not self.is_remote:
@@ -280,6 +351,7 @@ class OpenVikingClient:
 
         if self.is_remote and target_kbs:
             remote_hits: List[Dict[str, Any]] = []
+            remote_errors: List[str] = []
             client = self._http()
             for kid in target_kbs:
                 target_uri = f"viking://resources/{kid}/"
@@ -313,11 +385,22 @@ class OpenVikingClient:
                                     "snippet": abstract or f"【OpenViking L0 · {fname}】命中语义检索（score={score:.2f}）",
                                 }
                             )
+                    else:
+                        remote_errors.append(f"HTTP {res.status_code} on {target_uri}")
                 except Exception as exc:
+                    remote_errors.append(str(exc))
                     logger.warning("OpenViking find_l0 remote error on %s: %s", target_uri, exc)
             if remote_hits:
                 remote_hits.sort(key=lambda x: x["score"], reverse=True)
                 return remote_hits[:limit]
+            if bridge_settings.openviking_strict_remote:
+                if remote_errors:
+                    raise_api_error(
+                        502,
+                        ErrorCode.EXECUTION_FAILED,
+                        f"OpenViking 远端检索失败：{remote_errors[0]}",
+                    )
+                return []
 
         # Embedded / fallback L0 search strictly scoped to target_kbs
         q = query.strip().lower()
@@ -368,12 +451,19 @@ class OpenVikingClient:
         fname = cleaned.rstrip("/").split("/")[-1]
         return kb_id, fname
 
-    def _find_local_doc(self, kb_id: str, fname: str) -> Dict[str, Any]:
+    def _find_local_doc(self, kb_id: str, fname: str, full_uri: str = "") -> Dict[str, Any]:
         kb = next((k for k in storage.list_kbs() if k["id"] == kb_id), None)
         if not kb:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"知识库 [{kb_id}] 不存在")
         docs = kb.get("documents") or []
-        doc = next((d for d in docs if d["filename"] == fname), None)
+        doc = next(
+            (
+                d
+                for d in docs
+                if (full_uri and d.get("viking_uri") == full_uri) or d["filename"] == fname
+            ),
+            None,
+        )
         if not doc and fname == kb_id and docs:
             doc = docs[0]
         if not doc:
@@ -385,6 +475,7 @@ class OpenVikingClient:
     ) -> Dict[str, Any]:
         kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
         if self.is_remote:
+            remote_err = ""
             try:
                 res = await self._http().get(
                     "/api/v1/content/overview",
@@ -407,13 +498,29 @@ class OpenVikingClient:
                             "overview": str(ov_text),
                             "source": "openviking_remote",
                         }
+                    remote_err = "远端未返回 L1 概览内容"
+                elif res.status_code == 404:
+                    if bridge_settings.openviking_strict_remote:
+                        raise_api_error(404, ErrorCode.NOT_FOUND, f"OpenViking 中未找到文档：{uri}")
+                    remote_err = "HTTP 404"
+                else:
+                    remote_err = f"HTTP {res.status_code}"
+            except PlatformApiError:
+                raise
             except Exception as exc:
+                remote_err = str(exc)
                 logger.warning("OpenViking overview_l1 remote fallback for %s: %s", uri, exc)
+            if bridge_settings.openviking_strict_remote:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 读取 L1 概览失败：{remote_err}",
+                )
 
-        doc = self._find_local_doc(kb_id, fname)
+        doc = self._find_local_doc(kb_id, fname, full_uri=uri)
         text = self._read_local_doc_text(kb_id, doc)
         return {
-            "uri": f"viking://resources/{kb_id}/{doc['filename']}",
+            "uri": doc.get("viking_uri") or f"viking://resources/{kb_id}/{doc['filename']}",
             "kb_id": kb_id,
             "filename": doc["filename"],
             "layer": "L1_overview",
@@ -426,6 +533,7 @@ class OpenVikingClient:
     ) -> Dict[str, Any]:
         kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
         if self.is_remote:
+            remote_err = ""
             try:
                 res = await self._http().get(
                     "/api/v1/content/read",
@@ -450,13 +558,29 @@ class OpenVikingClient:
                             "truncated": len(full) > max_chars,
                             "source": "openviking_remote",
                         }
+                    remote_err = "远端未返回 L2 正文内容"
+                elif res.status_code == 404:
+                    if bridge_settings.openviking_strict_remote:
+                        raise_api_error(404, ErrorCode.NOT_FOUND, f"OpenViking 中未找到文档：{uri}")
+                    remote_err = "HTTP 404"
+                else:
+                    remote_err = f"HTTP {res.status_code}"
+            except PlatformApiError:
+                raise
             except Exception as exc:
+                remote_err = str(exc)
                 logger.warning("OpenViking read_l2 remote fallback for %s: %s", uri, exc)
+            if bridge_settings.openviking_strict_remote:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 读取 L2 正文失败：{remote_err}",
+                )
 
-        doc = self._find_local_doc(kb_id, fname)
+        doc = self._find_local_doc(kb_id, fname, full_uri=uri)
         full = self._read_local_doc_text(kb_id, doc)
         return {
-            "uri": f"viking://resources/{kb_id}/{doc['filename']}",
+            "uri": doc.get("viking_uri") or f"viking://resources/{kb_id}/{doc['filename']}",
             "kb_id": kb_id,
             "filename": doc["filename"],
             "layer": "L2_detail",

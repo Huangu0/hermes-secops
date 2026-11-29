@@ -1,4 +1,5 @@
 import { spawn, ChildProcess } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import net from 'net';
@@ -12,6 +13,11 @@ const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 19000);
 const FAKE_LLM_PORT = Number(process.env.FAKE_LLM_PORT || 18999);
 const SLIM_HERMES_BIN = '/tmp/hermes-venv/bin/hermes';
+const IS_PLATFORM_AUTH =
+  (process.env.AUTH_MODE || (process.env.NODE_ENV === 'production' ? 'platform' : 'dev'))
+    .trim()
+    .toLowerCase() === 'platform';
+const GATEWAY_SHARED_SECRET = (process.env.PLATFORM_GATEWAY_SECRET || '').trim();
 
 const SHOULD_SPAWN_LOCAL_BRIDGE =
   process.env.BRIDGE_MODE !== 'mock' && !process.env.BRIDGE_BASE_URL;
@@ -204,12 +210,35 @@ const HOP_BY_HOP_HEADERS = new Set([
   'expect',
 ]);
 
+function verifyGatewaySecret(headers: http.IncomingHttpHeaders): boolean {
+  if (!IS_PLATFORM_AUTH || !GATEWAY_SHARED_SECRET) {
+    return true;
+  }
+  const raw = headers['x-platform-gateway-secret'];
+  const provided = Array.isArray(raw) ? raw[0] : raw;
+  if (!provided) return false;
+  const expectedBuf = Buffer.from(GATEWAY_SHARED_SECRET, 'utf8');
+  const providedBuf = Buffer.from(provided.trim(), 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
 function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
+  const isHealthCheck = req.originalUrl === '/api/health' || req.originalUrl.startsWith('/api/health?');
+  if (!isHealthCheck && !verifyGatewaySecret(req.headers)) {
+    res.status(401).json({
+      code: 'UNAUTHORIZED',
+      message: '请求未通过受信平台网关鉴权边界',
+    });
+    return;
+  }
+
   const isBodyless = req.method === 'GET' || req.method === 'HEAD';
   const forwardHeaders: http.OutgoingHttpHeaders = {};
   for (const [rawKey, val] of Object.entries(req.headers)) {
     const key = rawKey.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(key)) continue;
+    if (IS_PLATFORM_AUTH && key.startsWith('x-dev-')) continue;
     if (isBodyless && (key === 'content-length' || key === 'transfer-encoding')) {
       continue;
     }
@@ -289,13 +318,22 @@ async function startServer(): Promise<void> {
       socket.destroy();
       return;
     }
+    if (!verifyGatewaySecret(req.headers)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
 
     const upstream = net.connect(FASTAPI_PORT, FASTAPI_HOST, () => {
       const headerLines = [`${req.method} ${reqUrl} HTTP/${req.httpVersion}`];
       for (let i = 0; i < req.rawHeaders.length; i += 2) {
         const key = req.rawHeaders[i];
         const val = req.rawHeaders[i + 1];
-        if (key.toLowerCase() === 'host') {
+        const lowerKey = key.toLowerCase();
+        if (IS_PLATFORM_AUTH && lowerKey.startsWith('x-dev-')) {
+          continue;
+        }
+        if (lowerKey === 'host') {
           headerLines.push(`Host: ${FASTAPI_HOST}:${FASTAPI_PORT}`);
         } else {
           headerLines.push(`${key}: ${val}`);

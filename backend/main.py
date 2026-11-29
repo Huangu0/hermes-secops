@@ -23,11 +23,18 @@ app = FastAPI(
     description="Ultra-thin FastAPI platform backend supporting BRIDGE_MODE=mock|remote & AUTH_MODE=dev|platform",
 )
 
+_cors_origins = list(settings.cors_allowed_origins)
+_cors_regex = (
+    None
+    if settings.auth_mode == "platform" or _cors_origins
+    else r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=_cors_origins,
+    allow_origin_regex=_cors_regex,
+    allow_credentials=bool(_cors_origins or _cors_regex),
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -206,7 +213,7 @@ async def create_conversation(
     title = body.title
     initial_context = body.initial_context
     if body.source_type in ("alert", "ticket") and body.source_id and not initial_context:
-        resolved = resolve_deeplink_context(body.source_type, body.source_id)
+        resolved = await resolve_deeplink_context(body.source_type, body.source_id, user)
         title = title or resolved["title"]
         initial_context = resolved["context_markdown"]
 
@@ -700,6 +707,7 @@ async def delete_profile_memory(
 async def list_providers(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
+    require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/providers", user)
     return {"items": mock_bridge.providers}
@@ -724,6 +732,7 @@ async def apply_provider(
 
 @app.get("/api/v1/tasks")
 async def list_tasks(request: Request, user: CurrentUser = Depends(get_current_user)):
+    require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/tasks", user)
     items = list(mock_bridge.tasks.values())
@@ -737,6 +746,7 @@ async def submit_task(
     body: SubmitTaskBody,
     user: CurrentUser = Depends(get_current_user),
 ):
+    require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/tasks", user)
     status_code, task = mock_bridge.submit_task(body.dict(), user)
@@ -747,6 +757,7 @@ async def submit_task(
 async def get_task(
     request: Request, task_id: str, user: CurrentUser = Depends(get_current_user)
 ):
+    require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/tasks/{task_id}", user)
     task = mock_bridge.tasks.get(task_id)
@@ -759,6 +770,7 @@ async def get_task(
 async def cancel_task(
     request: Request, task_id: str, user: CurrentUser = Depends(get_current_user)
 ):
+    require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/tasks/{task_id}/cancel", user)
     return {"task": mock_bridge.cancel_task(task_id)}
@@ -771,6 +783,7 @@ async def cancel_task(
 async def list_runtime_processes(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
+    require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/runtime/processes", user)
     items = [
@@ -796,6 +809,7 @@ async def list_runtime_processes(
 async def list_snapshots(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
+    require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/snapshots", user)
     return {"items": mock_bridge.snapshots}
@@ -815,6 +829,7 @@ async def rollback_snapshot(
 async def list_permission_audit(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
+    require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/audit/permissions", user)
     return {"items": mock_bridge.permission_logs}
@@ -824,6 +839,7 @@ async def list_permission_audit(
 async def list_mgmt_audit(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
+    require_manage_profile(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/audit/management", user)
     return {"items": mock_bridge.mgmt_audits}
