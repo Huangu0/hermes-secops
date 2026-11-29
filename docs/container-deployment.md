@@ -64,11 +64,11 @@ cp .env.docker.example .env.docker
 | `OPENVIKING_IMAGE` | `ghcr.io/volcengine/openviking:v0.5.6.2` | 锁定的 OpenViking 容器镜像版本（国内可替换对应镜像源同版本 tag） |
 | `OPENVIKING_LOCKED_VERSION` | `0.5.6.2` | 平台健康探测与配置对齐锁定的 OpenViking 版本号 |
 | `OPENVIKING_STRICT_REMOTE` | `true` | 生产默认 `true`，远端 OpenViking 失败时直接报错而不静默降级为本地缓存 |
-| `OPENVIKING_AUTH_MODE` | `trusted` | OpenViking 鉴权模式，默认 `trusted`（仅内网 `secops-net` 可达，Profile 级请求按 `X-OpenViking-User=<profile>` 隔离且不附带 `X-API-Key`） |
+| `OPENVIKING_AUTH_MODE` | `trusted` | OpenViking 鉴权模式，默认 `trusted`（仅内网 `secops-net` 可达；每次请求携带网关 `X-API-Key` 并按 `X-OpenViking-User=<profile>` 与 `X-OpenViking-Role=user` 严格隔离） |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
-| `OPENVIKING_API_KEY` | 空 | 仅由 Bridge 在平台管理写操作（共享知识库/共享技能）使用的可选 `root_api_key`，`trusted` 模式下严禁下发给 Agent 子进程或 Profile `.env` |
+| `OPENVIKING_API_KEY` | 空 | 对应 OpenViking 服务端 `server.root_api_key`；在 `trusted` 模式下作为内部网关凭据由 Bridge 及内存/临时 `0600` key 文件（`OPENVIKING_KEY_FILE`）提供给 MCP，严禁写入各 Profile `.env` |
 
-> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `server.auth_mode: "trusted"`、`server.root_api_key`、`storage`、`embedding.dense` 与 `vlm` 端点）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`，按 Profile 隔离 `viking://user/<profile>/memories/` 与会话，并严格受限于当前 Profile 的 `bound_kb_ids`。
+> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `server.auth_mode: "trusted"`、`server.root_api_key`、`storage`、`embedding.dense` 与 `vlm` 端点）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；Bridge 启动时自动将缺失的默认种子知识库文档（含 `powershell-c2-triage-sop.md` 等）导入 `viking://resources/<kb_id>/` 并把共享技能同步至 `viking://agent/skills/`；`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`，按 Profile 隔离 `viking://user/<profile>/memories/` 与会话，并严格受限于当前 Profile 的 `bound_kb_ids`。
 
 ### 3.2 构建与启动
 

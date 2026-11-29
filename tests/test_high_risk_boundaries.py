@@ -325,13 +325,13 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     denied = json.loads(fn({"uri": "viking://resources/kb-biz-compliance/secret.md"}))
                     assert "越权拦截" in denied.get("error", ""), denied
 
-                # trusted mode MCP headers assert Profile user identity and NEVER attach X-API-Key
+                # trusted mode MCP headers attach BOTH gateway X-API-Key and Profile user identity
                 with patch.dict(
                     "os.environ",
                     {
                         "OPENVIKING_AUTH_MODE": "trusted",
                         "OPENVIKING_ACCOUNT": "secops-tenant",
-                        "OPENVIKING_API_KEY": "vrf-should-not-leak",
+                        "OPENVIKING_API_KEY": "vrf-gateway-root-key",
                     },
                     clear=False,
                 ):
@@ -339,7 +339,26 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert mcp_hdrs.get("X-OpenViking-Account") == "secops-tenant", mcp_hdrs
                     assert mcp_hdrs.get("X-OpenViking-User") == "incident-triage", mcp_hdrs
                     assert mcp_hdrs.get("X-OpenViking-Role") == "user", mcp_hdrs
-                    assert "X-API-Key" not in mcp_hdrs, mcp_hdrs
+                    assert mcp_hdrs.get("X-API-Key") == "vrf-gateway-root-key", mcp_hdrs
+
+                # Swarm gateway children use OPENVIKING_KEY_FILE (0600 temp file) when OPENVIKING_API_KEY env is absent
+                ov_key_file = tmp_root / "ov-swarm-test.key"
+                ov_key_file.write_text("vrf-keyfile-secret\n", encoding="utf-8")
+                os.chmod(ov_key_file, 0o600)
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "OPENVIKING_AUTH_MODE": "trusted",
+                        "OPENVIKING_ACCOUNT": "secops-tenant",
+                        "OPENVIKING_API_KEY": "",
+                        "OPENVIKING_KEY_FILE": str(ov_key_file),
+                    },
+                    clear=False,
+                ):
+                    mcp_kf_hdrs = ov_mcp_mod._ov_headers()
+                    assert mcp_kf_hdrs.get("X-API-Key") == "vrf-keyfile-secret", mcp_kf_hdrs
+                    assert mcp_kf_hdrs.get("X-OpenViking-User") == "incident-triage", mcp_kf_hdrs
+                    assert mcp_kf_hdrs.get("X-OpenViking-Role") == "user", mcp_kf_hdrs
 
                 with patch.dict(
                     "os.environ",
@@ -354,15 +373,23 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert "X-OpenViking-User" not in mcp_key_hdrs, mcp_key_hdrs
                     assert "X-OpenViking-Account" not in mcp_key_hdrs, mcp_key_hdrs
 
-    # 2. Verify OpenVikingClient remote HTTP mode (temp_file_id upload, remote error propagation, delete cleanup, 404 session auto-create, memories schema, L1/L2 scope)
+    # 2. Verify OpenVikingClient remote HTTP mode (temp_file_id upload, remote error propagation, delete cleanup, 404 session auto-create, memories schema, L1/L2 scope, skill target_uri, Option A seed KB bootstrap)
     seen_requests: List[tuple[str, str, Dict[str, str], bytes]] = []
     session_created = False
     fail_next_upload = False
+    fail_next_skill = False
 
     def _mock_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal session_created, fail_next_upload
+        nonlocal session_created, fail_next_upload, fail_next_skill
         seen_requests.append((request.method, str(request.url.path), dict(request.headers), request.content))
         if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/api/v1/fs/mkdir":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/api/v1/skills":
+            if fail_next_skill:
+                fail_next_skill = False
+                return httpx.Response(500, json={"error": "skill store busy"})
             return httpx.Response(200, json={"status": "ok"})
         if request.url.path == "/api/v1/resources/temp_upload":
             if fail_next_upload:
@@ -370,7 +397,9 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                 return httpx.Response(500, json={"error": "upstream storage full"})
             return httpx.Response(200, json={"result": {"temp_file_id": "tmp-vrf-001"}})
         if request.url.path == "/api/v1/resources":
-            return httpx.Response(200, json={"result": {"root_uri": "viking://resources/kb-soc-runbooks/vrf-doc.md"}})
+            body = json.loads(request.content.decode("utf-8"))
+            to_uri = body.get("to") or "viking://resources/kb-soc-runbooks/vrf-doc.md"
+            return httpx.Response(200, json={"result": {"root_uri": to_uri}})
         if request.url.path == "/api/v1/fs" and request.method == "DELETE":
             return httpx.Response(200, json={"status": "deleted"})
         if request.url.path == "/api/v1/content/overview":
@@ -378,6 +407,20 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
         if request.url.path == "/api/v1/content/read":
             return httpx.Response(200, json={"result": "Full remote L2 content line."})
         if request.url.path == "/api/v1/fs/ls":
+            uri_param = request.url.params.get("uri", "")
+            if uri_param.startswith("viking://resources/"):
+                # Simulate remote directory initially containing only .abstract.md
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": [
+                            {
+                                "uri": f"{uri_param.rstrip('/')}/.abstract.md",
+                                "name": ".abstract.md",
+                            }
+                        ]
+                    },
+                )
             return httpx.Response(
                 200,
                 json={
@@ -528,15 +571,15 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert "185.220.101.42" in mem, mem
                     await ov.prefetch_memories("sec-product-ops", "waf")
 
-                    # Verify trusted mode header isolation:
-                    # 1. Platform-admin writes carry Role=admin + User=admin + X-API-Key
+                    # Verify trusted mode header contract (OpenViking v0.5.6.2):
+                    # 1. Platform-admin writes carry Role=admin + User=admin + gateway X-API-Key
                     admin_upload_req = next(r for r in seen_requests if r[1] == "/api/v1/resources")
                     assert admin_upload_req[2].get("x-openviking-account") == "secops-tenant", admin_upload_req[2]
                     assert admin_upload_req[2].get("x-openviking-user") == "admin", admin_upload_req[2]
                     assert admin_upload_req[2].get("x-openviking-role") == "admin", admin_upload_req[2]
                     assert admin_upload_req[2].get("x-api-key") == "vrf-ov-root-key", admin_upload_req[2]
 
-                    # 2. Profile-scoped requests carry X-OpenViking-User=<profile> + Role=user and NO X-API-Key
+                    # 2. Profile-scoped requests carry X-API-Key (gateway credential) + X-OpenViking-User=<profile> + Role=user
                     profile_paths = (
                         "/api/v1/search/find",
                         "/api/v1/content/overview",
@@ -550,7 +593,7 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                         assert req_item[2].get("x-openviking-account") == "secops-tenant", (ppath, req_item[2])
                         assert req_item[2].get("x-openviking-user") == "incident-triage", (ppath, req_item[2])
                         assert req_item[2].get("x-openviking-role") == "user", (ppath, req_item[2])
-                        assert "x-api-key" not in req_item[2], (ppath, req_item[2])
+                        assert req_item[2].get("x-api-key") == "vrf-ov-root-key", (ppath, req_item[2])
 
                     # 3. Distinct profiles assert distinct X-OpenViking-User identities (never collapsed to admin)
                     find_users = {
@@ -561,14 +604,52 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert {"incident-triage", "sec-product-ops"}.issubset(find_users), find_users
                     assert "admin" not in find_users, find_users
 
-                # 4. api_key mode omits ignored X-OpenViking-User/Account headers and uses X-API-Key
+                    # 4. Option A bootstrap & shared skill target_uri=viking://agent/skills:
+                    # First simulate a partial skill failure -> _bootstrapped_remote stays False
+                    seen_requests.clear()
+                    fail_next_skill = True
+                    await ov.ensure_remote_bootstrap()
+                    assert ov._bootstrapped_remote is False, "Expected retry when skill sync fails"
+
+                    # Retry bootstrap cleanly -> uploads 4 seed docs & syncs 4 shared skills to viking://agent/skills
+                    seen_requests.clear()
+                    doc_counts_before = {k["id"]: len(k.get("documents", [])) for k in st2.list_kbs()}
+                    await ov.ensure_remote_bootstrap()
+                    assert ov._bootstrapped_remote is True
+                    doc_counts_after = {k["id"]: len(k.get("documents", [])) for k in st2.list_kbs()}
+                    assert doc_counts_after == doc_counts_before, "Bootstrap must not duplicate kv_state doc metadata"
+
+                    boot_uploads = [
+                        json.loads(r[3].decode("utf-8"))["to"]
+                        for r in seen_requests
+                        if r[1] == "/api/v1/resources"
+                    ]
+                    assert boot_uploads == [
+                        "viking://resources/kb-soc-runbooks/powershell-c2-triage-sop.md",
+                        "viking://resources/kb-soc-runbooks/lateral-movement-ioc-baseline.pdf",
+                        "viking://resources/kb-sec-products/waf-crs-942100-tuning.md",
+                        "viking://resources/kb-biz-compliance/api-security-review-baseline-2026.md",
+                    ], boot_uploads
+                    pdf_cache = st2.openviking_dir / "resources" / "kb-soc-runbooks" / "doc-102_lateral-movement-ioc-baseline.pdf"
+                    assert pdf_cache.exists() and pdf_cache.read_bytes().startswith(b"%PDF-1.4")
+
+                    skill_reqs = [r for r in seen_requests if r[1] == "/api/v1/skills"]
+                    assert len(skill_reqs) == 4, skill_reqs
+                    for sreq in skill_reqs:
+                        spayload = json.loads(sreq[3].decode("utf-8"))
+                        assert spayload.get("target_uri") == "viking://agent/skills", spayload
+                        assert spayload.get("wait") is True, spayload
+                        assert sreq[2].get("x-openviking-role") == "admin", sreq[2]
+                        assert sreq[2].get("x-api-key") == "vrf-ov-root-key", sreq[2]
+
+                # 5. api_key mode omits ignored X-OpenViking-User/Account headers and uses X-API-Key
                 key_settings = replace(remote_settings, openviking_auth_mode="api_key")
                 with patch.object(ov_client_mod, "bridge_settings", key_settings):
                     ak_hdrs = ov._headers("incident-triage")
                     assert ak_hdrs == {"X-API-Key": "vrf-ov-root-key"}, ak_hdrs
             finally:
                 await ov.close()
-    return "verified trusted-mode per-Profile isolation (no admin key on profile ops), L0/L1/L2 scope, 2-step upload, & 404 session create"
+    return "verified trusted-mode gateway key + Profile isolation, OPENVIKING_KEY_FILE, viking://agent/skills target_uri, & Option A seed KB bootstrap"
 
 
 async def b8_session_mcp_and_history_boundaries() -> str:
@@ -598,7 +679,7 @@ async def b8_session_mcp_and_history_boundaries() -> str:
                 assert [s["name"] for s in safe_servers] == ["openviking_kb"], safe_servers
                 ov_env = {e["name"]: e["value"] for e in safe_servers[0]["env"]}
                 assert ov_env.get("OPENVIKING_AUTH_MODE") == "trusted", ov_env
-                assert "OPENVIKING_API_KEY" not in ov_env, "Admin OPENVIKING_API_KEY must not leak into ACP MCP env in trusted mode"
+                assert ov_env.get("OPENVIKING_API_KEY") == "vrf-ov-root-secret", ov_env
 
                 # With reachability check bypassed, HttpMcpServer wire schema + Bearer header are emitted
                 full_servers = _build_session_mcp_servers("incident-triage", check_reachable=False)
@@ -1040,6 +1121,7 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             db_path=tmp_root / "bridge.db",
             openviking_auth_mode="trusted",
             openviking_api_key="vrf-ov-root-do-not-leak",
+            openviking_key_file=str(tmp_root / "ov-gateway.key"),
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
@@ -1096,28 +1178,39 @@ async def b15_swarm_profile_cli_mcp_and_single_dispatcher() -> str:
             assert "- terminal" in cli_exec_part and "- code_execution" in cli_exec_part, cli_exec_part
             assert "mcp-openviking_kb" in cli_exec_part, cli_exec_part
 
-            # 3. mcp_servers contains openviking_kb & external HTTP MCP with ${VAR} (never plaintext secret or admin OV key)
+            # 3. mcp_servers contains openviking_kb (OPENVIKING_KEY_FILE, never root key in .env or plaintext config) & external HTTP MCP with ${VAR}
             assert "mcp_servers:" in raw_yaml and "openviking_kb:" in raw_yaml, raw_yaml
             assert 'OPENVIKING_AUTH_MODE: "trusted"' in raw_yaml, raw_yaml
+            assert f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}' in raw_yaml, raw_yaml
             assert "OPENVIKING_API_KEY" not in raw_yaml, raw_yaml
-            assert "vrf-ov-root-do-not-leak" not in env_path.read_text(encoding="utf-8"), "Admin OV key leaked into profile .env!"
+            assert "vrf-ov-root-do-not-leak" not in raw_yaml, raw_yaml
+            assert "vrf-ov-root-do-not-leak" not in env_path.read_text(encoding="utf-8"), "Root OV key leaked into profile .env!"
+            from bridge.config import sync_openviking_key_file
+            key_path = sync_openviking_key_file(tmp_settings)
+            assert key_path is not None and key_path.exists()
+            assert key_path.read_text(encoding="utf-8") == "vrf-ov-root-do-not-leak"
+            assert (key_path.stat().st_mode & 0o777) == 0o600
             assert f"  {mcp_id}:" in raw_yaml, raw_yaml
             assert secret_val not in raw_yaml, "Plaintext MCP secret leaked into config.yaml!"
             assert f"${{{env_key}}}" in raw_yaml, raw_yaml
             assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
 
-            # 4. Pre-existing volume upgrade: stale OPENVIKING_API_KEY in .env/config.yaml is scrubbed on startup migration
+            # 4. Pre-existing volume upgrade: stale OPENVIKING_API_KEY / stale OPENVIKING_KEY_FILE is migrated on startup
             st.write_profile_env_secret("incident-triage", {"OPENVIKING_API_KEY": "vrf-stale-admin-key"})
             cfg_path.write_text(
-                raw_yaml.replace('OPENVIKING_AUTH_MODE: "trusted"', 'OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"'),
+                raw_yaml.replace(
+                    f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}',
+                    'OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"',
+                ),
                 encoding="utf-8",
             )
             st._ensure_eager_mcp_config()
             migrated_yaml = cfg_path.read_text(encoding="utf-8")
             assert 'OPENVIKING_AUTH_MODE: "trusted"' in migrated_yaml and "OPENVIKING_API_KEY" not in migrated_yaml
+            assert f'OPENVIKING_KEY_FILE: {json.dumps(tmp_settings.openviking_key_file)}' in migrated_yaml
             assert "OPENVIKING_API_KEY=" not in env_path.read_text(encoding="utf-8")
             assert (env_path.stat().st_mode & 0o777) == 0o600, oct(env_path.stat().st_mode)
-    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets + mcp, trusted OV migration & no admin key leak, & ${VAR} 0600 secret"
+    return "verified kanban.dispatch_in_gateway=false, cli inherits profile toolsets + mcp, trusted OPENVIKING_KEY_FILE (0600) without profile .env leak, & ${VAR} 0600 secret"
 
 
 async def b16_swarm_synthesizer_schema_and_path_url_guards() -> str:

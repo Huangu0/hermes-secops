@@ -1,7 +1,9 @@
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,7 @@ class BridgeSettings:
     openviking_api_key: str
     openviking_account: str
     openviking_auth_mode: str = "trusted"
+    openviking_key_file: str = ""
     openviking_locked_version: str = "0.5.6.2"
     openviking_strict_remote: bool = False
     hermes_bin: str = ""
@@ -71,6 +74,12 @@ def load_bridge_settings() -> BridgeSettings:
     openviking_account = os.getenv("OPENVIKING_ACCOUNT", "default").strip() or "default"
     raw_ov_auth_mode = os.getenv("OPENVIKING_AUTH_MODE", "trusted").strip().lower()
     openviking_auth_mode = raw_ov_auth_mode if raw_ov_auth_mode in ("trusted", "api_key") else "trusted"
+    default_ov_key_file = str(
+        (Path(tempfile.gettempdir()) / f"hermes-ov-gateway-{port}.key").resolve()
+    )
+    openviking_key_file = (
+        os.getenv("OPENVIKING_KEY_FILE", default_ov_key_file).strip() or default_ov_key_file
+    )
     openviking_locked_version = (
         os.getenv("OPENVIKING_LOCKED_VERSION", "0.5.6.2").strip() or "0.5.6.2"
     )
@@ -106,6 +115,7 @@ def load_bridge_settings() -> BridgeSettings:
         openviking_api_key=openviking_api_key,
         openviking_account=openviking_account,
         openviking_auth_mode=openviking_auth_mode,
+        openviking_key_file=openviking_key_file,
         openviking_locked_version=openviking_locked_version,
         openviking_strict_remote=openviking_strict_remote,
         hermes_bin=hermes_bin,
@@ -115,3 +125,31 @@ def load_bridge_settings() -> BridgeSettings:
 
 
 bridge_settings = load_bridge_settings()
+
+
+def sync_openviking_key_file(settings: Optional[BridgeSettings] = None) -> Optional[Path]:
+    """Persist OPENVIKING_API_KEY to a 0600 temp file outside profile dirs for Swarm MCP children."""
+    cfg = settings or bridge_settings
+    if not cfg.openviking_key_file:
+        return None
+    key_path = Path(cfg.openviking_key_file)
+    if cfg.openviking_auth_mode == "trusted" and cfg.openviking_api_key:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(cfg.openviking_api_key, encoding="utf-8")
+        os.chmod(key_path, 0o600)
+        return key_path
+    try:
+        key_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def cleanup_openviking_key_file(settings: Optional[BridgeSettings] = None) -> None:
+    cfg = settings or bridge_settings
+    if not cfg.openviking_key_file:
+        return
+    try:
+        Path(cfg.openviking_key_file).unlink(missing_ok=True)
+    except Exception:
+        pass

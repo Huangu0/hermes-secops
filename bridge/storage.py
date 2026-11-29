@@ -407,10 +407,12 @@ class BridgeStorage:
                     f"      OPENVIKING_STRICT_REMOTE: {json.dumps('true' if bridge_settings.openviking_strict_remote else 'false')}",
                 ]
             )
-            if (
-                bridge_settings.openviking_auth_mode == "api_key"
-                and bridge_settings.openviking_api_key
-            ):
+            if bridge_settings.openviking_auth_mode == "trusted":
+                if bridge_settings.openviking_api_key and bridge_settings.openviking_key_file:
+                    mcp_yaml_lines.append(
+                        f"      OPENVIKING_KEY_FILE: {json.dumps(bridge_settings.openviking_key_file)}"
+                    )
+            elif bridge_settings.openviking_api_key:
                 env_secret_updates["OPENVIKING_API_KEY"] = bridge_settings.openviking_api_key
                 mcp_yaml_lines.append('      OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"')
 
@@ -580,11 +582,24 @@ class BridgeStorage:
             cfg_file = child / "config.yaml"
             if cfg_file.exists():
                 text = cfg_file.read_text(encoding="utf-8", errors="ignore")
+                expected_key_file_line = (
+                    f"OPENVIKING_KEY_FILE: {json.dumps(bridge_settings.openviking_key_file)}"
+                    if (
+                        bridge_settings.openviking_auth_mode == "trusted"
+                        and bridge_settings.openviking_api_key
+                        and bridge_settings.openviking_key_file
+                    )
+                    else ""
+                )
                 needs_ov_migration = "openviking_kb:" in text and (
                     f'OPENVIKING_AUTH_MODE: "{bridge_settings.openviking_auth_mode}"' not in text
                     or (
                         bridge_settings.openviking_auth_mode == "trusted"
-                        and "OPENVIKING_API_KEY" in text
+                        and (
+                            "OPENVIKING_API_KEY" in text
+                            or (bool(expected_key_file_line) and expected_key_file_line not in text)
+                            or (not expected_key_file_line and "OPENVIKING_KEY_FILE:" in text)
+                        )
                     )
                 )
                 if (

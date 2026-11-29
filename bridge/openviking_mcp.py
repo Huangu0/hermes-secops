@@ -57,16 +57,33 @@ def _auth_mode() -> str:
     return raw if raw in ("trusted", "api_key") else "trusted"
 
 
+def _openviking_api_key() -> str:
+    direct = os.getenv("OPENVIKING_API_KEY", "").strip()
+    if direct:
+        return direct
+    key_file = os.getenv("OPENVIKING_KEY_FILE", "").strip()
+    if key_file:
+        try:
+            p = Path(key_file)
+            if p.is_file():
+                return p.read_text(encoding="utf-8").strip()
+        except Exception:
+            return ""
+    return ""
+
+
 def _ov_headers() -> Dict[str, str]:
     headers: Dict[str, str] = {"Content-Type": "application/json"}
+    api_key = _openviking_api_key()
     if _auth_mode() == "api_key":
-        api_key = os.getenv("OPENVIKING_API_KEY", "").strip()
         if api_key:
             headers["X-API-Key"] = api_key
         return headers
     headers["X-OpenViking-Account"] = os.getenv("OPENVIKING_ACCOUNT", "default") or "default"
     headers["X-OpenViking-User"] = _profile_name()
     headers["X-OpenViking-Role"] = "user"
+    if api_key:
+        headers["X-API-Key"] = api_key
     return headers
 
 

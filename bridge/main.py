@@ -29,7 +29,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
-from bridge.config import bridge_settings
+from bridge.config import (
+    bridge_settings,
+    cleanup_openviking_key_file,
+    sync_openviking_key_file,
+)
 from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
 from bridge.storage import storage, validate_slug
@@ -56,6 +60,7 @@ async def lifespan(_app: FastAPI):
         bridge_settings.acp_mode,
         bridge_settings.acp_command,
     )
+    sync_openviking_key_file()
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
     swarm_service.start_background_dispatcher()
@@ -65,6 +70,7 @@ async def lifespan(_app: FastAPI):
         await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
         await openviking_client.close()
+        cleanup_openviking_key_file()
 
 
 app = FastAPI(
@@ -115,10 +121,7 @@ def _build_session_mcp_servers(
                 "value": "true" if bridge_settings.openviking_strict_remote else "false",
             },
         ]
-        if (
-            bridge_settings.openviking_auth_mode == "api_key"
-            and bridge_settings.openviking_api_key
-        ):
+        if bridge_settings.openviking_api_key:
             mcp_env.append({"name": "OPENVIKING_API_KEY", "value": bridge_settings.openviking_api_key})
         servers.append(
             {
