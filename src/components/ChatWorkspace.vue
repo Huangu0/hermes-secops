@@ -64,6 +64,7 @@ const wsState = ref<'connecting' | 'open' | 'reconnecting' | 'closed'>('closed')
 const runtimeNotice = ref<string | null>(null);
 const wsErrorBanner = ref<{ code: string; message: string } | null>(null);
 const isStreaming = ref(false);
+const syncingHistory = ref(false);
 
 const expandedTools = ref<Record<string, boolean>>({});
 const fullToolOutputs = ref<Record<string, string>>({});
@@ -233,12 +234,34 @@ function disconnectWs() {
     wsClient = null;
   }
   wasWsDisconnected = false;
+  syncingHistory.value = false;
   wsState.value = 'closed';
   isStreaming.value = false;
   runtimeNotice.value = null;
 }
 
-function handleWsEvent(event: WsDownstreamEvent) {
+function mergeHistoryMessages(
+  existing: MessageItem[],
+  incoming: MessageItem[],
+  incomingLastSeq: number
+): MessageItem[] {
+  const byId = new Map<string, MessageItem>();
+  for (const item of incoming) {
+    byId.set(item.id, item);
+  }
+  for (const item of existing) {
+    if (byId.has(item.id)) continue;
+    const isOptimistic = item.id.startsWith('local-');
+    if (isOptimistic && item.seq <= incomingLastSeq) continue;
+    if (item.seq > incomingLastSeq) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function handleWsEvent(event: WsDownstreamEvent, convId: string) {
+  if (activeConvId.value !== convId) return;
   if (event.type === 'pong') return;
   if (typeof event.seq === 'number' && event.seq > 0) {
     if (event.seq <= lastKnownSeq) return;
@@ -273,7 +296,7 @@ function handleWsEvent(event: WsDownstreamEvent) {
         ...messages.value,
         {
           id: event.message_id,
-          conversation_id: activeConvId.value,
+          conversation_id: convId,
           seq: event.seq,
           role: 'assistant',
           event_type: 'tool_call',
@@ -294,7 +317,7 @@ function handleWsEvent(event: WsDownstreamEvent) {
     const idx = messages.value.findIndex((m) => m.id === event.message_id);
     const updated: MessageItem = {
       id: event.message_id,
-      conversation_id: activeConvId.value,
+      conversation_id: convId,
       seq: event.seq,
       role: 'assistant',
       event_type: 'tool_call',
@@ -327,7 +350,7 @@ function handleWsEvent(event: WsDownstreamEvent) {
         ...messages.value,
         {
           id: event.message_id,
-          conversation_id: activeConvId.value,
+          conversation_id: convId,
           seq: event.seq,
           role: 'assistant',
           event_type: 'text',
@@ -355,6 +378,7 @@ async function handleWsStateChange(
   wsState.value = st;
   if (st === 'reconnecting') {
     wasWsDisconnected = true;
+    syncingHistory.value = false;
     isStreaming.value = false;
     runtimeNotice.value = '连接已断开，正在尝试重连...';
     return;
@@ -362,18 +386,28 @@ async function handleWsStateChange(
   if (st === 'open' && wasWsDisconnected) {
     wasWsDisconnected = false;
     isStreaming.value = false;
+    syncingHistory.value = true;
+    runtimeNotice.value = '连接已恢复，正在同步历史消息...';
     try {
       const res = await platformApi.getMessages(convId, 0);
       if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-      messages.value = res.items;
-      lastKnownSeq = res.last_seq;
-      wsClient?.updateLastSeq(res.last_seq);
+      messages.value = mergeHistoryMessages(
+        messages.value,
+        res.items,
+        res.last_seq
+      );
+      lastKnownSeq = Math.max(lastKnownSeq, res.last_seq);
+      wsClient?.updateLastSeq(lastKnownSeq);
       scrollToBottom();
       runtimeNotice.value =
         '连接已恢复并同步已保存的历史消息；若上一轮未完成，请手动重新发送。';
     } catch {
       if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
       runtimeNotice.value = '连接已恢复，请点击右下角「重新同步历史」刷新消息。';
+    } finally {
+      if (reqSeq === openRequestSeq && activeConvId.value === convId) {
+        syncingHistory.value = false;
+      }
     }
   }
 }
@@ -399,7 +433,7 @@ async function openConversation(convId: string) {
     wsClient = new ConversationWsClient(convId, lastKnownSeq, {
       onEvent: (ev) => {
         if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-        handleWsEvent(ev);
+        handleWsEvent(ev, convId);
       },
       onConnectionState: (st) => {
         handleWsStateChange(st, convId, reqSeq);
@@ -493,6 +527,10 @@ function handleSend(val?: string) {
     handleCreateConversation().then(() => {
       setTimeout(() => handleSend(text), 250);
     });
+    return;
+  }
+  if (syncingHistory.value || loadingMessages.value) {
+    emit('toast', '正在同步历史消息，请稍候发送...', 'warn');
     return;
   }
   if (!wsClient || wsState.value !== 'open') {
@@ -898,6 +936,7 @@ onUnmounted(() => {
             mode="multiple"
             :auto-size="{ minRows: 2, maxRows: 5 }"
             :loading="isStreaming"
+            :disabled="syncingHistory || loadingMessages"
             placeholder="输入安全告警、资产主机或运维咨询问题，按 Enter 发送（通过平台 WS 1:1 透传至 ACP 进程）..."
             @submit="handleSend"
           >
@@ -909,11 +948,13 @@ onUnmounted(() => {
                   <Clock class="w-3 h-3" />
                   <span>
                     WS 通道：{{
-                      wsState === 'open'
-                        ? '已连接（seq 游标防丢帧）'
-                        : wsState === 'reconnecting'
-                          ? '断线重连中...'
-                          : '准备中'
+                      syncingHistory
+                        ? '正在同步历史消息...'
+                        : wsState === 'open'
+                          ? '已连接（seq 游标防丢帧）'
+                          : wsState === 'reconnecting'
+                            ? '断线重连中...'
+                            : '准备中'
                     }}
                   </span>
                 </div>

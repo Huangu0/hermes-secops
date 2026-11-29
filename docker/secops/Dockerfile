@@ -10,8 +10,8 @@ WORKDIR /build
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
-COPY index.html tsconfig.json vite.config.ts server.ts ./
-COPY public ./public
+COPY index.html tsconfig.json vite.config.ts server.ts firebase-applet-config.json ./
+COPY docs/security-ops-agent-integration-plan-v1.2.md ./docs/security-ops-agent-integration-plan-v1.2.md
 COPY src ./src
 
 RUN bun run build && \

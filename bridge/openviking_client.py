@@ -250,7 +250,7 @@ class OpenVikingClient:
                     headers=self._headers(),
                     json={
                         "temp_file_id": temp_file_id,
-                        "target": target_uri,
+                        "to": target_uri,
                         "reason": f"Upload {safe_name} to {kb_id}",
                         "wait": True,
                     },
@@ -274,8 +274,41 @@ class OpenVikingClient:
             try:
                 res_data = res.json()
             except ValueError:
-                res_data = {}
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    "OpenViking 文档导入返回非 JSON 响应，导入已中止",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
+            if not isinstance(res_data, dict):
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    "OpenViking 文档导入返回格式异常，导入已中止",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
             res_obj = res_data.get("result") if isinstance(res_data.get("result"), dict) else {}
+            raw_status = str(
+                res_obj.get("status") or res_data.get("status") or ""
+            ).strip().lower()
+            raw_errors = res_obj.get("errors") or res_data.get("errors")
+            if raw_status in ("error", "failed", "failure") or (
+                isinstance(raw_errors, list) and len(raw_errors) > 0
+            ):
+                err_msg = (
+                    str(raw_errors[0])
+                    if isinstance(raw_errors, list) and raw_errors
+                    else str(res_data.get("error") or res_obj.get("error") or raw_status)
+                )
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 文档导入失败：{err_msg[:200]}",
+                    {"kb_id": kb_id, "filename": safe_name},
+                )
+
             remote_uri = str(
                 res_obj.get("root_uri")
                 or res_obj.get("uri")
@@ -283,13 +316,20 @@ class OpenVikingClient:
                 or res_data.get("uri")
                 or target_uri
             ).strip()
+            doc_status = (
+                "indexing"
+                if raw_status in ("pending", "processing", "indexing", "queued")
+                else "indexed"
+            )
+        else:
+            doc_status = "indexed"
 
         return storage.add_kb_document(
             kb_id,
             safe_name,
             raw_bytes,
             viking_uri=remote_uri,
-            status="indexed",
+            status=doc_status,
         )
 
     async def delete_document(self, kb_id: str, doc_id: str) -> None:
@@ -415,7 +455,7 @@ class OpenVikingClient:
                 matched_tokens = sum(1 for tok in tokens if tok in hay)
                 score = 0.72 + min(0.25, matched_tokens * 0.08) if tokens else 0.75
                 abstract = _build_l0_abstract(doc["filename"], text)
-                uri = f"viking://resources/{kb['id']}/{doc['filename']}"
+                uri = doc.get("viking_uri") or f"viking://resources/{kb['id']}/{doc['filename']}"
                 hits.append(
                     {
                         "kb_id": kb["id"],

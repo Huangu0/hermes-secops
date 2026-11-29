@@ -19,5 +19,6 @@ third_party/
 __pycache__/
 *.pyc
 tests/
-docs/
+docs/*
+!docs/security-ops-agent-integration-plan-v1.2.md
 .verification/

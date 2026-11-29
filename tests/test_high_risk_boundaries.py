@@ -432,7 +432,7 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     h = await ov.health()
                     assert h["mode"] == "remote" and h["status"] == "connected", h
 
-                    # 2-step upload_document -> temp_upload (temp_file_id) then /api/v1/resources (target, no path)
+                    # 2-step upload_document -> temp_upload (temp_file_id) then /api/v1/resources (to, no target/path)
                     uploaded_doc = await ov.upload_document("kb-soc-runbooks", "vrf-doc.md", b"# Test KB Doc\nBody")
                     assert uploaded_doc["status"] == "indexed"
                     assert uploaded_doc["viking_uri"] == "viking://resources/kb-soc-runbooks/vrf-doc.md", uploaded_doc
@@ -440,8 +440,8 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                     assert len(res_reqs) == 1, res_reqs
                     res_payload = json.loads(res_reqs[0][3].decode("utf-8"))
                     assert res_payload["temp_file_id"] == "tmp-vrf-001", res_payload
-                    assert "path" not in res_payload, res_payload
-                    assert res_payload["target"] == "viking://resources/kb-soc-runbooks/vrf-doc.md", res_payload
+                    assert "path" not in res_payload and "target" not in res_payload, res_payload
+                    assert res_payload["to"] == "viking://resources/kb-soc-runbooks/vrf-doc.md", res_payload
 
                     # Upstream upload failure must propagate 502 EXECUTION_FAILED and NOT save indexed doc
                     fail_next_upload = True
@@ -722,6 +722,13 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert "--python 3.14" in secops_df
     assert 'HERMES_LOCKED_VERSION="0.23.1"' in secops_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in secops_df
+    assert "COPY public ./public" not in secops_df
+    assert "firebase-applet-config.json" in secops_df
+    assert "docs/security-ops-agent-integration-plan-v1.2.md" in secops_df
+
+    dockerignore_text = (root / ".dockerignore").read_text(encoding="utf-8")
+    assert "!docs/security-ops-agent-integration-plan-v1.2.md" in dockerignore_text
+    assert "\ndocs/\n" not in f"\n{dockerignore_text}\n"
 
     rt_df = (root / "docker" / "agent-runtime" / "Dockerfile").read_text(encoding="utf-8")
     assert "FROM python:3.14-slim" in rt_df
