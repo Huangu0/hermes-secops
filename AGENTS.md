@@ -15,19 +15,19 @@
   - `1933`：`openviking`（独立 OpenViking 服务容器；容器部署时仅内网 `expose`，启用 `trusted` 模式按 Profile 透传身份头，不对宿主机暴露）
   - `18999`：`bridge/fake_openai_server.py`（仅开发/测试用的零成本本地 Mock OpenAI LLM）
 - **三容器拓扑与双平台一致性**：
-  - 容器命名固定为 **`secops`**（平台前后端）、**`agent-runtime`**（桥接层 + 精简 `hermes-agent`）、**`openviking`**（OpenViking 独立容器）。
+  - 容器命名固定为 **`secops`**（平台前后端）、**`agent-runtime`**（桥接层 + 官方 `hermes-agent:v0.23.1` 完整运行时）、**`openviking`**（OpenViking 独立容器）。
   - `docker-compose.arm64.yml`（ARM64 开发环境）与 `docker-compose.amd64.yml`（AMD64 环境）**必须严格保持同步，仅允许 `platform` 与 `build.platforms` 存在差异**；修改任一文件后必须用 `diff -u` 确认无额外漂移。
 
 ---
 
 ## 2. 运行时与依赖红线（不可违背）
 
-1. **禁止将 `hermes-agent` 放入工作区**：
-   - 本地开发始终安装在 `/tmp/hermes-slim` 与 `/tmp/hermes-venv`（通过 `scripts/fetch_slim_hermes.sh`）；
-   - 容器构建始终安装在 `/opt/hermes-slim` 与 `/opt/hermes-venv`。
+1. **禁止将 `hermes-agent` 放入工作区（本地 dev 精简，容器 prod/beta 采用官方镜像）**：
+   - 本地无容器开发（如 AI Studio 预览环境）始终安装在 `/tmp/hermes-slim` 与 `/tmp/hermes-venv`（通过 `scripts/fetch_slim_hermes.sh`）；
+   - 容器构建（`docker/agent-runtime/Dockerfile`）直接基于官方镜像 `${HERMES_IMAGE}`（默认 `nousresearch/hermes-agent:v0.23.1`），卸载官方 `s6` tini-shim 并恢复真实 Debian `tini`，Bridge 独立安装于 `/opt/bridge-venv`。
 2. **Hermes CLI 参数与环境隔离**：
-   - 启动参数顺序固定为 **`hermes --yolo acp`**（禁止写成 `hermes acp --yolo`）。
-   - 从 Python 3.14 桥接层（`.venv` / `/opt/bridge-venv`）拉起 Python 3.14 `hermes` 子进程（`/tmp/hermes-venv` / `/opt/hermes-venv`）时，必须剥离外层 `PYTHONPATH`，并显式注入 `HERMES_HOME=<profile_dir>` 与 `HERMES_YOLO_MODE=1`。
+   - 启动参数顺序固定为 **`hermes --yolo acp`**（禁止写成 `hermes acp --yolo`）；容器内须直接调用密封 venv 二进制 **`/opt/hermes/.venv/bin/hermes --yolo acp`**，绕过 `/opt/hermes/bin/hermes` 降权垫片。
+   - 从桥接层（`.venv` / `/opt/bridge-venv`）拉起 `hermes` 子进程（`/tmp/hermes-venv` / `/opt/hermes/.venv`）时，必须剥离外层 `PYTHONPATH` 与服务凭据，并显式注入 `HERMES_HOME=<profile_dir>` 与 `HERMES_YOLO_MODE=1`。
 3. **`.pydeps` 零软链接**：
    - 本地 `.pydeps/` 目录必须保持 `0` 软链接，且不进入 Docker 构建上下文（已在 `.dockerignore` 排除）。
 4. **SQLite 与默认基线数据保护**：

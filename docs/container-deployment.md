@@ -9,7 +9,7 @@
 | 容器名 (`container_name`) | 组成内容 | 构建方式 / 镜像 | 端口 | 持久化卷 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`secops`** | 平台前端（Vue 3.5 + Express）+ 平台后端（FastAPI `127.0.0.1:18080`） | `docker/secops/Dockerfile` | `3000`（对外暴露） | 无状态 |
-| **`agent-runtime`** | 独立桥接层（`bridge/`）+ 精简 `hermes-agent`（`--yolo acp`） | `docker/agent-runtime/Dockerfile` | `19000`（仅容器内网） | `agent-runtime-data:/data/bridge` |
+| **`agent-runtime`** | 独立桥接层（`bridge/`）+ 官方 `hermes-agent:v0.23.1` 完整运行时（`--yolo acp`） | `docker/agent-runtime/Dockerfile` | `19000`（仅容器内网） | `agent-runtime-data:/data/bridge` |
 | **`openviking`** | 独立 OpenViking 服务（知识库 / 长期记忆 / 共享技能） | `${OPENVIKING_IMAGE}` | `1933`（仅容器内网 `expose`） | `openviking-data:/app/.openviking` |
 
 调用链路与安全隔离：
@@ -54,8 +54,8 @@ cp .env.docker.example .env.docker
 | `ALERT_API_URL` | 空 | 平台真实告警查询接口模板（如 `http://soc-api.internal/api/alerts/{source_id}`），`platform` 模式未配置或上游无权/不存在将返回明确错误 |
 | `ALERT_API_TOKEN` | 空 | 访问 `ALERT_API_URL` 的可选服务端 Bearer 凭据 |
 | `MAX_UPLOAD_MB` | `50` | 知识库文档流式上传上限（MB） |
-| `HERMES_GIT_REF` | `v0.23.1` | 镜像构建与 `fetch_slim_hermes.sh` 锁定的 Hermes 版本标签 |
-| `ACP_COMMAND` | `/opt/hermes-venv/bin/hermes --yolo acp` | 容器内预装的精简 Hermes ACP 启动命令（参数顺序固定） |
+| `HERMES_IMAGE` | `nousresearch/hermes-agent:v0.23.1` | `agent-runtime` 叠加构建所基于的官方 Hermes 完整基础镜像（内网部署可替换为私有镜像源同版本 tag） |
+| `ACP_COMMAND` | `/opt/hermes/.venv/bin/hermes --yolo acp` | 容器内直接调用官方密封 venv 二进制的 ACP 启动命令（绕过 `/opt/hermes/bin/hermes` 降权垫片，保持 `0600` 凭据可读与 `--yolo acp` 参数顺序） |
 | `MAX_ACP_PROCESSES` | `6` | 最大并发 ACP 子进程数，超限自动 LRU 驱逐空闲 `on_demand` 或返回 `503 POOL_EXHAUSTED` |
 | `OPENAI_BASE_URL` | 空 | 上游 OpenAI 兼容模型网关地址；启动时自动同步到默认 Provider 与 Profile 配置 |
 | `OPENAI_API_KEY` | 空 | 上游模型网关凭据（只写写入 `0600` `.env`，严禁回显或入日志） |
@@ -129,11 +129,11 @@ make down
 版本锁定基线：
 - **Node.js**：`24.*`（见 `.nvmrc` 与 `package.json#engines.node`）
 - **Python**：`3.14`（本地建议使用 `.venv/bin/python`；`server.ts` / `Makefile` / `scripts/verify.py` 自动优先探测 `.venv`）
-- **Hermes**：`0.23.1`（`HERMES_GIT_REF=v0.23.1`、`HERMES_LOCKED_VERSION=0.23.1`）
+- **Hermes**：`0.23.1`（容器部署直接基于官方 `nousresearch/hermes-agent:v0.23.1` 镜像；本地 AI Studio 无容器开发使用 `HERMES_GIT_REF=v0.23.1` 精简脚本以节省沙箱空间）
 - **OpenViking**：`0.5.6.2`（`OPENVIKING_IMAGE=...:v0.5.6.2`、`OPENVIKING_LOCKED_VERSION=0.5.6.2`）
 
 ```bash
-# 1. 在 /tmp 构建精简版 hermes-agent（Python 3.14 + uv，约 55MB，不污染仓库）
+# 1. 本地 dev：在 /tmp 构建精简版 hermes-agent（不污染工作区；beta/prod 容器构建无需此步骤）
 bash scripts/fetch_slim_hermes.sh
 
 # 2. 准备本地 Python 3.14 虚拟环境（如使用 uv）

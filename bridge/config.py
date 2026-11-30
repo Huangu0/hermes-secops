@@ -41,7 +41,11 @@ def _resolve_hermes_bin(raw_acp_cmd: str) -> str:
         first_token = raw_acp_cmd.split()[0]
         if "hermes" in Path(first_token).name:
             return first_token
-    for candidate in ("/tmp/hermes-venv/bin/hermes", "/opt/hermes-venv/bin/hermes"):
+    for candidate in (
+        "/tmp/hermes-venv/bin/hermes",
+        "/opt/hermes/.venv/bin/hermes",
+        "/opt/hermes-venv/bin/hermes",
+    ):
         if Path(candidate).exists():
             return candidate
     return "hermes"
@@ -184,6 +188,7 @@ _HERMES_SUBPROCESS_ENV_ALLOWLIST = (
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_RUNTIME_DIR",
+    "HERMES_WRITE_SAFE_ROOT",
 )
 
 

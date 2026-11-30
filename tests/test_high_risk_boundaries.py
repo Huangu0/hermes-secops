@@ -927,14 +927,20 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert "\ndocs/\n" not in f"\n{dockerignore_text}\n"
 
     rt_df = (root / "docker" / "agent-runtime" / "Dockerfile").read_text(encoding="utf-8")
-    assert "FROM python:3.14-slim" in rt_df
-    assert "HERMES_GIT_REF=v0.23.1" in rt_df
+    assert "ARG HERMES_IMAGE=nousresearch/hermes-agent:v0.23.1" in rt_df
+    assert "FROM ${HERMES_IMAGE}" in rt_df
+    assert "rm -f /usr/bin/tini" in rt_df
+    assert "/opt/hermes/.venv/bin/hermes acp --check" in rt_df
+    assert 'ACP_COMMAND="/opt/hermes/.venv/bin/hermes --yolo acp"' in rt_df
+    assert 'HERMES_WRITE_SAFE_ROOT="/data/bridge"' in rt_df
+    assert "fetch_slim_hermes.sh" not in rt_df
     assert 'HERMES_LOCKED_VERSION="0.23.1"' in rt_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in rt_df
 
     for compose_text in ("\n".join(amd64_lines), "\n".join(arm64_lines)):
         assert "openviking:v0.5.6.2" in compose_text
-        assert 'HERMES_GIT_REF: "${HERMES_GIT_REF:-v0.23.1}"' in compose_text
+        assert 'HERMES_IMAGE: "${HERMES_IMAGE:-nousresearch/hermes-agent:v0.23.1}"' in compose_text
+        assert 'ACP_COMMAND: "${ACP_COMMAND:-/opt/hermes/.venv/bin/hermes --yolo acp}"' in compose_text
         assert 'HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"' in compose_text
         assert 'OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"' in compose_text
         assert 'OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"' in compose_text
@@ -960,6 +966,8 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     env_docker_ex = (root / ".env.docker.example").read_text(encoding="utf-8")
     assert 'HERMES_LOCKED_VERSION="0.23.1"' in env_ex and 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in env_ex
     assert 'OPENVIKING_AUTH_MODE="trusted"' in env_ex
+    assert "HERMES_IMAGE=nousresearch/hermes-agent:v0.23.1" in env_docker_ex
+    assert "ACP_COMMAND=/opt/hermes/.venv/bin/hermes --yolo acp" in env_docker_ex
     assert "HERMES_LOCKED_VERSION=0.23.1" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
     assert "OPENVIKING_AUTH_MODE=trusted" in env_docker_ex and "OPENVIKING_PORT=" not in env_docker_ex
     assert "OPENVIKING_CONFIG_FILE=/app/.openviking/ov.conf" in env_docker_ex

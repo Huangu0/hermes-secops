@@ -31,7 +31,7 @@ services:
       context: .
       dockerfile: docker/agent-runtime/Dockerfile
       args:
-        HERMES_GIT_REF: "${HERMES_GIT_REF:-v0.23.1}"
+        HERMES_IMAGE: "${HERMES_IMAGE:-nousresearch/hermes-agent:v0.23.1}"
       platforms:
         - linux/amd64
     platform: linux/amd64
@@ -46,7 +46,7 @@ services:
       BRIDGE_PORT: "19000"
       BRIDGE_DATA_DIR: "/data/bridge"
       BRIDGE_SERVICE_TOKEN: "${BRIDGE_SERVICE_TOKEN:-dev-bridge-token}"
-      ACP_COMMAND: "${ACP_COMMAND:-/opt/hermes-venv/bin/hermes --yolo acp}"
+      ACP_COMMAND: "${ACP_COMMAND:-/opt/hermes/.venv/bin/hermes --yolo acp}"
       HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"
       OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"
       MAX_ACP_PROCESSES: "${MAX_ACP_PROCESSES:-6}"
