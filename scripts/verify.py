@@ -112,6 +112,7 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
         "swarms",
         [
             "backend/main.py",
+            "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/swarm_service.py",
             "bridge/storage.py",
@@ -475,6 +476,7 @@ def cmd_cleanup() -> int:
         "conversations": 0,
         "tasks": 0,
         "swarms": 0,
+        "swarm_templates": 0,
         "shared_skills": 0,
         "kbs": 0,
         "kb_docs": 0,
@@ -541,6 +543,28 @@ def cmd_cleanup() -> int:
                     placeholders = ",".join("?" for _ in swarm_ids)
                     cur.execute(f"DELETE FROM swarm_index WHERE id IN ({placeholders})", swarm_ids)
                     removed["swarms"] = max(removed["swarms"], len(swarm_ids))
+
+            # Scrub any vrf- custom swarm templates from kv_state swarm_templates JSON
+            tpl_row = cur.execute("SELECT value FROM kv_state WHERE key = 'swarm_templates'").fetchone()
+            if tpl_row:
+                try:
+                    tpls = json.loads(tpl_row[0])
+                    if isinstance(tpls, list):
+                        kept_tpls = [
+                            t
+                            for t in tpls
+                            if isinstance(t, dict)
+                            and not str(t.get("id", "")).startswith("vrf-")
+                            and not str(t.get("name", "")).startswith("vrf-")
+                        ]
+                        if len(kept_tpls) != len(tpls):
+                            removed["swarm_templates"] += len(tpls) - len(kept_tpls)
+                            cur.execute(
+                                "UPDATE kv_state SET value = ? WHERE key = 'swarm_templates'",
+                                (json.dumps(kept_tpls, ensure_ascii=False),),
+                            )
+                except Exception:
+                    pass
 
             # Scrub any vrf- custom KBs & documents from kv_state knowledge_bases JSON (never delete the row!)
             row = cur.execute("SELECT value FROM kv_state WHERE key = 'knowledge_bases'").fetchone()

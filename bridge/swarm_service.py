@@ -675,6 +675,31 @@ class SwarmService:
 
     # ==================== Public Service Operations ====================
 
+    def list_templates(self) -> List[Dict[str, Any]]:
+        return storage.list_swarm_templates()
+
+    def get_template(self, template_id: str) -> Dict[str, Any]:
+        return storage.get_swarm_template(template_id)
+
+    def create_template(
+        self,
+        template_id_or_payload: Any,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if isinstance(template_id_or_payload, dict) and payload is None:
+            raw_payload = dict(template_id_or_payload)
+            tid = str(raw_payload.get("id") or "").strip()
+        else:
+            tid = str(template_id_or_payload or "").strip()
+            raw_payload = dict(payload or {})
+        return storage.save_swarm_template(tid, raw_payload, is_create=True)
+
+    def update_template(self, template_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return storage.save_swarm_template(template_id, payload, is_create=False)
+
+    def delete_template(self, template_id: str) -> bool:
+        return storage.delete_swarm_template(template_id)
+
     def get_prefill(
         self,
         *,
@@ -683,36 +708,64 @@ class SwarmService:
         source_url: Optional[str] = None,
         alert_context: Optional[Dict[str, str]] = None,
         parent_swarm_id: Optional[str] = None,
+        template_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        selected_tpl = (
+            storage.get_swarm_template(template_id)
+            if template_id
+            else storage.get_swarm_template("tpl-incident-triage")
+        )
+        raw_scope = selected_tpl.get("default_scope") or {}
         prefill: Dict[str, Any] = {
-            "template": DEFAULT_INCIDENT_TEMPLATE,
+            "template_id": selected_tpl["id"],
+            "template": selected_tpl,
             "title": "",
-            "goal": "",
-            "background": "",
+            "goal": selected_tpl.get("default_goal", "") if template_id else "",
+            "background": selected_tpl.get("default_background", "") if template_id else "",
             "source_type": source_type or "manual",
             "source_id": source_id or "",
             "source_url": source_url or "",
-            "related_objects": [],
+            "related_objects": list(raw_scope.get("targets") or []),
             "parent_swarm_ids": [],
-            "criteria": [dict(c) for c in DEFAULT_INCIDENT_TEMPLATE["default_criteria"]],
+            "criteria": [
+                dict(c)
+                for c in (
+                    selected_tpl.get("default_criteria")
+                    or DEFAULT_INCIDENT_TEMPLATE["default_criteria"]
+                )
+            ],
             "scope": {
-                "tenant": "default",
-                "targets": [],
-                "time_window": "近 24 小时",
-                "constraints_note": "",
+                "tenant": str(raw_scope.get("tenant") or "default"),
+                "targets": list(raw_scope.get("targets") or []),
+                "time_window": str(raw_scope.get("time_window") or "近 24 小时"),
+                "constraints_note": str(raw_scope.get("constraints_note") or "") if template_id else "",
             },
         }
 
         if source_type == "alert" and source_id:
             ctx = alert_context or {}
-            prefill["title"] = ctx.get("title") or f"事件协作研判 · {source_id}"
-            prefill["background"] = ctx.get("context_markdown") or f"关联告警编号：{source_id}"
-            prefill["goal"] = f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
-            # Extract likely objects (IP / host) from alert context
+            tpl_label = selected_tpl.get("name") or "事件协作研判"
+            prefill["title"] = ctx.get("title") or (
+                f"{tpl_label} · {source_id}" if template_id else f"事件协作研判 · {source_id}"
+            )
+            alert_bg = ctx.get("context_markdown") or f"关联告警编号：{source_id}"
+            tpl_bg = selected_tpl.get("default_background", "").strip() if template_id else ""
+            prefill["background"] = (
+                f"{alert_bg}\n\n{tpl_bg}" if (tpl_bg and tpl_bg not in alert_bg) else alert_bg
+            )
+            prefill["goal"] = (
+                f"【{selected_tpl['name']}】针对告警 {source_id}：{selected_tpl['default_goal']}"
+                if (template_id and selected_tpl.get("default_goal"))
+                else f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
+            )
+            # Extract likely objects (IP / host) from alert context + template default targets
             objs: List[str] = [source_id]
-            for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", prefill["background"]):
-                if m not in objs and len(objs) < 6:
+            for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", alert_bg):
+                if m not in objs and len(objs) < 8:
                     objs.append(m)
+            for t_obj in raw_scope.get("targets") or []:
+                if t_obj and t_obj not in objs and len(objs) < 8:
+                    objs.append(t_obj)
             prefill["related_objects"] = objs
             prefill["scope"]["targets"] = objs
 

@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Clock,
   FileJson,
+  FileText,
   Link2,
   Loader2,
   MessageSquare,
@@ -29,11 +30,14 @@ import {
   Square,
   User,
   Wrench,
+  X,
 } from 'lucide-vue-next';
+import { platformApi } from '../api/endpoints';
 import { useChatSessionStore } from '../stores/chatSessionStore';
 import type {
   ConversationItem,
   PendingSwarmLaunch,
+  SwarmTemplateItem,
 } from '../types';
 import MessageContent from './MessageContent.vue';
 
@@ -71,6 +75,48 @@ const activeAgent = store.activeAgent;
 const sessionSearch = ref('');
 const inputValue = ref('');
 const bubbleListRef = ref<HTMLDivElement | null>(null);
+const swarmTemplates = ref<SwarmTemplateItem[]>([]);
+const showTopTemplateMenu = ref(false);
+const slashDismissed = ref(false);
+
+const isSlashCommandMode = computed(() => {
+  const trimmed = inputValue.value.trimStart();
+  return trimmed.startsWith('/') && !slashDismissed.value;
+});
+
+const parsedSlashInput = computed(() => {
+  const trimmed = inputValue.value.trimStart();
+  if (!trimmed.startsWith('/')) {
+    return { keyword: '', customGoal: '' };
+  }
+  const withoutSlash = trimmed.slice(1);
+  const firstSpace = withoutSlash.search(/\s/);
+  if (firstSpace === -1) {
+    return { keyword: withoutSlash.toLowerCase(), customGoal: '' };
+  }
+  return {
+    keyword: withoutSlash.slice(0, firstSpace).toLowerCase(),
+    customGoal: withoutSlash.slice(firstSpace + 1).trim(),
+  };
+});
+
+const slashFilteredTemplates = computed(() => {
+  const kw = parsedSlashInput.value.keyword;
+  if (!kw) return swarmTemplates.value;
+  return swarmTemplates.value.filter(
+    (t) =>
+      t.name.toLowerCase().includes(kw) ||
+      t.id.toLowerCase().includes(kw) ||
+      (t.category || '').toLowerCase().includes(kw) ||
+      (t.description || '').toLowerCase().includes(kw)
+  );
+});
+
+watch(inputValue, (val) => {
+  if (!val.trimStart().startsWith('/')) {
+    slashDismissed.value = false;
+  }
+});
 
 interface SecOpsHistoryItem extends HistoryItem {
   id: string;
@@ -189,9 +235,73 @@ async function handleArchiveActive() {
   await store.archiveActiveConversation();
 }
 
+async function loadSwarmTemplates() {
+  try {
+    const res = await platformApi.listSwarmTemplates();
+    swarmTemplates.value = res.items;
+  } catch {
+    swarmTemplates.value = [];
+  }
+}
+
+function buildConversationBackground(): string {
+  return messages.value
+    .filter((m) => m.event_type === 'text' && m.content)
+    .slice(-4)
+    .map((m) => `[${m.role}] ${(m.content || '').slice(0, 300)}`)
+    .join('\n');
+}
+
+function promoteConversationWithTemplate(
+  tpl?: SwarmTemplateItem | null,
+  customGoal?: string
+) {
+  showTopTemplateMenu.value = false;
+  const conv = activeConversation.value;
+  const baseTitle = conv?.title || '当前安全会话';
+  const launchTitle = tpl
+    ? `${tpl.name} · ${baseTitle}`
+    : `协作研判 · ${baseTitle}`;
+
+  if (inputValue.value.trimStart().startsWith('/')) {
+    inputValue.value = '';
+  }
+
+  emit('promote-swarm', {
+    action: 'create',
+    templateId: tpl?.id,
+    sourceType: conv?.source_type || 'manual',
+    sourceId: conv?.source_id || undefined,
+    title: launchTitle.slice(0, 100),
+    goal: (customGoal || '').trim() || undefined,
+    background: buildConversationBackground(),
+  });
+}
+
+function triggerSlashTemplatePicker() {
+  slashDismissed.value = false;
+  if (!inputValue.value.trimStart().startsWith('/')) {
+    const existing = inputValue.value.trim();
+    inputValue.value = existing ? `/ ${existing}` : '/';
+  }
+}
+
 async function handleSend(val?: string) {
   const text = (typeof val === 'string' ? val : inputValue.value).trim();
   if (!text) return;
+
+  // Intercept slash command when matching a collaboration task template
+  if (text.startsWith('/') && !slashDismissed.value) {
+    const matched = slashFilteredTemplates.value[0];
+    if (matched) {
+      promoteConversationWithTemplate(
+        matched,
+        parsedSlashInput.value.customGoal
+      );
+      return;
+    }
+  }
+
   const ok = await store.sendMessage(text);
   if (ok) {
     inputValue.value = '';
@@ -213,6 +323,7 @@ async function toggleToolFullOutput(msgId: string) {
 
 onMounted(async () => {
   store.acquireConnection();
+  loadSwarmTemplates();
   const initial = props.initialProfile;
   if (initial) {
     emit('consumed-initial-profile');
@@ -388,28 +499,73 @@ onUnmounted(() => {
             <span>YOLO 自动放行 · 全量审计</span>
           </button>
 
-          <button
-            v-if="activeConversation"
-            type="button"
-            class="h-7 px-2.5 rounded border border-slate-200 dark:border-[#323846] text-[12px] text-[#1476ff] dark:text-[#6ea8ff] hover:bg-[#1476ff]/8 inline-flex items-center gap-1"
-            title="以当前会话或告警为上下文发起多智能体协作任务"
-            @click="
-              emit('promote-swarm', {
-                action: 'create',
-                sourceType: activeConversation.source_type,
-                sourceId: activeConversation.source_id || undefined,
-                title: `协作研判 · ${activeConversation.title}`,
-                background: messages
-                  .filter((m) => m.event_type === 'text' && m.content)
-                  .slice(-4)
-                  .map((m) => `[${m.role}] ${(m.content || '').slice(0, 300)}`)
-                  .join('\n'),
-              })
-            "
-          >
-            <Network class="w-3.5 h-3.5" />
-            <span>转协作任务</span>
-          </button>
+          <div v-if="activeConversation" class="relative">
+            <button
+              type="button"
+              class="h-7 px-2.5 rounded border border-slate-200 dark:border-[#323846] text-[12px] text-[#1476ff] dark:text-[#6ea8ff] hover:bg-[#1476ff]/8 inline-flex items-center gap-1 whitespace-nowrap"
+              title="按协作任务模板将当前会话转为多智能体协同任务"
+              @click="showTopTemplateMenu = !showTopTemplateMenu"
+            >
+              <Network class="w-3.5 h-3.5" />
+              <span>转协作任务</span>
+              <ChevronDown class="w-3.5 h-3.5" />
+            </button>
+
+            <!-- Topbar Template Selector Popover -->
+            <div
+              v-if="showTopTemplateMenu"
+              class="absolute right-0 top-9 w-80 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-xl z-30 overflow-hidden"
+            >
+              <div
+                class="px-3 py-2 border-b border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] flex items-center justify-between"
+              >
+                <span class="text-[11.5px] font-medium text-slate-700 dark:text-slate-200">
+                  选择任务模板并带入当前对话上下文
+                </span>
+                <button
+                  type="button"
+                  class="text-slate-400 hover:text-slate-600"
+                  @click="showTopTemplateMenu = false"
+                >
+                  <X class="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div class="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-[#232836]">
+                <button
+                  v-for="tpl in swarmTemplates"
+                  :key="tpl.id"
+                  type="button"
+                  class="w-full text-left px-3.5 py-2.5 hover:bg-slate-50 dark:hover:bg-[#1e2330] transition-colors space-y-0.5"
+                  @click="promoteConversationWithTemplate(tpl)"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {{ tpl.name }}
+                    </span>
+                    <span class="text-[11px] text-slate-400 tabular-nums shrink-0">
+                      {{ tpl.category || tpl.label }} · {{ tpl.default_workers.length }} 节点
+                    </span>
+                  </div>
+                  <p class="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
+                    {{ tpl.description }}
+                  </p>
+                </button>
+              </div>
+
+              <div
+                class="px-3 py-2 border-t border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] flex items-center justify-between"
+              >
+                <button
+                  type="button"
+                  class="text-[11.5px] text-[#1476ff] hover:underline"
+                  @click="promoteConversationWithTemplate(null)"
+                >
+                  使用默认配置直接打开抽屉 →
+                </button>
+              </div>
+            </div>
+          </div>
 
           <button
             v-if="activeConversation"
@@ -592,32 +748,118 @@ onUnmounted(() => {
             </button>
           </div>
 
+          <!-- Floating "/" Slash Command Template Menu -->
+          <div
+            v-if="isSlashCommandMode"
+            class="mb-2 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-lg overflow-hidden"
+          >
+            <div
+              class="px-3.5 py-2 border-b border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] flex items-center justify-between gap-2 text-[11.5px]"
+            >
+              <div class="flex items-center gap-1.5 text-slate-700 dark:text-slate-200 font-medium">
+                <FileText class="w-3.5 h-3.5 text-[#1476ff]" />
+                <span>
+                  按模板发起多智能体协作任务（可输入 <code class="font-mono text-[#1476ff]">/关键词 一句话目标</code>，按 Enter 确认）
+                </span>
+              </div>
+              <button
+                type="button"
+                class="text-slate-400 hover:text-slate-600 text-[11px]"
+                @click="slashDismissed = true"
+              >
+                切回普通发送
+              </button>
+            </div>
+
+            <div
+              v-if="slashFilteredTemplates.length === 0"
+              class="px-4 py-3 text-[12px] text-slate-500"
+            >
+              未匹配到包含「{{ parsedSlashInput.keyword }}」的任务模板，可点击右侧「切回普通发送」或换个关键词。
+            </div>
+
+            <div
+              v-else
+              class="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#232836]"
+            >
+              <button
+                v-for="(tpl, idx) in slashFilteredTemplates"
+                :key="tpl.id"
+                type="button"
+                :class="[
+                  'w-full text-left px-3.5 py-2.5 transition-colors flex items-start justify-between gap-3',
+                  idx === 0
+                    ? 'bg-[#1476ff]/6 dark:bg-[#1476ff]/12'
+                    : 'hover:bg-slate-50 dark:hover:bg-[#1e2330]',
+                ]"
+                @click="
+                  promoteConversationWithTemplate(
+                    tpl,
+                    parsedSlashInput.customGoal
+                  )
+                "
+              >
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100">
+                      {{ tpl.name }}
+                    </span>
+                    <span class="text-[11px] font-mono text-slate-400">
+                      /{{ tpl.id }}
+                    </span>
+                  </div>
+                  <div class="text-[11.5px] text-slate-500 dark:text-slate-400 truncate">
+                    {{
+                      parsedSlashInput.customGoal
+                        ? `将带入自定义目标：${parsedSlashInput.customGoal}`
+                        : tpl.description
+                    }}
+                  </div>
+                </div>
+                <span class="text-[11px] text-slate-400 tabular-nums shrink-0 mt-0.5">
+                  {{ tpl.category || tpl.label }} · {{ tpl.default_workers.length }} Worker · {{ tpl.default_criteria.length }} 项标准
+                </span>
+              </button>
+            </div>
+          </div>
+
           <TrSender
             v-model="inputValue"
             mode="multiple"
             :auto-size="{ minRows: 2, maxRows: 5 }"
             :loading="isStreaming"
             :disabled="syncingHistory || loadingMessages"
-            placeholder="输入安全告警、资产主机或运维咨询问题，按 Enter 发送（通过平台 WS 1:1 透传至 ACP 进程）..."
+            placeholder="输入安全告警、资产主机或运维咨询问题（输入 / 可直接按任务模板发起多智能体协作任务）..."
             @submit="handleSend"
           >
             <template #footer>
               <div
                 class="flex items-center justify-between text-[11.5px] text-slate-400 pt-1"
               >
-                <div class="flex items-center gap-2">
-                  <Clock class="w-3 h-3" />
-                  <span>
-                    WS 通道：{{
-                      syncingHistory
-                        ? '正在同步历史消息...'
-                        : wsState === 'open'
-                          ? '已连接（seq 游标防丢帧）'
-                          : wsState === 'reconnecting'
-                            ? '断线重连中...'
-                            : '准备中'
-                    }}
-                  </span>
+                <div class="flex items-center gap-3">
+                  <div class="flex items-center gap-1.5">
+                    <Clock class="w-3 h-3" />
+                    <span>
+                      WS 通道：{{
+                        syncingHistory
+                          ? '正在同步历史消息...'
+                          : wsState === 'open'
+                            ? '已连接（seq 游标防丢帧）'
+                            : wsState === 'reconnecting'
+                              ? '断线重连中...'
+                              : '准备中'
+                      }}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 text-[#1476ff] dark:text-[#6ea8ff] hover:underline"
+                    title="在当前会话中按模板快速创建多智能体协作任务"
+                    @click="triggerSlashTemplatePicker"
+                  >
+                    <FileText class="w-3 h-3" />
+                    <span>/ 按模板创建协作任务</span>
+                  </button>
                 </div>
                 <button
                   v-if="activeConvId"

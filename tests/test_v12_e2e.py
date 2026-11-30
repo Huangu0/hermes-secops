@@ -1125,6 +1125,7 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/tasks",
         "/api/v1/swarms?view=active",
         "/api/v1/swarms?view=archived",
+        "/api/v1/swarms/templates",
         "/api/v1/swarms/prefill",
         "/api/v1/providers",
         "/api/v1/runtime/processes",
@@ -1520,7 +1521,210 @@ async def tc_j4_swarm_list_prefill_idempotency_and_guards(client: httpx.AsyncCli
     cm_arch = await client.post(f"/api/v1/swarms/{sid}/comments", json={"content": "归档后应拒绝补充"})
     assert cm_arch.status_code == 409, cm_arch.text
 
-    return f"Swarm {sid} idempotency/list/pagination/parent-prefill/{child_id} & 400/404/409/503 guards verified"
+    # 5. Swarm Templates CRUD + built-in protection + prefill by template_id
+    tpl_list_res = await client.get("/api/v1/swarms/templates")
+    assert tpl_list_res.status_code == 200, tpl_list_res.text
+    tpl_items = tpl_list_res.json()["items"]
+    assert len(tpl_items) >= 3 and any(t["id"] == "tpl-incident-triage" and t["is_builtin"] for t in tpl_items)
+
+    # Built-in template delete/update must be rejected with 400
+    assert (await client.delete("/api/v1/swarms/templates/tpl-incident-triage")).status_code == 400
+    assert (
+        await client.put(
+            "/api/v1/swarms/templates/tpl-incident-triage",
+            json={"name": "不允许修改内置模板", "default_workers": [{"profile": "incident-triage", "title": "w"}]},
+        )
+    ).status_code == 400
+
+    tpl_id = f"vrf-tpl-j4-{uniq}"
+    cr_tpl = await client.post(
+        "/api/v1/swarms/templates",
+        json={
+            "id": tpl_id,
+            "name": f"vrf-J4协作模板-{uniq}",
+            "category": "专项核查",
+            "mission_type": "j4_audit",
+            "description": "J4 端到端测试协作任务模板",
+            "default_goal": "按模板核查告警关联资产与策略配置",
+            "default_background": "模板预设背景说明",
+            "default_scope": {
+                "tenant": "secops-prod",
+                "targets": ["10.77.0.1"],
+                "time_window": "最近 12 小时",
+                "constraints_note": "生产环境先只读研判",
+            },
+            "default_criteria": [
+                {"id": "c1", "title": "核对知识库与历史告警"},
+                {"id": "c2", "title": "输出策略优化与处置建议"},
+            ],
+            "default_workers": [
+                {"profile": "incident-triage", "title": "告警与身份核查"},
+                {"profile": "sec-product-ops", "title": "安全产品策略核查"},
+            ],
+            "default_verifier": "biz-consult",
+            "default_synthesizer": "incident-triage",
+            "default_timeout_sec": 420,
+        },
+    )
+    assert cr_tpl.status_code == 201, cr_tpl.text
+    try:
+        pf_by_tpl = await client.get(
+            "/api/v1/swarms/prefill",
+            params={"source_type": "alert", "source_id": "ALT-TPL-J4", "template_id": tpl_id},
+        )
+        assert pf_by_tpl.status_code == 200, pf_by_tpl.text
+        pf_tpl_json = pf_by_tpl.json()
+        assert pf_tpl_json["template_id"] == tpl_id
+        assert "按模板核查告警关联资产与策略配置" in pf_tpl_json["goal"], pf_tpl_json
+        assert "ALT-TPL-J4" in pf_tpl_json["related_objects"] and "10.77.0.1" in pf_tpl_json["related_objects"]
+
+        up_tpl = await client.put(
+            f"/api/v1/swarms/templates/{tpl_id}",
+            json={
+                "name": f"vrf-J4协作模板-已更新-{uniq}",
+                "category": "专项核查",
+                "default_goal": "更新后的模板目标",
+                "default_workers": [{"profile": "incident-triage", "title": "单节点核查"}],
+                "default_verifier": "biz-consult",
+                "default_synthesizer": "incident-triage",
+                "default_timeout_sec": 300,
+            },
+        )
+        assert up_tpl.status_code == 200 and up_tpl.json()["template"]["default_goal"] == "更新后的模板目标"
+    finally:
+        del_tpl = await client.delete(f"/api/v1/swarms/templates/{tpl_id}")
+        assert del_tpl.status_code == 200 and del_tpl.json()["deleted"] is True
+
+    return f"Swarm {sid} idempotency/list/pagination/parent-prefill/{child_id}, template CRUD & 400/404/409/503 guards verified"
+
+
+async def tc_j5_swarm_templates_and_dag_topology_e2e(client: httpx.AsyncClient) -> str:
+    h = "ais-dev-preview-check.asia-northeast1.run.app"
+    headers = {"Host": h, "Origin": f"https://{h}", "Referer": f"https://{h}/"}
+
+    # 1. Verify Vite serves all Swarm Template & Interactive DAG Topology modules with 200 and expected symbols
+    swarm_modules = [
+        "/src/components/swarms/SwarmTopologyCanvas.vue",
+        "/src/components/swarms/SwarmDetailView.vue",
+        "/src/components/swarms/SwarmTemplateManagerModal.vue",
+        "/src/components/swarms/SwarmCreateDrawer.vue",
+        "/src/components/swarms/SwarmCenterView.vue",
+        "/src/components/ChatWorkspace.vue",
+    ]
+    mod_bodies: Dict[str, str] = {}
+    for path in swarm_modules:
+        r = await client.get(path, headers=headers)
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        mod_bodies[path] = r.text
+
+    topo_js = mod_bodies["/src/components/swarms/SwarmTopologyCanvas.vue"]
+    for sym in ("dag-edge-flowing", "retry_of", "highlightPathOnly", "connectedNodeIds", "profileSummaryMeta"):
+        assert sym in topo_js, f"Compiled SwarmTopologyCanvas.vue missing symbol: {sym}"
+
+    detail_js = mod_bodies["/src/components/swarms/SwarmDetailView.vue"]
+    for sym in ("SwarmTopologyCanvas", "inspectorTab", "selectedNodeRelations", "switchInspectorTab"):
+        assert sym in detail_js, f"Compiled SwarmDetailView.vue missing symbol: {sym}"
+
+    assert "SwarmTemplateManagerModal" in mod_bodies["/src/components/swarms/SwarmCenterView.vue"]
+    assert "createSwarmTemplate" in mod_bodies["/src/components/swarms/SwarmCreateDrawer.vue"]
+    assert "isSlashCommandMode" in mod_bodies["/src/components/ChatWorkspace.vue"]
+
+    # 2. Create custom template -> prefill with alert context -> launch Swarm -> verify DAG links & node-specific clue comments
+    uniq = int(time.time() * 1000) % 1000000
+    tpl_id = f"vrf-tpl-j5-{uniq}"
+    cr_tpl = await client.post(
+        "/api/v1/swarms/templates",
+        json={
+            "id": tpl_id,
+            "name": f"vrf-J5拓扑验证模板-{uniq}",
+            "category": "拓扑研判",
+            "mission_type": "dag_verify",
+            "description": "验证模板预填与四阶段 DAG 拓扑边/节点详情联动",
+            "default_goal": "[sim:swarm_slow] 按模板验证 DAG 四阶段节点、有向连线与节点定向线索",
+            "default_background": "J5 模板预设背景",
+            "default_scope": {
+                "tenant": "prod-dag",
+                "targets": ["10.66.1.9"],
+                "time_window": "最近 6 小时",
+                "constraints_note": "只读核查",
+            },
+            "default_criteria": [
+                {"id": "c1", "title": "验证黑板分派与并行查证拓扑边"},
+                {"id": "c2", "title": "验证交叉核验与汇总汇聚拓扑边"},
+            ],
+            "default_workers": [
+                {"profile": "incident-triage", "title": "拓扑查证节点 A"},
+                {"profile": "sec-product-ops", "title": "拓扑查证节点 B"},
+            ],
+            "default_verifier": "biz-consult",
+            "default_synthesizer": "incident-triage",
+            "default_timeout_sec": 300,
+        },
+    )
+    assert cr_tpl.status_code == 201, cr_tpl.text
+    tpl_data = cr_tpl.json()["template"]
+
+    sid = ""
+    try:
+        pf = (
+            await client.get(
+                "/api/v1/swarms/prefill",
+                params={"source_type": "alert", "source_id": "ALT-J5-DAG", "template_id": tpl_id},
+            )
+        ).json()
+        assert pf["template_id"] == tpl_id and "10.66.1.9" in pf["related_objects"], pf
+
+        cr_sw = await client.post(
+            "/api/v1/swarms",
+            json={
+                "title": f"vrf-DAG拓扑联动验证-{uniq}",
+                "goal": tpl_data["default_goal"],
+                "background": pf["background"],
+                "mission_type": tpl_data["mission_type"],
+                "source_type": pf["source_type"],
+                "source_id": pf["source_id"],
+                "related_objects": pf["related_objects"],
+                "scope": pf["scope"],
+                "criteria": pf["criteria"],
+                "workers": tpl_data["default_workers"],
+                "verifier": tpl_data["default_verifier"],
+                "synthesizer": tpl_data["default_synthesizer"],
+                "timeout_sec": tpl_data["default_timeout_sec"],
+                "idempotency_key": f"vrf-swarm-j5-{uniq}",
+                "board_prefix": "vrf-msn",
+            },
+        )
+        assert cr_sw.status_code == 201, cr_sw.text
+        swarm = cr_sw.json()["swarm"]
+        sid = swarm["id"]
+
+        # Verify 4-stage DAG nodes and directed links (parent_of + blocks) for SwarmTopologyCanvas
+        roles = {n["role"] for n in swarm["nodes"]}
+        assert roles == {"root", "worker", "verifier", "synthesizer"}, roles
+        link_types = {l["link_type"] for l in swarm["links"]}
+        assert "parent_of" in link_types and "blocks" in link_types, swarm["links"]
+        node_ids = {n["task_id"] for n in swarm["nodes"]}
+        for l in swarm["links"]:
+            assert l["from_task_id"] in node_ids and l["to_task_id"] in node_ids, l
+
+        # Post a node-targeted clue comment (matching Node Detail Inspector '写入当前节点')
+        target_worker = next(n for n in swarm["nodes"] if n["role"] == "worker")
+        cm_res = await client.post(
+            f"/api/v1/swarms/{sid}/comments",
+            json={"task_id": target_worker["task_id"], "content": "定向写入 Worker 节点的排查线索"},
+        )
+        assert cm_res.status_code == 200, cm_res.text
+        updated_comments = cm_res.json()["swarm"]["comments"]
+        assert any(
+            c["task_id"] == target_worker["task_id"] and "定向写入 Worker 节点" in c["body"]
+            for c in updated_comments
+        ), updated_comments
+    finally:
+        if sid:
+            await client.post(f"/api/v1/swarms/{sid}/control", json={"action": "cancel"})
+        await client.delete(f"/api/v1/swarms/templates/{tpl_id}")
+
+    return f"loaded {len(swarm_modules)} Swarm topology/template Vite modules & verified template->DAG links/node-inspector contract ({sid})"
 
 
 # ==================== Suite K: Floating Assistant (TinyRobot + Page Context) ====================
@@ -1676,6 +1880,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
         ("TC-J4", "swarms", "多智能体协作任务", "协作任务幂等去重、列表筛选分页、派生继续调查与 400/404/409/503 边界", tc_j4_swarm_list_prefill_idempotency_and_guards),
+        ("TC-J5", "swarms", "多智能体协作任务", "协作任务模板预填创建、交互式四阶段 DAG 拓扑边与右侧节点详情联动校验", tc_j5_swarm_templates_and_dag_topology_e2e),
         ("TC-K1", "floating-assistant", "悬浮助手", "TinyRobot 悬浮助手前端模块与页面上下文抓取模块加载校验", tc_k1_floating_assistant_vite_modules),
         ("TC-K2", "floating-assistant", "悬浮助手", "悬浮助手附带页面上下文消息 1:1 WS 流式交互与同步落盘校验", tc_k2_floating_assistant_page_context_sync),
     ]

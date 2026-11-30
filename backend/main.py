@@ -185,6 +185,22 @@ class SwarmControlBody(BaseModel):
     title: Optional[str] = None
 
 
+class SwarmTemplateBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件研判"
+    mission_type: str = "incident_triage"
+    description: str = ""
+    default_goal: str = ""
+    default_background: str = ""
+    default_scope: Dict[str, Any] = {}
+    default_criteria: List[Dict[str, str]] = []
+    default_workers: List[Dict[str, str]] = []
+    default_verifier: str = "biz-consult"
+    default_synthesizer: str = "incident-triage"
+    default_timeout_sec: int = 900
+
+
 # ==================== Health & Platform Meta ====================
 
 
@@ -888,6 +904,66 @@ async def list_mgmt_audit(
 # ==================== 9. Multi-Agent Kanban Swarm Center (v2.2) ====================
 
 
+@app.get("/api/v1/swarms/templates")
+async def list_swarm_templates(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/swarms/templates", user)
+    return {"items": mock_bridge.list_swarm_templates()}
+
+
+@app.post("/api/v1/swarms/templates")
+async def create_swarm_template_auto(
+    request: Request,
+    body: SwarmTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/swarms/templates", user)
+    item = mock_bridge.save_swarm_template(body.id or "", body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.post("/api/v1/swarms/templates/{template_id}")
+async def create_swarm_template(
+    request: Request,
+    template_id: str,
+    body: SwarmTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/templates/{template_id}", user)
+    item = mock_bridge.save_swarm_template(template_id, body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.put("/api/v1/swarms/templates/{template_id}")
+async def update_swarm_template(
+    request: Request,
+    template_id: str,
+    body: SwarmTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/templates/{template_id}", user)
+    item = mock_bridge.save_swarm_template(template_id, body.model_dump(), is_create=False)
+    return {"template": item}
+
+
+@app.delete("/api/v1/swarms/templates/{template_id}")
+async def delete_swarm_template(
+    request: Request,
+    template_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/swarms/templates/{template_id}", user)
+    mock_bridge.delete_swarm_template(template_id)
+    return {"ok": True}
+
+
 @app.get("/api/v1/swarms/prefill")
 async def get_swarm_prefill(
     request: Request,
@@ -895,6 +971,7 @@ async def get_swarm_prefill(
     source_id: Optional[str] = None,
     source_url: Optional[str] = None,
     parent_swarm_id: Optional[str] = None,
+    template_id: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     alert_ctx: Optional[Dict[str, str]] = None
@@ -907,52 +984,45 @@ async def get_swarm_prefill(
             return res
         data = json.loads(res.body.decode("utf-8"))
     else:
+        tpl = mock_bridge.get_swarm_template(template_id or "tpl-incident-triage")
+        raw_scope = tpl.get("default_scope") or {}
         data = {
-            "template": {
-                "mission_type": "incident_triage",
-                "label": "事件研判",
-                "default_workers": [
-                    {"profile": "incident-triage", "title": "身份与告警时间线核查"},
-                    {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
-                ],
-                "default_verifier": "biz-consult",
-                "default_synthesizer": "incident-triage",
-                "default_timeout_sec": 900,
-                "default_criteria": [
-                    {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
-                    {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
-                    {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
-                ],
-            },
+            "template": tpl,
             "title": "",
-            "goal": "",
-            "background": "",
+            "goal": tpl.get("default_goal", "") if template_id else "",
+            "background": tpl.get("default_background", "") if template_id else "",
             "source_type": source_type or "manual",
             "source_id": source_id or "",
             "source_url": source_url or "",
-            "related_objects": [],
+            "related_objects": list(raw_scope.get("targets") or []),
             "parent_swarm_ids": [parent_swarm_id] if parent_swarm_id else [],
-            "criteria": [
-                {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
-                {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
-                {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
-            ],
+            "criteria": [dict(c) for c in (tpl.get("default_criteria") or [])],
             "scope": {
-                "tenant": "default",
-                "targets": [],
-                "time_window": "近 24 小时",
-                "constraints_note": "",
+                "tenant": str(raw_scope.get("tenant") or "default"),
+                "targets": list(raw_scope.get("targets") or []),
+                "time_window": str(raw_scope.get("time_window") or "近 24 小时"),
+                "constraints_note": str(raw_scope.get("constraints_note") or "") if template_id else "",
             },
         }
 
     if alert_ctx and source_id:
-        data["title"] = alert_ctx.get("title") or f"事件协作研判 · {source_id}"
-        data["background"] = alert_ctx.get("context_markdown") or data.get("background", "")
+        tpl_obj = data.get("template") or {}
+        tpl_name = tpl_obj.get("name") or "事件协作研判"
+        data["title"] = alert_ctx.get("title") or (
+            f"{tpl_name} · {source_id}" if template_id else f"事件协作研判 · {source_id}"
+        )
+        alert_bg = alert_ctx.get("context_markdown") or data.get("background", "")
+        tpl_bg = (tpl_obj.get("default_background") or "").strip() if template_id else ""
+        data["background"] = (
+            f"{alert_bg}\n\n{tpl_bg}" if (tpl_bg and tpl_bg not in alert_bg) else alert_bg
+        )
         data["goal"] = (
-            f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
+            f"【{tpl_name}】针对告警 {source_id}：{tpl_obj['default_goal']}"
+            if (template_id and tpl_obj.get("default_goal"))
+            else f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
         )
         objs = [source_id]
-        for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", data["background"]):
+        for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", alert_bg):
             if m not in objs and len(objs) < 6:
                 objs.append(m)
         data["related_objects"] = objs

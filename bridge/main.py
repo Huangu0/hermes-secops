@@ -1650,12 +1650,77 @@ class BridgeSwarmControlBody(BaseModel):
     title: Optional[str] = None
 
 
+class BridgeSwarmTemplateBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件研判"
+    mission_type: str = "incident_triage"
+    description: str = ""
+    default_goal: str = ""
+    default_background: str = ""
+    default_scope: Dict[str, Any] = {}
+    default_criteria: List[Dict[str, str]] = []
+    default_workers: List[Dict[str, str]] = []
+    default_verifier: str = "biz-consult"
+    default_synthesizer: str = "incident-triage"
+    default_timeout_sec: int = 900
+
+
+@app.get("/api/v1/swarms/templates")
+async def list_swarm_templates(
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {"items": swarm_service.list_templates()}
+
+
+@app.post("/api/v1/swarms/templates")
+async def create_swarm_template_auto(
+    body: BridgeSwarmTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    raw_id = (body.id or "").strip().lower()
+    if not raw_id:
+        raw_id = f"tpl-custom-{uuid.uuid4().hex[:6]}"
+    item = swarm_service.create_template(raw_id, body.model_dump())
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.post("/api/v1/swarms/templates/{template_id}")
+async def create_swarm_template(
+    template_id: str,
+    body: BridgeSwarmTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    item = swarm_service.create_template(template_id, body.model_dump())
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.put("/api/v1/swarms/templates/{template_id}")
+async def update_swarm_template(
+    template_id: str,
+    body: BridgeSwarmTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    item = swarm_service.update_template(template_id, body.model_dump())
+    return {"template": item}
+
+
+@app.delete("/api/v1/swarms/templates/{template_id}")
+async def delete_swarm_template(
+    template_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    swarm_service.delete_template(template_id)
+    return {"ok": True}
+
+
 @app.get("/api/v1/swarms/prefill")
 async def get_swarm_prefill(
     source_type: Optional[str] = None,
     source_id: Optional[str] = None,
     source_url: Optional[str] = None,
     parent_swarm_id: Optional[str] = None,
+    template_id: Optional[str] = None,
     _caller: CallerContext = Depends(verify_bridge_caller),
 ):
     return swarm_service.get_prefill(
@@ -1663,6 +1728,7 @@ async def get_swarm_prefill(
         source_id=source_id,
         source_url=source_url,
         parent_swarm_id=parent_swarm_id,
+        template_id=template_id,
     )
 
 

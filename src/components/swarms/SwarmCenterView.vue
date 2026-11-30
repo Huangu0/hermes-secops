@@ -5,6 +5,7 @@ import {
   Archive,
   ChevronLeft,
   ChevronRight,
+  FileText,
   Loader2,
   Network,
   Plus,
@@ -18,9 +19,11 @@ import type {
   SwarmDetail,
   SwarmListItem,
   SwarmStatus,
+  SwarmTemplateItem,
 } from '../../types';
 import SwarmCreateDrawer from './SwarmCreateDrawer.vue';
 import SwarmDetailView from './SwarmDetailView.vue';
+import SwarmTemplateManagerModal from './SwarmTemplateManagerModal.vue';
 
 const props = defineProps<{
   canManage: boolean;
@@ -45,9 +48,12 @@ const loading = ref<boolean>(true);
 const loadError = ref<string>('');
 
 const profiles = ref<ProfileItem[]>([]);
+const templates = ref<SwarmTemplateItem[]>([]);
 const activeSwarmId = ref<string | null>(null);
 const drawerOpen = ref<boolean>(false);
 const drawerLaunch = ref<PendingSwarmLaunch | null>(null);
+const templateModalOpen = ref<boolean>(false);
+const templateModalInitialId = ref<string | null>(null);
 
 let searchDebounce: number | null = null;
 let listPollTimer: number | null = null;
@@ -144,6 +150,45 @@ async function loadProfilesIfAllowed() {
   }
 }
 
+async function loadTemplates() {
+  try {
+    const res = await platformApi.listSwarmTemplates();
+    templates.value = res.items;
+  } catch {
+    templates.value = [];
+  }
+}
+
+function missionTypeLabel(missionType: string): string {
+  const matched = templates.value.find((t) => t.mission_type === missionType);
+  if (matched) return matched.category || matched.label;
+  switch (missionType) {
+    case 'incident_triage':
+      return '事件研判';
+    case 'policy_tuning':
+      return '策略核查';
+    case 'compliance_review':
+      return '合规联审';
+    case 'threat_hunting':
+      return '威胁狩猎';
+    default:
+      return '事件研判';
+  }
+}
+
+function openTemplateManager(initialId?: string) {
+  templateModalInitialId.value = initialId || null;
+  templateModalOpen.value = true;
+}
+
+function handleUseTemplateFromModal(tpl: SwarmTemplateItem) {
+  templateModalOpen.value = false;
+  openCreateDrawer({
+    action: 'create',
+    templateId: tpl.id,
+  });
+}
+
 async function fetchList(silent = false) {
   if (!silent) {
     loading.value = true;
@@ -233,6 +278,7 @@ watch(statusFilter, () => {
 
 onMounted(() => {
   loadProfilesIfAllowed();
+  loadTemplates();
   fetchList();
   listPollTimer = window.setInterval(() => {
     if (
@@ -284,7 +330,7 @@ onUnmounted(() => {
         <div class="flex items-center gap-2">
           <button
             type="button"
-            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
             @click="fetchList(false)"
           >
             <RefreshCw class="w-3.5 h-3.5" />
@@ -293,7 +339,19 @@ onUnmounted(() => {
           <button
             v-if="canManage"
             type="button"
-            class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64db] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors"
+            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+            @click="openTemplateManager()"
+          >
+            <FileText class="w-3.5 h-3.5 text-[#1476ff]" />
+            <span>任务模板</span>
+            <span class="text-[11px] text-slate-400 font-mono tabular-nums">
+              {{ templates.length }}
+            </span>
+          </button>
+          <button
+            v-if="canManage"
+            type="button"
+            class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64db] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
             @click="openCreateDrawer()"
           >
             <Plus class="w-4 h-4" />
@@ -460,7 +518,7 @@ onUnmounted(() => {
                     </span>
                   </td>
                   <td class="py-3 px-4 text-slate-600 dark:text-slate-300">
-                    事件研判
+                    {{ missionTypeLabel(item.mission_type) }}
                   </td>
                   <td class="py-3 px-4">
                     <span class="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200">
@@ -530,11 +588,26 @@ onUnmounted(() => {
       :open="drawerOpen"
       :launch="drawerLaunch"
       :profiles="profiles"
+      :templates="templates"
       @close="
         drawerOpen = false;
         drawerLaunch = null;
       "
       @created="handleSwarmCreated"
+      @open-templates="(tplId) => openTemplateManager(tplId)"
+      @templates-updated="(items) => (templates = items)"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
+
+    <!-- Template Manager Modal -->
+    <SwarmTemplateManagerModal
+      :open="templateModalOpen"
+      :templates="templates"
+      :profiles="profiles"
+      :initial-template-id="templateModalInitialId"
+      @close="templateModalOpen = false"
+      @updated="(items) => (templates = items)"
+      @use-template="handleUseTemplateFromModal"
       @toast="(msg, type) => emit('toast', msg, type)"
     />
   </div>

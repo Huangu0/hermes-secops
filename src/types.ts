@@ -471,6 +471,12 @@ export interface SwarmSynthesizerResult {
   evidence_refs: string[];
 }
 
+export interface SwarmLinkItem {
+  from_task_id: string;
+  to_task_id: string;
+  link_type: string;
+}
+
 export interface SwarmDetail extends SwarmListItem {
   root_task_id: string;
   verifier_task_id: string;
@@ -482,22 +488,49 @@ export interface SwarmDetail extends SwarmListItem {
   active_pids: number[];
   profile_permissions: SwarmProfilePermissionItem[];
   nodes: SwarmNodeItem[];
-  links: Array<{ from_task_id: string; to_task_id: string; link_type: string }>;
+  links: SwarmLinkItem[];
   comments: SwarmCommentItem[];
   final_result: SwarmSynthesizerResult | null;
   synthesizer_validation_error: string;
 }
 
+export interface SwarmTemplateItem {
+  id: string;
+  name: string;
+  label: string;
+  category: string;
+  mission_type: string;
+  description: string;
+  is_builtin: boolean;
+  default_goal: string;
+  default_background: string;
+  default_scope: SwarmScopeConfig;
+  default_criteria: Array<{ id: string; title: string }>;
+  default_workers: Array<{ profile: string; title: string }>;
+  default_verifier: string;
+  default_synthesizer: string;
+  default_timeout_sec: number;
+  updated_at?: string;
+}
+
+export interface SwarmTemplatePayload {
+  id?: string;
+  name: string;
+  category: string;
+  mission_type: string;
+  description: string;
+  default_goal: string;
+  default_background: string;
+  default_scope: SwarmScopeConfig;
+  default_criteria: Array<{ id: string; title: string }>;
+  default_workers: Array<{ profile: string; title: string }>;
+  default_verifier: string;
+  default_synthesizer: string;
+  default_timeout_sec: number;
+}
+
 export interface SwarmPrefillPayload {
-  template: {
-    mission_type: string;
-    label: string;
-    default_workers: Array<{ profile: string; title: string }>;
-    default_verifier: string;
-    default_synthesizer: string;
-    default_timeout_sec: number;
-    default_criteria: Array<{ id: string; title: string }>;
-  };
+  template: SwarmTemplateItem;
   title: string;
   goal: string;
   background: string;
@@ -539,10 +572,13 @@ export interface SwarmNodeLogPayload {
 export interface PendingSwarmLaunch {
   action?: 'create' | 'detail';
   swarmId?: string;
+  templateId?: string;
   sourceType?: string;
   sourceId?: string;
   sourceUrl?: string;
   parentSwarmId?: string;
   title?: string;
+  goal?: string;
   background?: string;
 }
+

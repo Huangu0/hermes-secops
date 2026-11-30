@@ -1479,6 +1479,58 @@ async def b18_swarm_dispatch_lock_idempotency_and_validation_guards() -> str:
                 pf_default = svc.get_prefill()
                 assert pf_default["scope"]["constraints_note"] == "", pf_default["scope"]
 
+                # 1b. Swarm templates: 3 built-ins protected against overwrite/delete, custom template CRUD + prefill
+                tpls = svc.list_templates()
+                assert len(tpls) >= 3 and any(t["id"] == "tpl-incident-triage" and t["is_builtin"] for t in tpls), tpls
+                for fn in (
+                    lambda: svc.create_template({"id": "tpl-incident-triage", "name": "hack"}),
+                    lambda: svc.update_template("tpl-incident-triage", {"name": "hack"}),
+                    lambda: svc.delete_template("tpl-incident-triage"),
+                ):
+                    got_tpl_err = False
+                    try:
+                        fn()
+                    except PlatformApiError as exc:
+                        got_tpl_err = exc.status_code == 400
+                    assert got_tpl_err, "Expected 400 BAD_REQUEST when modifying/deleting built-in swarm template"
+
+                created_tpl = svc.create_template(
+                    {
+                        "id": "vrf-tpl-b18",
+                        "name": "vrf-B18自定义模板",
+                        "category": "高危排查",
+                        "mission_type": "custom_b18",
+                        "description": "B18 单测模板",
+                        "default_goal": "核查 B18 告警并输出处置结论",
+                        "default_background": "B18 默认背景说明",
+                        "default_scope": {
+                            "tenant": "prod-sec",
+                            "targets": ["10.88.1.1"],
+                            "time_window": "最近 6 小时",
+                            "constraints_note": "只读核查",
+                        },
+                        "default_criteria": [{"id": "c1", "title": "确认告警真实性"}],
+                        "default_workers": [{"profile": "incident-triage", "title": "告警核查"}],
+                        "default_verifier": "biz-consult",
+                        "default_synthesizer": "incident-triage",
+                        "default_timeout_sec": 360,
+                    }
+                )
+                assert created_tpl["id"] == "vrf-tpl-b18" and created_tpl["is_builtin"] is False, created_tpl
+                pf_tpl = svc.get_prefill(source_type="alert", source_id="ALT-B18", template_id="vrf-tpl-b18")
+                assert pf_tpl["template_id"] == "vrf-tpl-b18" and "核查 B18 告警并输出处置结论" in pf_tpl["goal"], pf_tpl
+                assert "ALT-B18" in pf_tpl["related_objects"] and "10.88.1.1" in pf_tpl["related_objects"], pf_tpl
+                updated_tpl = svc.update_template(
+                    "vrf-tpl-b18",
+                    {
+                        "name": "vrf-B18自定义模板-已更新",
+                        "default_goal": "更新后的目标",
+                        "default_workers": [{"profile": "sec-product-ops", "title": "策略核查"}],
+                    },
+                )
+                assert updated_tpl["name"] == "vrf-B18自定义模板-已更新", updated_tpl
+                assert svc.delete_template("vrf-tpl-b18") is True
+
                 # 2. Validation guards on create_swarm
                 base_kwargs = {
                     "title": "vrf-b18-guard",
@@ -1789,6 +1841,161 @@ console.log('TSX_PAGE_CONTEXT_OK');
     return "verified TinyRobot TrContainer/TrSender/TrBubble contract, dark tokens, DOM/selection isolation & pageContext round-trip"
 
 
+async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
+    from backend.errors import PlatformApiError
+    import bridge.swarm_service as swarm_mod
+
+    root = Path(__file__).resolve().parent.parent
+
+    # 1. Isolated storage & service boundary checks for Swarm Templates
+    with tempfile.TemporaryDirectory(prefix="vrf-swarm-b20-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with (
+            patch.object(storage_mod, "bridge_settings", tmp_settings),
+            patch.object(swarm_mod, "bridge_settings", tmp_settings),
+        ):
+            st = BridgeStorage()
+            with patch.object(swarm_mod, "storage", st):
+                svc = swarm_mod.SwarmService()
+
+                # Built-in templates exist and are strictly read-only
+                builtins = svc.list_templates()
+                builtin_ids = {t["id"] for t in builtins if t.get("is_builtin")}
+                assert {"tpl-incident-triage", "tpl-waf-false-positive", "tpl-biz-compliance-audit"}.issubset(
+                    builtin_ids
+                ), builtin_ids
+
+                # Invalid slug / empty criteria / empty workers / duplicate ID / nonexistent ID guards
+                for bad_id, bad_payload, exp_code in (
+                    ("../escape", {"name": "bad"}, 400),
+                    (
+                        "vrf-tpl-no-crit",
+                        {
+                            "name": "无验收项",
+                            "default_criteria": [],
+                            "default_workers": [{"profile": "incident-triage", "title": "w1"}],
+                        },
+                        400,
+                    ),
+                    (
+                        "vrf-tpl-no-worker",
+                        {
+                            "name": "无Worker",
+                            "default_criteria": [{"id": "c1", "title": "有验收项"}],
+                            "default_workers": [],
+                        },
+                        400,
+                    ),
+                ):
+                    got_code = 0
+                    try:
+                        svc.create_template(bad_id, bad_payload)
+                    except PlatformApiError as exc:
+                        got_code = exc.status_code
+                    assert got_code == exp_code, (bad_id, got_code, exp_code)
+
+                tpl = svc.create_template(
+                    "vrf-tpl-b20",
+                    {
+                        "name": "vrf-B20拓扑模板",
+                        "category": "威胁狩猎",
+                        "mission_type": "threat_hunting",
+                        "description": "B20 模板与拓扑契约校验",
+                        "default_goal": "排查横向移动与凭据滥用",
+                        "default_background": "默认威胁狩猎背景",
+                        "default_scope": {
+                            "tenant": "prod-sec",
+                            "targets": ["10.55.0.8"],
+                            "time_window": "最近 12 小时",
+                            "constraints_note": "先只读取证",
+                        },
+                        "default_criteria": [{"id": "c1", "title": "核对横向登录路径"}],
+                        "default_workers": [
+                            {"profile": "incident-triage", "title": "登录链分析"},
+                            {"profile": "sec-product-ops", "title": "终端策略核查"},
+                        ],
+                        "default_verifier": "biz-consult",
+                        "default_synthesizer": "incident-triage",
+                        "default_timeout_sec": 480,
+                    },
+                )
+                assert tpl["id"] == "vrf-tpl-b20" and tpl["is_builtin"] is False
+
+                # Duplicate create -> 409 CONFLICT
+                dup_code = 0
+                try:
+                    svc.create_template("vrf-tpl-b20", {"name": "dup"})
+                except PlatformApiError as exc:
+                    dup_code = exc.status_code
+                assert dup_code == 409, dup_code
+
+                # Partial update preserves default_criteria & default_scope
+                up = svc.update_template("vrf-tpl-b20", {"name": "vrf-B20拓扑模板-v2"})
+                assert up["name"] == "vrf-B20拓扑模板-v2" and len(up["default_criteria"]) == 1
+                assert up["default_scope"]["targets"] == ["10.55.0.8"]
+
+                # Prefill merges alert source_id and template targets
+                pf = svc.get_prefill(source_type="alert", source_id="ALT-B20", template_id="vrf-tpl-b20")
+                assert pf["template_id"] == "vrf-tpl-b20"
+                assert "ALT-B20" in pf["related_objects"] and "10.55.0.8" in pf["related_objects"]
+                assert svc.delete_template("vrf-tpl-b20") is True
+
+    # 2. Frontend DAG Topology Canvas + 4-Tab Node Inspector + Template Manager / Chat Launcher contract
+    topo_vue = (root / "src" / "components" / "swarms" / "SwarmTopologyCanvas.vue").read_text(encoding="utf-8")
+    detail_vue = (root / "src" / "components" / "swarms" / "SwarmDetailView.vue").read_text(encoding="utf-8")
+    tpl_modal_vue = (root / "src" / "components" / "swarms" / "SwarmTemplateManagerModal.vue").read_text(encoding="utf-8")
+    drawer_vue = (root / "src" / "components" / "swarms" / "SwarmCreateDrawer.vue").read_text(encoding="utf-8")
+    center_vue = (root / "src" / "components" / "swarms" / "SwarmCenterView.vue").read_text(encoding="utf-8")
+    chat_vue = (root / "src" / "components" / "ChatWorkspace.vue").read_text(encoding="utf-8")
+
+    # Verify DAG Topology Canvas capabilities (4 stages, parent_of/blocks/retry_of edges, flow animation, path highlight, zoom, rich node meta)
+    for sym in (
+        "stageGroups",
+        "logicalLinks",
+        "parent_of",
+        "blocks",
+        "retry_of",
+        "dag-edge-flowing",
+        "highlightPathOnly",
+        "connectedNodeIds",
+        "adjustZoom",
+        "resetZoom",
+        "profileSummaryMeta",
+        "formatNodeDuration",
+        "is_current_synthesizer",
+    ):
+        assert sym in topo_vue, f"SwarmTopologyCanvas.vue missing required topology symbol: {sym}"
+
+    # Verify SwarmDetailView integrates SwarmTopologyCanvas + right-hand 4-tab Node Detail Inspector
+    for sym in (
+        "SwarmTopologyCanvas",
+        "inspectorTab",
+        "selectedNodeRelations",
+        "selectedNodeProfilePerm",
+        "switchInspectorTab",
+        "loadSelectedNodeLog",
+        "clueTargetMode",
+    ):
+        assert sym in detail_vue, f"SwarmDetailView.vue missing required inspector symbol: {sym}"
+    for tab_id in ("'summary'", "'log'", "'runs'", "'clues'"):
+        assert tab_id in detail_vue, f"SwarmDetailView.vue missing inspector sub-tab {tab_id}"
+
+    # Verify Template Manager Modal, Drawer save-as-template, and ChatWorkspace template launch (top button + / slash menu)
+    assert "createSwarmTemplate" in tpl_modal_vue and "updateSwarmTemplate" in tpl_modal_vue and "deleteSwarmTemplate" in tpl_modal_vue
+    assert "另存为模板" in drawer_vue and "createSwarmTemplate" in drawer_vue
+    assert "SwarmTemplateManagerModal" in center_vue and "listSwarmTemplates" in center_vue
+    assert "listSwarmTemplates" in chat_vue and "isSlashCommandMode" in chat_vue and "slashFilteredTemplates" in chat_vue
+
+    return "verified Swarm template CRUD/guards, 4-stage SVG DAG topology canvas (parent_of/blocks/retry_of), & 4-tab node inspector contract"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -1814,6 +2021,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B17", "Swarm 终态归档守卫(运行中 409)与无损还原状态机校验", b17_swarm_archive_terminal_and_restore_guard),
         ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
         ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
+        ("L4-B20", "Swarm 协作任务模板存储守卫与交互式 DAG 拓扑画布/四标签联动详情面板契约", b20_swarm_templates_and_dag_topology_inspector_contract),
     ]
 
     results: List[BoundaryResult] = []

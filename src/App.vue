@@ -96,6 +96,7 @@ onMounted(() => {
     } else if (actionParam === 'create') {
       pendingSwarmLaunch.value = {
         action: 'create',
+        templateId: params.get('template_id') || undefined,
         sourceType: params.get('source_type') || 'manual',
         sourceId: params.get('source_id') || undefined,
         sourceUrl: params.get('source_url') || undefined,

@@ -21,7 +21,13 @@ import {
   XCircle,
 } from 'lucide-vue-next';
 import { platformApi } from '../../api/endpoints';
-import type { SwarmDetail, SwarmNodeItem, SwarmStatus } from '../../types';
+import type {
+  SwarmDetail,
+  SwarmNodeItem,
+  SwarmProfilePermissionItem,
+  SwarmStatus,
+} from '../../types';
+import SwarmTopologyCanvas from './SwarmTopologyCanvas.vue';
 
 const props = defineProps<{
   swarmId: string;
@@ -36,6 +42,8 @@ const emit = defineEmits<{
 }>();
 
 const activeTab = ref<'overview' | 'execution' | 'result'>('execution');
+const inspectorTab = ref<'summary' | 'log' | 'runs' | 'clues'>('summary');
+const clueFilterMode = ref<'all' | 'node'>('all');
 const swarm = ref<SwarmDetail | null>(null);
 const loading = ref(true);
 const loadError = ref('');
@@ -55,7 +63,7 @@ const loadedLogTaskId = ref('');
 
 // Clue comment composer
 const clueText = ref('');
-const clueTargetMode = ref<'root' | 'selected'>('root');
+const clueTargetMode = ref<'root' | 'selected'>('selected');
 const postingClue = ref(false);
 
 let pollTimer: number | null = null;
@@ -166,10 +174,78 @@ const selectedNode = computed<SwarmNodeItem | null>(() => {
   if (!all.length) return null;
   return (
     all.find((n) => n.task_id === selectedNodeId.value) ||
+    all.find((n) => n.status === 'running') ||
     all.find((n) => n.role === 'worker') ||
     all[0]
   );
 });
+
+const selectedNodeProfilePerm = computed<SwarmProfilePermissionItem | null>(() => {
+  const node = selectedNode.value;
+  if (!node || !swarm.value) return null;
+  return (
+    swarm.value.profile_permissions.find((p) => p.name === node.assignee) || null
+  );
+});
+
+const selectedNodeRoleLabel = computed<string>(() => {
+  const node = selectedNode.value;
+  if (!node) return '';
+  if (node.role === 'root') return '01 · 任务黑板分派';
+  if (node.role === 'worker') return '02 · 并行查证节点';
+  if (node.role === 'verifier') return '03 · 交叉核验汇聚';
+  return node.is_current_synthesizer ? '04 · 最终汇总 (当前生效)' : '04 · 最终汇总 (历史尝试)';
+});
+
+const selectedNodeRelations = computed(() => {
+  const node = selectedNode.value;
+  const allNodes = swarm.value?.nodes || [];
+  const allLinks = swarm.value?.links || [];
+  if (!node || !allNodes.length) {
+    return { upstream: [] as SwarmNodeItem[], downstream: [] as SwarmNodeItem[] };
+  }
+  const byId = new Map<string, SwarmNodeItem>();
+  for (const n of allNodes) byId.set(n.task_id, n);
+
+  const upIds = new Set<string>();
+  const downIds = new Set<string>();
+  for (const l of allLinks) {
+    if (l.to_task_id === node.task_id) upIds.add(l.from_task_id);
+    if (l.from_task_id === node.task_id) downIds.add(l.to_task_id);
+  }
+  return {
+    upstream: Array.from(upIds)
+      .map((id) => byId.get(id))
+      .filter((x): x is SwarmNodeItem => Boolean(x)),
+    downstream: Array.from(downIds)
+      .map((id) => byId.get(id))
+      .filter((x): x is SwarmNodeItem => Boolean(x)),
+  };
+});
+
+const filteredComments = computed(() => {
+  const list = swarm.value?.comments || [];
+  if (clueFilterMode.value === 'node' && selectedNode.value) {
+    return list.filter((c) => c.task_id === selectedNode.value?.task_id);
+  }
+  return list;
+});
+
+function formatDurationRange(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined
+): string {
+  if (!startIso) return '—';
+  const s = new Date(startIso).getTime();
+  if (Number.isNaN(s)) return '—';
+  const e = endIso ? new Date(endIso).getTime() : Date.now();
+  if (Number.isNaN(e)) return '—';
+  const sec = Math.max(0, Math.round((e - s) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const r = sec % 60;
+  return `${m}m${r.toString().padStart(2, '0')}s`;
+}
 
 const isActivePolling = computed(
   () => swarm.value?.status === 'queued' || swarm.value?.status === 'running'
@@ -208,8 +284,10 @@ async function fetchDetail(silent = false) {
     const prevStatus = swarm.value?.status;
     swarm.value = res.swarm;
     if (!selectedNodeId.value && res.swarm.nodes.length > 0) {
+      const runningNode = res.swarm.nodes.find((n) => n.status === 'running');
       const firstWorker = res.swarm.nodes.find((n) => n.role === 'worker');
-      selectedNodeId.value = firstWorker?.task_id || res.swarm.nodes[0].task_id;
+      selectedNodeId.value =
+        runningNode?.task_id || firstWorker?.task_id || res.swarm.nodes[0].task_id;
     }
     if (!prevStatus && res.swarm.status === 'completed') {
       activeTab.value = 'result';
@@ -249,11 +327,22 @@ async function loadSelectedNodeLog(taskId: string) {
 
 function selectNode(node: SwarmNodeItem) {
   selectedNodeId.value = node.task_id;
-  if (node.has_log) {
+  if (node.has_log && inspectorTab.value === 'log') {
     loadSelectedNodeLog(node.task_id);
-  } else {
+  } else if (!node.has_log) {
     loadedLogTaskId.value = '';
     nodeLogContent.value = '';
+  }
+}
+
+function switchInspectorTab(tab: 'summary' | 'log' | 'runs' | 'clues') {
+  inspectorTab.value = tab;
+  if (
+    tab === 'log' &&
+    selectedNode.value?.has_log &&
+    loadedLogTaskId.value !== selectedNode.value.task_id
+  ) {
+    loadSelectedNodeLog(selectedNode.value.task_id);
   }
 }
 
@@ -756,298 +845,339 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- TAB 2: EXECUTION -->
-      <div v-else-if="activeTab === 'execution'" class="space-y-4">
-        <!-- 4-Stage Kanban Flow -->
-        <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
-          <!-- Stage 1: Root Blackboard -->
-          <div
-            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
-          >
-            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
-              1 · 黑板目标
-            </div>
-            <button
-              v-for="node in groupedNodes.root"
-              :key="node.task_id"
-              type="button"
-              :class="[
-                'w-full text-left p-2.5 rounded-md border transition-colors',
-                selectedNode?.task_id === node.task_id
-                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
-                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
-              ]"
-              @click="selectNode(node)"
-            >
-              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
-                {{ node.title }}
-              </div>
-              <div class="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
-                <span class="font-mono">{{ node.assignee }}</span>
-                <span>{{ nodeStatusLabel(node.status) }}</span>
-              </div>
-            </button>
-          </div>
+      <!-- TAB 2: EXECUTION (Interactive Multi-Agent DAG Topology + Right Synchronized Node Detail Inspector) -->
+      <div
+        v-else-if="activeTab === 'execution'"
+        class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
+      >
+        <!-- Left (7 cols): Interactive Multi-Agent DAG Topology Canvas -->
+        <SwarmTopologyCanvas
+          class="lg:col-span-7"
+          :nodes="swarm.nodes"
+          :links="swarm.links"
+          :profile-permissions="swarm.profile_permissions"
+          :comments="swarm.comments"
+          :selected-node-id="selectedNode?.task_id || ''"
+          :invalid-synthesizer-done="swarm.invalid_synthesizer_done"
+          @select-node="selectNode"
+        />
 
-          <!-- Stage 2: Parallel Workers -->
-          <div
-            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
-          >
-            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
-              2 · 并行查证 ({{ groupedNodes.workers.length }})
+        <!-- Right (5 cols): Synchronized Node Detail Inspector Panel -->
+        <div
+          v-if="selectedNode"
+          class="lg:col-span-5 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] flex flex-col overflow-hidden"
+        >
+          <!-- Inspector Header -->
+          <div class="p-4 border-b border-slate-200 dark:border-[#2a2f3c] space-y-2">
+            <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+              <span class="font-medium text-[#1476ff] dark:text-[#6ea8ff]">
+                {{ selectedNodeRoleLabel }}
+              </span>
+              <span class="font-mono tabular-nums">
+                {{ selectedNode.task_id }} · 耗时
+                {{ formatDurationRange(selectedNode.started_at, selectedNode.completed_at) }}
+              </span>
             </div>
-            <button
-              v-for="node in groupedNodes.workers"
-              :key="node.task_id"
-              type="button"
-              :class="[
-                'w-full text-left p-2.5 rounded-md border transition-colors',
-                selectedNode?.task_id === node.task_id
-                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
-                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
-              ]"
-              @click="selectNode(node)"
-            >
-              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
-                {{ node.title }}
-              </div>
-              <div class="mt-1.5 flex items-center justify-between text-[11px]">
-                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
-                <span
-                  :class="
-                    node.status === 'done'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : node.status === 'running'
-                        ? 'text-[#1476ff]'
-                        : node.status === 'blocked'
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-500'
-                  "
-                >
-                  {{ nodeStatusLabel(node.status) }}
-                </span>
-              </div>
-            </button>
-          </div>
 
-          <!-- Stage 3: Verifier -->
-          <div
-            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
-          >
-            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
-              3 · 交叉核验
-            </div>
-            <button
-              v-for="node in groupedNodes.verifiers"
-              :key="node.task_id"
-              type="button"
-              :class="[
-                'w-full text-left p-2.5 rounded-md border transition-colors',
-                selectedNode?.task_id === node.task_id
-                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
-                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
-              ]"
-              @click="selectNode(node)"
-            >
-              <div class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
-                {{ node.title }}
-              </div>
-              <div class="mt-1.5 flex items-center justify-between text-[11px]">
-                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
-                <span
-                  :class="
-                    node.status === 'done'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : node.status === 'running'
-                        ? 'text-[#1476ff]'
-                        : node.status === 'blocked'
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-500'
-                  "
-                >
-                  {{ nodeStatusLabel(node.status) }}
-                </span>
-              </div>
-            </button>
-          </div>
-
-          <!-- Stage 4: Synthesizer -->
-          <div
-            class="p-3 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-2"
-          >
-            <div class="text-[11.5px] font-semibold text-slate-500 uppercase tracking-wide">
-              4 · 最终汇总
-            </div>
-            <button
-              v-for="node in groupedNodes.synthesizers"
-              :key="node.task_id"
-              type="button"
-              :class="[
-                'w-full text-left p-2.5 rounded-md border transition-colors',
-                selectedNode?.task_id === node.task_id
-                  ? 'border-[#1476ff] bg-[#1476ff]/5 dark:bg-[#3b8bff]/10'
-                  : 'border-slate-200 dark:border-[#2e3445] hover:border-slate-300 dark:hover:border-[#3e465c]',
-              ]"
-              @click="selectNode(node)"
-            >
-              <div class="flex items-start justify-between gap-1">
-                <span class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
-                  {{ node.title }}
-                </span>
-                <span
-                  v-if="!node.is_current_synthesizer"
-                  class="text-[10.5px] text-slate-400 shrink-0"
-                >
-                  历史尝试
-                </span>
-              </div>
-              <div class="mt-1.5 flex items-center justify-between text-[11px]">
-                <span class="font-mono text-slate-500">{{ node.assignee }}</span>
-                <span
-                  :class="
-                    node.status === 'done'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : node.status === 'running'
-                        ? 'text-[#1476ff]'
-                        : node.status === 'blocked'
-                          ? 'text-rose-600 dark:text-rose-400'
-                          : 'text-slate-500'
-                  "
-                >
-                  {{ nodeStatusLabel(node.status) }}
-                </span>
-              </div>
-            </button>
-          </div>
-        </div>
-
-        <!-- Selected Node Inspector + Comments Split -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <!-- Node Inspector -->
-          <div
-            v-if="selectedNode"
-            class="lg:col-span-7 p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] space-y-3"
-          >
             <div class="flex items-start justify-between gap-3">
-              <div class="min-w-0">
-                <div class="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
-                  {{ selectedNode.title }}
+              <h3 class="text-[14px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                {{ selectedNode.title }}
+              </h3>
+              <span
+                :class="[
+                  'text-[11.5px] font-medium shrink-0',
+                  selectedNode.status === 'done'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : selectedNode.status === 'running'
+                      ? 'text-[#1476ff] dark:text-[#6ea8ff]'
+                      : selectedNode.status === 'blocked'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-slate-500',
+                ]"
+              >
+                {{ nodeStatusLabel(selectedNode.status) }}
+              </span>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-slate-500 dark:text-slate-400">
+              <span>
+                负责智能体：
+                <strong class="font-medium text-slate-800 dark:text-slate-200">
+                  {{ selectedNodeProfilePerm?.display_name || selectedNode.assignee }}
+                </strong>
+                <span class="font-mono text-slate-400 ml-1">@{{ selectedNode.assignee }}</span>
+              </span>
+              <span>·</span>
+              <span class="tabular-nums">尝试 #{{ Math.max(selectedNode.runs.length, selectedNode.status === 'done' ? 1 : 0) }}</span>
+              <template v-if="selectedNode.started_at">
+                <span>·</span>
+                <span class="tabular-nums">启动于 {{ formatTime(selectedNode.started_at) }}</span>
+              </template>
+            </div>
+          </div>
+
+          <!-- 4 Sub-Tabs Bar -->
+          <div
+            class="px-4 bg-slate-50/70 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] flex items-center gap-5"
+          >
+            <button
+              v-for="sub in [
+                { id: 'summary', label: '输出摘要' },
+                { id: 'log', label: selectedNode.has_log ? '执行日志 (已落盘)' : '执行日志' },
+                { id: 'runs', label: `尝试记录 (${selectedNode.runs.length})` },
+                { id: 'clues', label: `线索留言 (${swarm.comments.length})` },
+              ]"
+              :key="sub.id"
+              type="button"
+              :class="[
+                'py-2 text-[12px] font-medium border-b-2 transition-colors whitespace-nowrap',
+                inspectorTab === sub.id
+                  ? 'border-[#1476ff] text-[#1476ff] dark:text-[#6ea8ff]'
+                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200',
+              ]"
+              @click="switchInspectorTab(sub.id as 'summary' | 'log' | 'runs' | 'clues')"
+            >
+              {{ sub.label }}
+            </button>
+          </div>
+
+          <!-- Sub-Tab 1: Output Summary & Inherited Context -->
+          <div v-if="inspectorTab === 'summary'" class="p-4 space-y-3.5">
+            <!-- Upstream / Downstream Topology Context -->
+            <div
+              class="p-3 rounded-md bg-slate-50 dark:bg-[#14171f] border border-slate-200/80 dark:border-[#262b38] space-y-2 text-[11.5px]"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <span class="text-slate-400 shrink-0 w-16">上游输入</span>
+                <div class="flex-1 text-right">
+                  <span v-if="selectedNodeRelations.upstream.length === 0" class="text-slate-400">
+                    起始根节点（无前置依赖）
+                  </span>
+                  <div v-else class="flex flex-wrap justify-end gap-1.5">
+                    <button
+                      v-for="up in selectedNodeRelations.upstream"
+                      :key="up.task_id"
+                      type="button"
+                      class="text-[#1476ff] dark:text-[#6ea8ff] hover:underline font-medium"
+                      @click="selectNode(up)"
+                    >
+                      {{ up.title }} ({{ nodeStatusLabel(up.status) }})
+                    </button>
+                  </div>
                 </div>
-                <div class="text-[11.5px] text-slate-500 mt-0.5 font-mono">
-                  {{ selectedNode.task_id }} · Profile: {{ selectedNode.assignee }} ·
-                  状态: {{ nodeStatusLabel(selectedNode.status) }}
+              </div>
+              <div class="flex items-start justify-between gap-2">
+                <span class="text-slate-400 shrink-0 w-16">下游汇聚</span>
+                <div class="flex-1 text-right">
+                  <span v-if="selectedNodeRelations.downstream.length === 0" class="text-slate-400">
+                    终态汇总节点（交付最终结论）
+                  </span>
+                  <div v-else class="flex flex-wrap justify-end gap-1.5">
+                    <button
+                      v-for="down in selectedNodeRelations.downstream"
+                      :key="down.task_id"
+                      type="button"
+                      class="text-[#1476ff] dark:text-[#6ea8ff] hover:underline font-medium"
+                      @click="selectNode(down)"
+                    >
+                      {{ down.title }} ({{ nodeStatusLabel(down.status) }})
+                    </button>
+                  </div>
                 </div>
+              </div>
+              <div
+                v-if="selectedNodeProfilePerm"
+                class="pt-2 border-t border-slate-200/60 dark:border-[#242936] text-slate-500 dark:text-slate-400 leading-relaxed"
+              >
+                <div>
+                  工具集：
+                  <span class="font-mono text-slate-700 dark:text-slate-200">
+                    {{ selectedNodeProfilePerm.enabled_toolsets.join(' · ') || '默认基础工具' }}
+                  </span>
+                </div>
+                <div v-if="selectedNodeProfilePerm.bound_kb_ids.length > 0" class="mt-0.5">
+                  挂载知识库：
+                  <span class="font-mono text-slate-700 dark:text-slate-200">
+                    {{ selectedNodeProfilePerm.bound_kb_ids.join(' · ') }}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Failure / Validation Alert -->
+            <div
+              v-if="selectedNode.last_failure_error"
+              class="p-2.5 rounded-md bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 text-[12px] text-rose-700 dark:text-rose-300"
+            >
+              最近异常：{{ selectedNode.last_failure_error }}
+            </div>
+            <div
+              v-else-if="selectedNode.role === 'synthesizer' && !selectedNode.is_current_synthesizer"
+              class="p-2.5 rounded-md bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-[12px] text-amber-800 dark:text-amber-300"
+            >
+              该节点为历史汇总尝试（输出格式未通过结构化校验），系统已通过「重新汇总」派生新的生效汇总节点。
+            </div>
+
+            <!-- Node Output Summary -->
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="text-[11.5px] font-medium text-slate-500">节点阶段输出 / 查证结论</span>
+                <button
+                  v-if="selectedNode.has_log"
+                  type="button"
+                  class="text-[11.5px] text-[#1476ff] hover:underline inline-flex items-center gap-1"
+                  @click="switchInspectorTab('log')"
+                >
+                  <Terminal class="w-3 h-3" />
+                  <span>查看完整终端日志</span>
+                </button>
+              </div>
+              <pre
+                v-if="selectedNode.result"
+                class="p-3 rounded-md bg-slate-50 dark:bg-[#12151c] border border-slate-200/80 dark:border-[#272c3a] text-[12px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words max-h-72 overflow-y-auto font-mono leading-relaxed"
+              >{{ selectedNode.result }}</pre>
+              <div
+                v-else
+                class="py-8 px-4 rounded-md bg-slate-50/70 dark:bg-[#12151c] border border-dashed border-slate-200 dark:border-[#272c3a] text-center text-[12px] text-slate-400"
+              >
+                {{
+                  selectedNode.status === 'running'
+                    ? '智能体正在执行核查与工具调用，完成后将在此展示阶段结论...'
+                    : '该节点尚无已完成输出（等待前置依赖节点完成或派发）。'
+                }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-Tab 2: Persistent Worker Log -->
+          <div v-else-if="inspectorTab === 'log'" class="p-4 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <div class="text-[11.5px] text-slate-500">
+                持久化 Worker 执行日志
+                <span v-if="nodeLogTruncated" class="text-amber-600 ml-1">
+                  (已截取尾部 64KB)
+                </span>
               </div>
               <button
                 v-if="selectedNode.has_log"
                 type="button"
-                class="h-7 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[11.5px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 shrink-0"
+                class="h-6 px-2 rounded border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[11px] text-slate-600 dark:text-slate-300 inline-flex items-center gap-1"
                 @click="loadSelectedNodeLog(selectedNode.task_id)"
               >
-                <Terminal class="w-3.5 h-3.5" />
-                <span>查看执行日志</span>
+                <RefreshCw class="w-3 h-3" />
+                <span>刷新日志</span>
               </button>
             </div>
 
             <div
-              v-if="selectedNode.last_failure_error"
-              class="p-2.5 rounded bg-rose-50 dark:bg-rose-950/30 text-[12px] text-rose-700 dark:text-rose-300"
+              v-if="!selectedNode.has_log"
+              class="py-10 text-center text-[12px] text-slate-400 bg-slate-50/60 dark:bg-[#12151c] rounded-md border border-dashed border-slate-200 dark:border-[#272c3a]"
             >
-              最近失败：{{ selectedNode.last_failure_error }}
+              当前节点尚未生成持久化日志文件。
             </div>
-
-            <div>
-              <div class="text-[11.5px] font-medium text-slate-500 mb-1">节点输出摘要</div>
-              <pre
-                v-if="selectedNode.result"
-                class="p-3 rounded-md bg-slate-50 dark:bg-[#12151c] border border-slate-200/80 dark:border-[#272c3a] text-[12px] text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words max-h-56 overflow-y-auto font-mono leading-relaxed"
-              >{{ selectedNode.result }}</pre>
-              <div v-else class="text-[12px] text-slate-400 py-2">
-                尚无已完成输出。
-              </div>
+            <div
+              v-else-if="loadingNodeLog"
+              class="py-10 text-[12px] text-slate-400 flex items-center justify-center gap-2"
+            >
+              <Loader2 class="w-4 h-4 animate-spin text-[#1476ff]" />
+              <span>正在读取节点日志文件...</span>
             </div>
+            <pre
+              v-else
+              class="p-3 rounded-md bg-[#0f131a] text-slate-200 text-[11.5px] whitespace-pre-wrap break-all max-h-80 overflow-y-auto font-mono leading-relaxed"
+            >{{ nodeLogContent || '（日志文件为空）' }}</pre>
+          </div>
 
-            <!-- Run Attempts -->
-            <div>
-              <div class="text-[11.5px] font-medium text-slate-500 mb-1.5">
-                历史执行尝试 ({{ selectedNode.runs.length }})
-              </div>
+          <!-- Sub-Tab 3: Run Attempts History -->
+          <div v-else-if="inspectorTab === 'runs'" class="p-4 space-y-2">
+            <div
+              v-if="selectedNode.runs.length === 0"
+              class="py-10 text-center text-[12px] text-slate-400 bg-slate-50/60 dark:bg-[#12151c] rounded-md border border-dashed border-slate-200 dark:border-[#272c3a]"
+            >
+              尚未产生 Worker 历史执行尝试记录。
+            </div>
+            <div v-else class="space-y-2 max-h-80 overflow-y-auto pr-1">
               <div
-                v-if="selectedNode.runs.length === 0"
-                class="text-[12px] text-slate-400"
+                v-for="(run, idx) in selectedNode.runs"
+                :key="run.id"
+                class="p-3 rounded-md bg-slate-50/80 dark:bg-[#14171f] border border-slate-200/70 dark:border-[#262b38] text-[12px] space-y-1.5"
               >
-                尚未产生 Worker 执行记录。
-              </div>
-              <div v-else class="space-y-1.5">
-                <div
-                  v-for="(run, idx) in selectedNode.runs"
-                  :key="run.id"
-                  class="px-2.5 py-2 rounded-md bg-slate-50/80 dark:bg-[#14171f] border border-slate-200/70 dark:border-[#262b38] text-[11.5px]"
+                <div class="flex items-center justify-between gap-2">
+                  <span class="font-semibold text-slate-800 dark:text-slate-100 tabular-nums">
+                    尝试 #{{ idx + 1 }} · @{{ run.profile }}
+                  </span>
+                  <span class="text-[11px] font-mono tabular-nums text-slate-500">
+                    {{ run.status }} · 耗时 {{ formatDurationRange(run.started_at, run.ended_at) }}
+                  </span>
+                </div>
+                <div class="text-[11px] text-slate-400 tabular-nums">
+                  开始：{{ formatTime(run.started_at) }}
+                  <span v-if="run.ended_at"> · 结束：{{ formatTime(run.ended_at) }}</span>
+                </div>
+                <p
+                  v-if="run.summary"
+                  class="text-[11.5px] text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-wrap"
                 >
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-medium text-slate-700 dark:text-slate-200 tabular-nums">
-                      尝试 #{{ idx + 1 }} · {{ run.profile }}
-                    </span>
-                    <span class="text-slate-500 tabular-nums">
-                      {{ run.status }} · {{ formatTime(run.started_at) }}
-                    </span>
-                  </div>
-                  <div v-if="run.error" class="text-rose-600 dark:text-rose-400 mt-1">
-                    {{ run.error }}
-                  </div>
+                  {{ run.summary }}
+                </p>
+                <div v-if="run.error" class="text-[11.5px] text-rose-600 dark:text-rose-400">
+                  异常：{{ run.error }}
                 </div>
               </div>
             </div>
-
-            <!-- Persistent Log Output -->
-            <div v-if="loadingNodeLog || loadedLogTaskId === selectedNode.task_id">
-              <div class="flex items-center justify-between mb-1">
-                <span class="text-[11.5px] font-medium text-slate-500">
-                  持久化 Worker 日志
-                </span>
-                <span v-if="nodeLogTruncated" class="text-[11px] text-amber-600">
-                  已截取尾部 64KB
-                </span>
-              </div>
-              <div
-                v-if="loadingNodeLog"
-                class="py-4 text-[12px] text-slate-400 flex items-center gap-2"
-              >
-                <Loader2 class="w-3.5 h-3.5 animate-spin" />
-                <span>正在读取日志文件...</span>
-              </div>
-              <pre
-                v-else
-                class="p-3 rounded-md bg-[#0f131a] text-slate-200 text-[11.5px] whitespace-pre-wrap break-all max-h-52 overflow-y-auto font-mono leading-relaxed"
-              >{{ nodeLogContent || '（日志文件为空）' }}</pre>
-            </div>
           </div>
 
-          <!-- Clue Comments & Composer -->
-          <div
-            class="lg:col-span-5 p-4 rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] flex flex-col justify-between gap-3"
-          >
+          <!-- Sub-Tab 4: Clue Comments & Composer -->
+          <div v-else class="p-4 flex flex-col justify-between gap-3">
             <div class="space-y-2.5">
-              <div class="flex items-center justify-between">
-                <span class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
-                  线索与协作留言 ({{ swarm.comments.length }})
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[12px] font-medium text-slate-600 dark:text-slate-300">
+                  协作线索记录
                 </span>
+                <div class="flex items-center gap-1 p-0.5 rounded bg-slate-100 dark:bg-[#222734] text-[11px]">
+                  <button
+                    type="button"
+                    :class="[
+                      'px-2 py-0.5 rounded transition-colors',
+                      clueFilterMode === 'all'
+                        ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-500',
+                    ]"
+                    @click="clueFilterMode = 'all'"
+                  >
+                    全部 ({{ swarm.comments.length }})
+                  </button>
+                  <button
+                    type="button"
+                    :class="[
+                      'px-2 py-0.5 rounded transition-colors',
+                      clueFilterMode === 'node'
+                        ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-500',
+                    ]"
+                    @click="clueFilterMode = 'node'"
+                  >
+                    当前节点
+                  </button>
+                </div>
               </div>
+
               <div
-                v-if="swarm.comments.length === 0"
-                class="py-6 text-center text-[12px] text-slate-400"
+                v-if="filteredComments.length === 0"
+                class="py-8 text-center text-[12px] text-slate-400 bg-slate-50/60 dark:bg-[#12151c] rounded-md border border-dashed border-slate-200 dark:border-[#272c3a]"
               >
-                暂无补充线索。可在下方写入最新核查信息。
+                暂无关联补充线索。可在下方追加最新核查信息。
               </div>
-              <div v-else class="space-y-2 max-h-72 overflow-y-auto pr-1">
+              <div v-else class="space-y-2 max-h-64 overflow-y-auto pr-1">
                 <div
-                  v-for="cm in swarm.comments"
+                  v-for="cm in filteredComments"
                   :key="cm.id"
                   class="p-2.5 rounded-md bg-slate-50 dark:bg-[#14171f] border border-slate-200/70 dark:border-[#262b38] text-[12px]"
                 >
                   <div class="flex items-center justify-between text-[11px] text-slate-400 mb-1">
                     <span class="font-medium text-slate-600 dark:text-slate-300">
                       {{ cm.author }}
+                      <span class="font-mono text-slate-400 ml-1">· {{ cm.task_id }}</span>
                     </span>
                     <span class="tabular-nums">{{ formatTime(cm.created_at) }}</span>
                   </div>
@@ -1063,13 +1193,13 @@ onUnmounted(() => {
               class="pt-3 border-t border-slate-100 dark:border-[#242936] space-y-2"
             >
               <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                <span>补充信息对后续待执行节点或重试生效，不会打断当前运行中 Worker</span>
+                <span>对后续待执行节点或重试生效</span>
                 <select
                   v-model="clueTargetMode"
                   class="h-6 px-1.5 rounded border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[11px] shrink-0"
                 >
-                  <option value="root">写入任务黑板</option>
-                  <option v-if="selectedNode" value="selected">写入当前节点</option>
+                  <option value="selected">写入当前节点 ({{ selectedNode.task_id }})</option>
+                  <option value="root">写入任务总黑板</option>
                 </select>
               </div>
               <div class="flex gap-2">

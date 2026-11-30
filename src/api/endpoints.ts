@@ -24,6 +24,8 @@ import type {
   SwarmListItem,
   SwarmNodeLogPayload,
   SwarmPrefillPayload,
+  SwarmTemplateItem,
+  SwarmTemplatePayload,
   TaskRunItem,
   ToolsetMetadataItem,
   WorkbenchAgentItem,
@@ -336,17 +338,39 @@ export const platformApi = {
     apiRequest<{ items: MgmtAuditItem[] }>('/api/v1/audit/management'),
 
   // 9. Multi-Agent Kanban Swarm Center (v2.2)
+  listSwarmTemplates: () =>
+    apiRequest<{ items: SwarmTemplateItem[] }>('/api/v1/swarms/templates'),
+  createSwarmTemplate: (payload: SwarmTemplatePayload) =>
+    apiRequest<{ template: SwarmTemplateItem }>('/api/v1/swarms/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSwarmTemplate: (templateId: string, payload: SwarmTemplatePayload) =>
+    apiRequest<{ template: SwarmTemplateItem }>(
+      `/api/v1/swarms/templates/${encodeURIComponent(templateId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteSwarmTemplate: (templateId: string) =>
+    apiRequest<{ ok: boolean }>(
+      `/api/v1/swarms/templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' }
+    ),
   getSwarmPrefill: (params?: {
     source_type?: string;
     source_id?: string;
     source_url?: string;
     parent_swarm_id?: string;
+    template_id?: string;
   }) => {
     const qs = new URLSearchParams();
     if (params?.source_type) qs.set('source_type', params.source_type);
     if (params?.source_id) qs.set('source_id', params.source_id);
     if (params?.source_url) qs.set('source_url', params.source_url);
     if (params?.parent_swarm_id) qs.set('parent_swarm_id', params.parent_swarm_id);
+    if (params?.template_id) qs.set('template_id', params.template_id);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiRequest<SwarmPrefillPayload>(`/api/v1/swarms/prefill${suffix}`);
   },

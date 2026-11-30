@@ -1960,5 +1960,259 @@ class BridgeStorage:
             cur = conn.execute("DELETE FROM swarm_index WHERE id = ?", (swarm_id,))
             return cur.rowcount > 0
 
+    # ==================== Kanban Swarm Task Templates ====================
+
+    BUILTIN_SWARM_TEMPLATES: List[Dict[str, Any]] = [
+        {
+            "id": "tpl-incident-triage",
+            "name": "高危告警失陷研判",
+            "label": "事件研判",
+            "category": "事件研判",
+            "mission_type": "incident_triage",
+            "description": "由多智能体直接沿用各自已配置 Profile 权限并行查证身份/告警时间线与终端/安全产品策略，经合规复核后输出带证据引用的逐项验收研判报告。",
+            "is_builtin": True,
+            "default_goal": "研判目标告警是否涉及真实账号或主机失陷，确认受影响对象并给出原始证据引用与缺口说明。",
+            "default_background": "请补充告警摘要、已知外联 IOC（IP/域名/文件哈希）、关联主机或账号线索：",
+            "default_scope": {
+                "tenant": "default",
+                "targets": [],
+                "time_window": "近 24 小时",
+                "constraints_note": "",
+            },
+            "default_criteria": [
+                {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
+                {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
+                {"id": "c3", "title": "给出结论、原始证据引用与未确认事项"},
+            ],
+            "default_workers": [
+                {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+                {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+            ],
+            "default_verifier": "biz-consult",
+            "default_synthesizer": "incident-triage",
+            "default_timeout_sec": 900,
+            "updated_at": "2026-11-28 08:00:00",
+        },
+        {
+            "id": "tpl-waf-false-positive",
+            "name": "安全策略与 WAF 误报排查",
+            "label": "策略核查",
+            "category": "策略核查",
+            "mission_type": "policy_tuning",
+            "description": "针对业务接口触发 WAF/EDR 拦截告警，并行核查请求报文特征、规则命中原因与历史流量基线，经合规复核后输出最小粒度例外加白建议。",
+            "is_builtin": True,
+            "default_goal": "核查目标业务接口或主机触发安全规则拦截是否为正常业务误报，并给出最小粒度例外加白或虚拟补丁方案。",
+            "default_background": "请补充触发拦截的规则 ID（如 CRS 942100）、请求 URI、参数名及关联业务工单编号：",
+            "default_scope": {
+                "tenant": "default",
+                "targets": [],
+                "time_window": "近 7 天",
+                "constraints_note": "例外策略须绑定具体 URI 与参数名，严禁直接全局关闭核心防护规则",
+            },
+            "default_criteria": [
+                {"id": "c1", "title": "复核触发拦截的原始请求载荷与规则匹配特征"},
+                {"id": "c2", "title": "确认调用来源与业务接口参数的合法性及历史流量基线"},
+                {"id": "c3", "title": "输出最小粒度加白方案、残余风险评估与回归验证要求"},
+            ],
+            "default_workers": [
+                {"profile": "sec-product-ops", "title": "WAF/防护规则命中与参数特征核查"},
+                {"profile": "incident-triage", "title": "源 IP 历史行为与关联攻击流量排查"},
+            ],
+            "default_verifier": "biz-consult",
+            "default_synthesizer": "sec-product-ops",
+            "default_timeout_sec": 720,
+            "updated_at": "2026-11-28 08:00:00",
+        },
+        {
+            "id": "tpl-biz-compliance-audit",
+            "name": "新业务上线安全合规联审",
+            "label": "合规联审",
+            "category": "合规联审",
+            "mission_type": "compliance_review",
+            "description": "针对新业务或对外 API 上线评审，联合核查接口暴露面、防护网关策略挂载与数据分级/合规基线满足情况，输出准入结论与整改清单。",
+            "is_builtin": True,
+            "default_goal": "全面评估目标新业务或对外 API 是否满足安全上线基线要求，列出必须整改项与防护加固清单。",
+            "default_background": "请补充待上线业务系统名称、对外暴露域名/API 列表、涉及敏感数据类型及变更工单号：",
+            "default_scope": {
+                "tenant": "default",
+                "targets": [],
+                "time_window": "近 30 天",
+                "constraints_note": "依据企业 API 安全上线规范与等级保护合规基线逐项取证核验",
+            },
+            "default_criteria": [
+                {"id": "c1", "title": "核查身份鉴权、接口限流与敏感字段脱敏合规性"},
+                {"id": "c2", "title": "确认 WAF、防爬与主机基线 Agent 策略已完整覆盖"},
+                {"id": "c3", "title": "汇总遗留风险敞口、上线准入结论与限期整改建议"},
+            ],
+            "default_workers": [
+                {"profile": "biz-consult", "title": "数据分级与安全合规基线差距核查"},
+                {"profile": "sec-product-ops", "title": "边界网关与安全产品策略覆盖核查"},
+            ],
+            "default_verifier": "incident-triage",
+            "default_synthesizer": "biz-consult",
+            "default_timeout_sec": 900,
+            "updated_at": "2026-11-28 08:00:00",
+        },
+    ]
+
+    def list_swarm_templates(self) -> List[Dict[str, Any]]:
+        builtins = copy.deepcopy(self.BUILTIN_SWARM_TEMPLATES)
+        custom = self._get_kv("swarm_templates", [])
+        if not isinstance(custom, list):
+            custom = []
+        builtin_ids = {t["id"] for t in builtins}
+        result = list(builtins)
+        for item in custom:
+            if isinstance(item, dict) and item.get("id") and item["id"] not in builtin_ids:
+                normalized = copy.deepcopy(item)
+                normalized["is_builtin"] = False
+                normalized.setdefault("label", normalized.get("category") or "自定义模板")
+                result.append(normalized)
+        return result
+
+    def get_swarm_template(self, template_id: str) -> Dict[str, Any]:
+        tid = (template_id or "").strip().lower()
+        for tpl in self.list_swarm_templates():
+            if tpl["id"] == tid:
+                return tpl
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务模板 [{template_id}]")
+
+    def save_swarm_template(
+        self,
+        template_id: str,
+        payload: Dict[str, Any],
+        *,
+        is_create: bool = False,
+    ) -> Dict[str, Any]:
+        slug = validate_slug(template_id, "协作任务模板标识")
+        builtin_ids = {t["id"] for t in self.BUILTIN_SWARM_TEMPLATES}
+        if slug in builtin_ids:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"系统内置基准模板 [{slug}] 不可直接修改，请复制为自定义模板后保存",
+            )
+
+        custom_list = self._get_kv("swarm_templates", [])
+        if not isinstance(custom_list, list):
+            custom_list = []
+
+        existing_idx = next(
+            (i for i, item in enumerate(custom_list) if isinstance(item, dict) and item.get("id") == slug),
+            -1,
+        )
+        if is_create and existing_idx != -1:
+            raise_api_error(409, ErrorCode.CONFLICT, f"任务模板标识 [{slug}] 已存在")
+        if not is_create and existing_idx == -1:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义任务模板 [{slug}]")
+
+        merged = dict(custom_list[existing_idx]) if existing_idx != -1 else {}
+        for k, v in (payload or {}).items():
+            if v is not None:
+                merged[k] = v
+
+        name = str(merged.get("name") or "").strip()[:80]
+        if not name:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板名称不能为空")
+
+        category = str(merged.get("category") or merged.get("label") or "事件研判").strip()[:32]
+        mission_type = str(merged.get("mission_type") or "incident_triage").strip()[:40]
+        description = str(merged.get("description") or "").strip()[:300]
+        default_goal = str(merged.get("default_goal") or "").strip()[:600]
+        default_background = str(merged.get("default_background") or "").strip()[:2000]
+
+        raw_scope = merged.get("default_scope") if isinstance(merged.get("default_scope"), dict) else {}
+        default_scope = {
+            "tenant": str(raw_scope.get("tenant") or "default").strip()[:64] or "default",
+            "targets": [
+                str(x).strip()
+                for x in (raw_scope.get("targets") or [])
+                if str(x).strip()
+            ][:12],
+            "time_window": str(raw_scope.get("time_window") or "近 24 小时").strip()[:64] or "近 24 小时",
+            "constraints_note": str(raw_scope.get("constraints_note") or "").strip()[:300],
+        }
+
+        raw_criteria = merged.get("default_criteria")
+        if not isinstance(raw_criteria, list):
+            raw_criteria = []
+        clean_criteria: List[Dict[str, str]] = []
+        for idx, c in enumerate(raw_criteria):
+            if not isinstance(c, dict):
+                continue
+            ctitle = str(c.get("title") or "").strip()[:200]
+            if ctitle:
+                cid = str(c.get("id") or f"c{idx + 1}").strip()[:16] or f"c{idx + 1}"
+                clean_criteria.append({"id": cid, "title": ctitle})
+        if not clean_criteria:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "任务模板至少需要保留 1 条有效的验收标准")
+
+        raw_workers = merged.get("default_workers")
+        if not isinstance(raw_workers, list):
+            raw_workers = []
+        clean_workers: List[Dict[str, str]] = []
+        for idx, w in enumerate(raw_workers[:4]):
+            if not isinstance(w, dict):
+                continue
+            p_slug = validate_slug(str(w.get("profile") or ""), "Worker 智能体 Profile")
+            w_title = str(w.get("title") or f"并行核查子任务 {idx + 1}").strip()[:80]
+            clean_workers.append({"profile": p_slug, "title": w_title})
+        if not clean_workers:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "任务模板至少需要配置 1 个并行 Worker 智能体")
+
+        verifier_slug = validate_slug(
+            str(merged.get("default_verifier") or "biz-consult"),
+            "核验节点 Profile",
+        )
+        synth_slug = validate_slug(
+            str(merged.get("default_synthesizer") or "incident-triage"),
+            "汇总节点 Profile",
+        )
+        timeout_sec = max(60, min(3600, int(merged.get("default_timeout_sec") or 900)))
+
+        record: Dict[str, Any] = {
+            "id": slug,
+            "name": name,
+            "label": category,
+            "category": category,
+            "mission_type": mission_type,
+            "description": description or f"{category}多智能体标准协作模板",
+            "is_builtin": False,
+            "default_goal": default_goal,
+            "default_background": default_background,
+            "default_scope": default_scope,
+            "default_criteria": clean_criteria,
+            "default_workers": clean_workers,
+            "default_verifier": verifier_slug,
+            "default_synthesizer": synth_slug,
+            "default_timeout_sec": timeout_sec,
+            "updated_at": _now_iso(),
+        }
+        if existing_idx == -1:
+            custom_list.append(record)
+        else:
+            custom_list[existing_idx] = record
+        self._set_kv("swarm_templates", custom_list)
+        return copy.deepcopy(record)
+
+    def delete_swarm_template(self, template_id: str) -> bool:
+        slug = validate_slug(template_id, "协作任务模板标识")
+        builtin_ids = {t["id"] for t in self.BUILTIN_SWARM_TEMPLATES}
+        if slug in builtin_ids:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"系统内置基准模板 [{slug}] 不可删除",
+            )
+        custom_list = self._get_kv("swarm_templates", [])
+        if not isinstance(custom_list, list):
+            custom_list = []
+        kept = [item for item in custom_list if not (isinstance(item, dict) and item.get("id") == slug)]
+        if len(kept) == len(custom_list):
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义任务模板 [{slug}]")
+        self._set_kv("swarm_templates", kept)
+        return True
+
 
 storage = BridgeStorage()
+

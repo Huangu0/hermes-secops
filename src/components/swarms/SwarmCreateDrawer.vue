@@ -2,9 +2,13 @@
 import { computed, ref, watch } from 'vue';
 import {
   AlertTriangle,
+  BookmarkPlus,
+  Check,
+  FileText,
   Link2,
   Loader2,
   Plus,
+  Settings2,
   ShieldCheck,
   Trash2,
   X,
@@ -15,17 +19,21 @@ import type {
   ProfileItem,
   SwarmDetail,
   SwarmPrefillPayload,
+  SwarmTemplateItem,
 } from '../../types';
 
 const props = defineProps<{
   open: boolean;
   launch?: PendingSwarmLaunch | null;
   profiles: ProfileItem[];
+  templates: SwarmTemplateItem[];
 }>();
 
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'created', swarm: SwarmDetail): void;
+  (e: 'open-templates', currentTemplateId?: string): void;
+  (e: 'templates-updated', items: SwarmTemplateItem[]): void;
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
 }>();
 
@@ -33,10 +41,13 @@ const loadingPrefill = ref(false);
 const submitting = ref(false);
 const formError = ref('');
 
+const selectedTemplateId = ref('tpl-incident-triage');
+const categoryLabel = ref('事件研判');
 const title = ref('');
 const missionType = ref('incident_triage');
 const goal = ref('');
 const background = ref('');
+const preservedContextBackground = ref('');
 const sourceType = ref('manual');
 const sourceId = ref('');
 const sourceUrl = ref('');
@@ -61,8 +72,23 @@ const verifier = ref('biz-consult');
 const synthesizer = ref('incident-triage');
 const timeoutSec = ref(900);
 
+// Inline "Save as Template" panel state
+const showSaveTemplateBox = ref(false);
+const saveTemplateMode = ref<'create' | 'update'>('create');
+const newTemplateName = ref('');
+const newTemplateCategory = ref('事件研判');
+const newTemplateDesc = ref('');
+const savingTemplate = ref(false);
+
 const enabledProfiles = computed(() =>
   props.profiles.filter((p) => p.enabled)
+);
+
+const activeTemplate = computed<SwarmTemplateItem | null>(
+  () =>
+    props.templates.find((t) => t.id === selectedTemplateId.value) ||
+    props.templates[0] ||
+    null
 );
 
 const selectedProfileSet = computed(() => {
@@ -81,22 +107,129 @@ function hasWriteToolset(p: ProfileItem): boolean {
   );
 }
 
+function extractLikelyTargets(rawText: string): string[] {
+  if (!rawText) return [];
+  const results: string[] = [];
+  const ipv4Re = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+  const alertOrHostRe = /\b(?:ALERT-[A-Z0-9-]+|TKT-[A-Z0-9-]+|(?:prod|host|srv|db|app|fin)-[a-zA-Z0-9._-]+)\b/g;
+  for (const m of rawText.match(ipv4Re) || []) {
+    if (!results.includes(m) && results.length < 6) results.push(m);
+  }
+  for (const m of rawText.match(alertOrHostRe) || []) {
+    if (!results.includes(m) && results.length < 6) results.push(m);
+  }
+  return results;
+}
+
+function composeBackgroundWithContext(
+  contextBg: string,
+  templateBg: string
+): string {
+  const ctx = (contextBg || '').trim();
+  const tpl = (templateBg || '').trim();
+  if (ctx && tpl && !ctx.includes(tpl)) {
+    return `${ctx}\n\n【模板核查补充要求】\n${tpl}`;
+  }
+  return ctx || tpl;
+}
+
+function applyTemplateConfig(
+  tpl: SwarmTemplateItem,
+  options?: { preserveContext?: boolean }
+) {
+  selectedTemplateId.value = tpl.id;
+  missionType.value = tpl.mission_type || 'incident_triage';
+  categoryLabel.value = tpl.category || tpl.label || '事件研判';
+
+  if (options?.preserveContext) {
+    // Keep launch title/targets if present, otherwise use template defaults
+    if (props.launch?.title) {
+      const baseContextTitle = props.launch.title.replace(/^协作研判\s*·\s*/, '');
+      title.value = `${tpl.name} · ${baseContextTitle}`.slice(0, 100);
+    }
+    if (props.launch?.goal) {
+      goal.value = props.launch.goal;
+    } else if (tpl.default_goal) {
+      goal.value = tpl.default_goal;
+    }
+    background.value = composeBackgroundWithContext(
+      preservedContextBackground.value,
+      tpl.default_background
+    );
+  } else {
+    if (tpl.default_goal) goal.value = tpl.default_goal;
+    background.value = composeBackgroundWithContext(
+      preservedContextBackground.value,
+      tpl.default_background
+    );
+  }
+
+  const scope = tpl.default_scope || {};
+  tenant.value = scope.tenant || 'default';
+  timeWindow.value = scope.time_window || '近 24 小时';
+  constraintsNote.value = scope.constraints_note || '';
+  if (!targetsInput.value.trim() && scope.targets?.length) {
+    targetsInput.value = scope.targets.join(', ');
+  }
+
+  if (tpl.default_criteria?.length) {
+    criteria.value = tpl.default_criteria.map((c, idx) => ({
+      id: c.id || `c${idx + 1}`,
+      title: c.title || '',
+    }));
+  }
+  if (tpl.default_workers?.length) {
+    workers.value = tpl.default_workers.map((w) => ({
+      profile: w.profile,
+      title: w.title,
+    }));
+  }
+  if (tpl.default_verifier) verifier.value = tpl.default_verifier;
+  if (tpl.default_synthesizer) synthesizer.value = tpl.default_synthesizer;
+  if (tpl.default_timeout_sec) timeoutSec.value = tpl.default_timeout_sec;
+}
+
 function applyPrefill(data: SwarmPrefillPayload) {
+  const tpl = data.template;
+  selectedTemplateId.value = tpl?.id || props.launch?.templateId || 'tpl-incident-triage';
+  missionType.value = tpl?.mission_type || 'incident_triage';
+  categoryLabel.value = tpl?.category || tpl?.label || '事件研判';
+
   title.value = data.title || '';
-  missionType.value = data.template?.mission_type || 'incident_triage';
-  goal.value = data.goal || '';
-  background.value = data.background || '';
+  goal.value = data.goal || tpl?.default_goal || '';
   sourceType.value = data.source_type || 'manual';
   sourceId.value = data.source_id || '';
   sourceUrl.value = data.source_url || '';
   parentSwarmIds.value = [...(data.parent_swarm_ids || [])];
 
-  tenant.value = data.scope?.tenant || 'default';
-  targetsInput.value = (
-    data.scope?.targets?.length ? data.scope.targets : data.related_objects || []
-  ).join(', ');
-  timeWindow.value = data.scope?.time_window || '近 24 小时';
-  constraintsNote.value = data.scope?.constraints_note || '';
+  // Track dynamic context background from launch or alert/parent prefill
+  const launchBg = (props.launch?.background || '').trim();
+  const prefillBg = (data.background || '').trim();
+  const tplDefaultBg = (tpl?.default_background || '').trim();
+  if (launchBg) {
+    preservedContextBackground.value = launchBg;
+  } else if (prefillBg && prefillBg !== tplDefaultBg) {
+    preservedContextBackground.value = prefillBg;
+  } else {
+    preservedContextBackground.value = '';
+  }
+
+  background.value = composeBackgroundWithContext(
+    preservedContextBackground.value,
+    tplDefaultBg
+  );
+
+  tenant.value = data.scope?.tenant || tpl?.default_scope?.tenant || 'default';
+  const baseTargets = data.scope?.targets?.length
+    ? data.scope.targets
+    : data.related_objects?.length
+      ? data.related_objects
+      : extractLikelyTargets(preservedContextBackground.value);
+  targetsInput.value = baseTargets.join(', ');
+  timeWindow.value =
+    data.scope?.time_window || tpl?.default_scope?.time_window || '近 24 小时';
+  constraintsNote.value =
+    data.scope?.constraints_note ?? tpl?.default_scope?.constraints_note ?? '';
 
   criteria.value =
     data.criteria && data.criteria.length > 0
@@ -110,7 +243,6 @@ function applyPrefill(data: SwarmPrefillPayload) {
           { id: 'c3', title: '给出结论、原始证据引用与未确认事项' },
         ];
 
-  const tpl = data.template;
   if (tpl?.default_workers?.length) {
     workers.value = tpl.default_workers.map((w) => ({
       profile: w.profile,
@@ -122,16 +254,22 @@ function applyPrefill(data: SwarmPrefillPayload) {
   if (tpl?.default_timeout_sec) timeoutSec.value = tpl.default_timeout_sec;
 
   // Apply explicit client-side launch overrides (e.g. from ChatWorkspace handoff)
-  if (props.launch?.title && !title.value) {
-    title.value = props.launch.title;
+  if (props.launch?.title) {
+    if (props.launch?.templateId && tpl?.name) {
+      const cleanSessionTitle = props.launch.title.replace(/^协作研判\s*·\s*/, '');
+      title.value = `${tpl.name} · ${cleanSessionTitle}`.slice(0, 100);
+    } else if (!title.value) {
+      title.value = props.launch.title;
+    }
   }
-  if (props.launch?.background && !background.value) {
-    background.value = props.launch.background;
+  if (props.launch?.goal) {
+    goal.value = props.launch.goal;
   }
 }
 
 async function initDrawer() {
   formError.value = '';
+  showSaveTemplateBox.value = false;
   loadingPrefill.value = true;
   try {
     const prefill = await platformApi.getSwarmPrefill({
@@ -139,6 +277,7 @@ async function initDrawer() {
       source_id: props.launch?.sourceId,
       source_url: props.launch?.sourceUrl,
       parent_swarm_id: props.launch?.parentSwarmId,
+      template_id: props.launch?.templateId,
     });
     applyPrefill(prefill);
   } catch (err) {
@@ -157,6 +296,118 @@ watch(
     }
   }
 );
+
+function handleSelectTemplate(tpl: SwarmTemplateItem) {
+  applyTemplateConfig(tpl, { preserveContext: true });
+  emit('toast', `已套用模板「${tpl.name}」的验收标准与智能体分工`, 'info');
+}
+
+function toggleSaveAsTemplate() {
+  showSaveTemplateBox.value = !showSaveTemplateBox.value;
+  if (showSaveTemplateBox.value) {
+    const cur = activeTemplate.value;
+    if (cur && !cur.is_builtin) {
+      saveTemplateMode.value = 'update';
+      newTemplateName.value = cur.name;
+      newTemplateCategory.value = cur.category || categoryLabel.value;
+      newTemplateDesc.value = cur.description || '';
+    } else {
+      saveTemplateMode.value = 'create';
+      newTemplateName.value = title.value.trim()
+        ? `${title.value.trim().slice(0, 24)}模板`
+        : '';
+      newTemplateCategory.value = categoryLabel.value || '事件研判';
+      newTemplateDesc.value = goal.value.trim().slice(0, 120);
+    }
+  }
+}
+
+async function handleSaveAsTemplate() {
+  formError.value = '';
+  const tName = newTemplateName.value.trim();
+  if (!tName) {
+    formError.value = '请填写要保存的任务模板名称。';
+    return;
+  }
+  const cleanedCriteria = criteria.value
+    .map((c, idx) => ({
+      id: (c.id || `c${idx + 1}`).trim(),
+      title: c.title.trim(),
+    }))
+    .filter((c) => c.title.length > 0);
+  if (cleanedCriteria.length === 0) {
+    formError.value = '保存为模板前请至少保留一条有效的验收标准。';
+    return;
+  }
+  const cleanedWorkers = workers.value
+    .map((w, idx) => ({
+      profile: w.profile.trim(),
+      title: w.title.trim() || `并行核查子任务 ${idx + 1}`,
+    }))
+    .filter((w) => w.profile.length > 0);
+  if (cleanedWorkers.length === 0) {
+    formError.value = '保存为模板前请至少配置一个并行 Worker 智能体。';
+    return;
+  }
+
+  savingTemplate.value = true;
+  try {
+    const payload = {
+      name: tName,
+      category: newTemplateCategory.value.trim() || categoryLabel.value || '事件研判',
+      mission_type: missionType.value || 'incident_triage',
+      description:
+        newTemplateDesc.value.trim() ||
+        goal.value.trim().slice(0, 140) ||
+        `${tName}标准多智能体协作流程`,
+      default_goal: goal.value.trim(),
+      default_background: background.value.trim(),
+      default_scope: {
+        tenant: tenant.value.trim() || 'default',
+        targets: [],
+        time_window: timeWindow.value.trim() || '近 24 小时',
+        constraints_note: constraintsNote.value.trim(),
+      },
+      default_criteria: cleanedCriteria,
+      default_workers: cleanedWorkers,
+      default_verifier: verifier.value,
+      default_synthesizer: synthesizer.value,
+      default_timeout_sec: Math.max(
+        60,
+        Math.min(3600, Number(timeoutSec.value) || 900)
+      ),
+    };
+
+    let savedTpl: SwarmTemplateItem;
+    if (
+      saveTemplateMode.value === 'update' &&
+      activeTemplate.value &&
+      !activeTemplate.value.is_builtin
+    ) {
+      const res = await platformApi.updateSwarmTemplate(
+        activeTemplate.value.id,
+        payload
+      );
+      savedTpl = res.template;
+      emit('toast', `已更新任务模板「${savedTpl.name}」`, 'success');
+    } else {
+      const res = await platformApi.createSwarmTemplate(payload);
+      savedTpl = res.template;
+      emit('toast', `已将当前配置另存为模板「${savedTpl.name}」`, 'success');
+    }
+
+    const listRes = await platformApi.listSwarmTemplates();
+    emit('templates-updated', listRes.items);
+    selectedTemplateId.value = savedTpl.id;
+    categoryLabel.value = savedTpl.category || savedTpl.label;
+    showSaveTemplateBox.value = false;
+  } catch (err) {
+    formError.value =
+      err instanceof Error ? err.message : '保存任务模板失败';
+  } finally {
+    savingTemplate.value = false;
+  }
+}
 
 function clearSourceReference() {
   sourceType.value = 'manual';
@@ -178,8 +429,9 @@ function removeCriterion(index: number) {
 function addWorker() {
   if (workers.value.length >= 4) return;
   const fallback =
-    enabledProfiles.value[workers.value.length % Math.max(enabledProfiles.value.length, 1)]
-      ?.name || 'incident-triage';
+    enabledProfiles.value[
+      workers.value.length % Math.max(enabledProfiles.value.length, 1)
+    ]?.name || 'incident-triage';
   workers.value.push({
     profile: fallback,
     title: `并行核查子任务 ${workers.value.length + 1}`,
@@ -248,7 +500,10 @@ async function handleSubmit() {
       workers: cleanedWorkers,
       verifier: verifier.value,
       synthesizer: synthesizer.value,
-      timeout_sec: Math.max(60, Math.min(3600, Number(timeoutSec.value) || 900)),
+      timeout_sec: Math.max(
+        60,
+        Math.min(3600, Number(timeoutSec.value) || 900)
+      ),
       idempotency_key: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     });
     emit('toast', '协作任务已创建并进入原生看板调度', 'success');
@@ -270,7 +525,7 @@ async function handleSubmit() {
       @click.self="emit('close')"
     >
       <aside
-        class="w-full max-w-[620px] h-full bg-white dark:bg-[#181b22] border-l border-slate-200 dark:border-[#2a2f3c] flex flex-col shadow-xl"
+        class="w-full max-w-[650px] h-full bg-white dark:bg-[#181b22] border-l border-slate-200 dark:border-[#2a2f3c] flex flex-col shadow-xl"
       >
         <!-- Drawer Header -->
         <div
@@ -313,6 +568,69 @@ async function handleSubmit() {
               <span>{{ formError }}</span>
             </div>
 
+            <!-- 0. Task Template Switcher Section -->
+            <section
+              class="p-3.5 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] space-y-2.5"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <FileText class="w-3.5 h-3.5 text-[#1476ff] shrink-0" />
+                  <span class="text-[12px] font-medium text-slate-800 dark:text-slate-200">
+                    选择协作任务模板（一键套用目标、验收标准与分工）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="text-[11.5px] text-[#1476ff] hover:underline inline-flex items-center gap-1 shrink-0 whitespace-nowrap"
+                  @click="emit('open-templates', selectedTemplateId)"
+                >
+                  <Settings2 class="w-3.5 h-3.5" />
+                  <span>管理模板库 ({{ templates.length }})</span>
+                </button>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  v-for="tpl in templates"
+                  :key="tpl.id"
+                  type="button"
+                  :class="[
+                    'p-2.5 rounded-md border text-left transition-colors flex flex-col justify-between gap-1',
+                    selectedTemplateId === tpl.id
+                      ? 'bg-white dark:bg-[#1d222e] border-[#1476ff] text-slate-900 dark:text-slate-100'
+                      : 'bg-white/70 dark:bg-[#181b22] border-slate-200/80 dark:border-[#2a2f3c] hover:border-slate-300 dark:hover:border-[#3b4254] text-slate-700 dark:text-slate-300',
+                  ]"
+                  @click="handleSelectTemplate(tpl)"
+                >
+                  <div class="flex items-center justify-between gap-1.5">
+                    <span class="text-[12.5px] font-medium truncate">
+                      {{ tpl.name }}
+                    </span>
+                    <Check
+                      v-if="selectedTemplateId === tpl.id"
+                      class="w-3.5 h-3.5 text-[#1476ff] shrink-0"
+                    />
+                  </div>
+                  <div class="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                    {{ tpl.category || tpl.label }} · {{ tpl.default_workers.length }} 节点 · {{ tpl.default_criteria.length }} 项标准
+                  </div>
+                </button>
+              </div>
+
+              <div
+                v-if="activeTemplate?.description"
+                class="text-[11.5px] text-slate-500 dark:text-slate-400 leading-relaxed"
+              >
+                {{ activeTemplate.description }}
+                <span
+                  v-if="preservedContextBackground"
+                  class="text-[#1476ff] dark:text-[#6ea8ff] ml-1"
+                >
+                  · 已自动融合当前会话/告警上下文
+                </span>
+              </div>
+            </section>
+
             <!-- 1. Name & Type -->
             <section class="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div class="sm:col-span-2">
@@ -338,7 +656,7 @@ async function handleSubmit() {
                 <div
                   class="h-9 px-3 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171f] text-[13px] text-slate-700 dark:text-slate-300 flex items-center justify-between"
                 >
-                  <span>事件研判</span>
+                  <span class="truncate">{{ categoryLabel }}</span>
                   <span class="text-[11px] font-mono text-slate-400">v2.2</span>
                 </div>
               </div>
@@ -416,13 +734,13 @@ async function handleSubmit() {
               <div class="space-y-1.5">
                 <div
                   v-for="(item, idx) in criteria"
-                  :key="item.id"
+                  :key="idx"
                   class="flex items-center gap-2"
                 >
                   <span
                     class="w-7 text-right text-[11.5px] font-mono text-slate-400 shrink-0 tabular-nums"
                   >
-                    {{ item.id }}
+                    {{ item.id || `c${idx + 1}` }}
                   </span>
                   <input
                     v-model="item.title"
@@ -669,6 +987,80 @@ async function handleSubmit() {
                 </div>
               </div>
             </section>
+
+            <!-- Inline Save-as-Template Box -->
+            <section
+              v-if="showSaveTemplateBox"
+              class="p-3.5 rounded-lg border border-[#1476ff]/40 bg-[#1476ff]/5 dark:bg-[#1476ff]/10 space-y-2.5"
+            >
+              <div class="flex items-center justify-between">
+                <span class="text-[12.5px] font-medium text-slate-900 dark:text-slate-100">
+                  将当前抽屉中的目标、验收标准与分工保存为任务模板
+                </span>
+                <button
+                  type="button"
+                  class="text-[11.5px] text-slate-400 hover:text-slate-600"
+                  @click="showSaveTemplateBox = false"
+                >
+                  收起
+                </button>
+              </div>
+
+              <div
+                v-if="activeTemplate && !activeTemplate.is_builtin"
+                class="flex items-center gap-3 text-[12px]"
+              >
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    v-model="saveTemplateMode"
+                    type="radio"
+                    value="update"
+                  />
+                  <span>覆盖更新当前模板（{{ activeTemplate.name }}）</span>
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    v-model="saveTemplateMode"
+                    type="radio"
+                    value="create"
+                  />
+                  <span>另存为新模板</span>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <input
+                  v-model="newTemplateName"
+                  type="text"
+                  placeholder="输入模板名称（必填）..."
+                  class="sm:col-span-2 h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12.5px]"
+                />
+                <input
+                  v-model="newTemplateCategory"
+                  type="text"
+                  placeholder="分类（如：事件研判）"
+                  class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12.5px]"
+                />
+              </div>
+
+              <div class="flex items-center gap-2">
+                <input
+                  v-model="newTemplateDesc"
+                  type="text"
+                  placeholder="选填：简要描述该模板适用的研判或排查场景..."
+                  class="flex-1 h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12px]"
+                />
+                <button
+                  type="button"
+                  :disabled="savingTemplate"
+                  class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64db] disabled:opacity-50 text-white text-[12px] font-medium inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                  @click="handleSaveAsTemplate"
+                >
+                  <Loader2 v-if="savingTemplate" class="w-3.5 h-3.5 animate-spin" />
+                  <span>确认保存模板</span>
+                </button>
+              </div>
+            </section>
           </template>
         </div>
 
@@ -676,9 +1068,16 @@ async function handleSubmit() {
         <div
           class="h-14 shrink-0 px-5 border-t border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] flex items-center justify-between gap-3"
         >
-          <span class="text-[11.5px] text-slate-500">
-            提交后将在独立 Kanban 看板中自动派发执行
-          </span>
+          <button
+            type="button"
+            :disabled="loadingPrefill"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-white dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5 whitespace-nowrap"
+            @click="toggleSaveAsTemplate"
+          >
+            <BookmarkPlus class="w-3.5 h-3.5 text-[#1476ff]" />
+            <span>{{ showSaveTemplateBox ? '取消存模板' : '另存为模板' }}</span>
+          </button>
+
           <div class="flex items-center gap-2">
             <button
               type="button"
