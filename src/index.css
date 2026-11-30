@@ -33,6 +33,55 @@
   line-height: 1.65;
 }
 
+/* TinyRobot TrContainer floating assistant theme alignment */
+.secops-tr-container {
+  --tr-container-bg-color: #ffffff;
+  --tr-container-border-color: #e2e8f0;
+  --tr-container-title-color: #0f172a;
+  --tr-container-width: min(460px, 100vw);
+  --tr-container-header-padding: 6px 14px 10px;
+  --tr-container-header-padding-fullscreen: 8px 24px 12px;
+  --tr-container-header-operations-gap: 4px;
+  --tr-z-index-fixed: 40;
+  box-shadow: -8px 0 28px rgba(15, 23, 42, 0.12);
+}
+
+html.dark .secops-tr-container {
+  --tr-container-bg-color: #181b22;
+  --tr-container-border-color: #2a2f3c;
+  --tr-container-title-color: #f1f5f9;
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.45);
+}
+
+html.dark .secops-tr-container .tr-container__dragging-bar {
+  background-color: #394152;
+}
+
+.secops-tr-container .tr-container__header {
+  border-bottom: 1px solid var(--tr-container-border-color);
+}
+
+.secops-tr-container .tr-container__footer {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--tr-container-border-color);
+  background-color: var(--tr-container-bg-color);
+}
+
+.secops-tr-container.fullscreen .tr-container__dragging-bar-wrapper {
+  display: none;
+}
+
+.secops-tr-container .tr-bubble__content {
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.secops-tr-container .tr-suggestion-pills__item {
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 4px 12px;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

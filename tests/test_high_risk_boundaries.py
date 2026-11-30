@@ -1643,6 +1643,152 @@ async def b18_swarm_dispatch_lock_idempotency_and_validation_guards() -> str:
     return "verified Swarm idempotency dedup, dispatch skip lock, parent prefill inheritance, 503/400/404/409 guards"
 
 
+async def b19_floating_assistant_tinyrobot_and_page_context_boundaries() -> str:
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent
+    fa_vue = (root / "src" / "components" / "FloatingAssistant.vue").read_text(encoding="utf-8")
+    cw_vue = (root / "src" / "components" / "ChatWorkspace.vue").read_text(encoding="utf-8")
+    app_vue = (root / "src" / "App.vue").read_text(encoding="utf-8")
+    mc_vue = (root / "src" / "components" / "MessageContent.vue").read_text(encoding="utf-8")
+    css_txt = (root / "src" / "index.css").read_text(encoding="utf-8")
+
+    # 1. TinyRobot floating assistant component contract + shared store + self-exclusion guard
+    for symbol in ("TrContainer", "TrBubble", "TrPrompts", "TrSuggestionPills", "TrSuggestionPillButton", "TrSender"):
+        assert symbol in fa_vue, f"FloatingAssistant.vue missing TinyRobot symbol: {symbol}"
+    assert "useChatSessionStore" in fa_vue and "useChatSessionStore" in cw_vue, "Shared chatSessionStore missing"
+    assert 'data-floating-assistant="true"' in fa_vue, "Missing self-exclusion marker data-floating-assistant"
+    assert "MessageContent" in fa_vue and "MessageContent" in cw_vue, "Shared MessageContent missing"
+    assert "FloatingAssistant" in app_vue and "mainStageRef" in app_vue, "App.vue missing FloatingAssistant mount"
+    assert "parseMessageWithPageContext" in mc_vue, "MessageContent.vue missing context parser"
+
+    # 2. CSS contract: TinyRobot container tokens & z-index layering without !important
+    assert ".secops-tr-container" in css_txt and "--tr-z-index-fixed: 40" in css_txt, css_txt
+    assert "html.dark .secops-tr-container" in css_txt, "Missing dark theme tokens for TrContainer"
+    assert "!important" not in css_txt, "Unexpected !important in src/index.css"
+
+    # 3. Execute real TypeScript logic in src/services/pageContext.ts via tsx
+    ts_probe = """
+import assert from 'node:assert/strict';
+import {
+  captureCurrentPageContext,
+  formatMessageWithPageContext,
+  getQuickPromptsForView,
+  parseMessageWithPageContext,
+} from './src/services/pageContext.ts';
+
+// Minimal DOM & window globals for captureCurrentPageContext
+const makeNode = (opts: any) => ({
+  nodeType: opts.nodeType ?? 1,
+  tagName: opts.tagName ?? 'DIV',
+  textContent: opts.textContent ?? '',
+  hidden: !!opts.hidden,
+  childNodes: opts.childNodes ?? [],
+  selectedOptions: opts.selectedOptions ?? [],
+  value: opts.value ?? '',
+  _attrs: opts.attrs ?? {},
+  getAttribute(k: string) { return this._attrs[k] ?? null; },
+  closest(sel: string) {
+    if (sel === '[data-floating-assistant="true"]' && this._attrs['data-floating-assistant'] === 'true') return this;
+    return null;
+  },
+  querySelectorAll(sel: string) { return opts.queryMap?.[sel] ?? []; },
+});
+
+(globalThis as any).Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+(globalThis as any).window = {
+  location: { pathname: '/', search: '' },
+  getComputedStyle: (el: any) => el._style ?? { display: 'block', visibility: 'visible' },
+  getSelection: () => ({
+    isCollapsed: false,
+    anchorNode: makeNode({ nodeType: 1 }),
+    toString: () => '  可疑主机 10.20.30.40 外联告警  ',
+  }),
+};
+
+const h1 = makeNode({ tagName: 'H1', textContent: '协作任务中心' });
+const hiddenSecret = makeNode({ tagName: 'DIV', _style: { display: 'none', visibility: 'visible' }, textContent: 'HIDDEN_SECRET_TEXT' });
+const assistantLeak = makeNode({ tagName: 'DIV', attrs: { 'data-floating-assistant': 'true' }, textContent: 'ASSISTANT_SELF_TEXT' });
+assistantLeak.childNodes = [makeNode({ nodeType: 3, textContent: 'ASSISTANT_SELF_TEXT' })];
+const tableRow = makeNode({
+  tagName: 'TR',
+  queryMap: {
+    ':scope > th, :scope > td': [
+      makeNode({ tagName: 'TD', textContent: 'SWARM-001' }),
+      makeNode({ tagName: 'TD', textContent: 'running' }),
+    ],
+  },
+});
+const bodyPara = makeNode({ tagName: 'P', childNodes: [makeNode({ nodeType: 3, textContent: '检测到异常外联行为，建议复核防火墙日志。' })] });
+const mainEl = makeNode({
+  tagName: 'MAIN',
+  childNodes: [bodyPara, tableRow, hiddenSecret, assistantLeak],
+  queryMap: {
+    'h1, h2, h3, [data-page-title]': [h1],
+    'select': [makeNode({ tagName: 'SELECT', selectedOptions: [{ textContent: '运行中' }] })],
+    'input[type="text"], input[type="search"], textarea': [makeNode({ tagName: 'INPUT', attrs: { placeholder: '搜索关键词' }, value: '10.20.30.40' })],
+  },
+});
+
+const captured = captureCurrentPageContext('swarms', mainEl as any);
+assert.equal(captured.viewId, 'swarms');
+assert.equal(captured.title, '协作任务中心');
+assert.equal(captured.selectedText, '可疑主机 10.20.30.40 外联告警');
+assert.ok(captured.excerpt.includes('SWARM-001 | running'), captured.excerpt);
+assert.ok(captured.excerpt.includes('当前选项：运行中'), captured.excerpt);
+assert.ok(captured.excerpt.includes('搜索关键词：10.20.30.40'), captured.excerpt);
+assert.ok(!captured.excerpt.includes('ASSISTANT_SELF_TEXT'), 'Must exclude floating assistant DOM');
+assert.ok(!captured.excerpt.includes('HIDDEN_SECRET_TEXT'), 'Must exclude hidden DOM');
+
+// Truncation cap (> 3200 chars)
+const hugeNode = makeNode({
+  tagName: 'MAIN',
+  childNodes: [makeNode({ tagName: 'P', childNodes: [makeNode({ nodeType: 3, textContent: 'X'.repeat(4000) })] })],
+});
+const bigCtx = captureCurrentPageContext('tasks', hugeNode as any);
+assert.equal(bigCtx.truncated, true);
+assert.ok(bigCtx.excerpt.length <= 3205, String(bigCtx.excerpt.length));
+
+// Selection inside floating assistant must be ignored
+(globalThis as any).window.getSelection = () => ({
+  isCollapsed: false,
+  anchorNode: assistantLeak,
+  toString: () => 'INSIDE_ASSISTANT_SELECTION',
+});
+const safeCtx = captureCurrentPageContext('agents', mainEl as any);
+assert.equal(safeCtx.selectedText, '');
+
+// Round-trip formatMessageWithPageContext -> parseMessageWithPageContext
+const formatted = formatMessageWithPageContext('请总结当前风险', captured);
+const parsed = parseMessageWithPageContext(formatted);
+assert.ok(parsed !== null);
+assert.equal(parsed.header, '协作任务 · 协作任务中心');
+assert.equal(parsed.userText, '请总结当前风险');
+assert.ok(parsed.body.includes('SWARM-001 | running'));
+
+// Plain and malformed messages must return null
+assert.equal(parseMessageWithPageContext('普通消息'), null);
+assert.equal(parseMessageWithPageContext('[页面上下文 | 未闭合'), null);
+
+// All 8 views have non-empty quick prompts
+for (const vid of ['chat', 'swarms', 'agents', 'skills', 'tools', 'knowledge', 'tasks', 'models'] as const) {
+  const qs = getQuickPromptsForView(vid);
+  assert.ok(qs.length >= 3, `Expected >=3 quick prompts for ${vid}`);
+}
+console.log('TSX_PAGE_CONTEXT_OK');
+"""
+    proc = subprocess.run(
+        ["npx", "tsx", "-e", ts_probe],
+        cwd=str(root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0 and "TSX_PAGE_CONTEXT_OK" in proc.stdout, (proc.returncode, proc.stdout)
+    return "verified TinyRobot TrContainer/TrSender/TrBubble contract, dark tokens, DOM/selection isolation & pageContext round-trip"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -1667,6 +1813,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B16", "Swarm Synthesizer Schema 校验、安全 URL 协议与日志路径隔离", b16_swarm_synthesizer_schema_and_path_url_guards),
         ("L4-B17", "Swarm 终态归档守卫(运行中 409)与无损还原状态机校验", b17_swarm_archive_terminal_and_restore_guard),
         ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
+        ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
     ]
 
     results: List[BoundaryResult] = []

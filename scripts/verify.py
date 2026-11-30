@@ -99,6 +99,16 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
         ["L0", "L1", "L3", "L4"],
     ),
     (
+        "floating-assistant",
+        [
+            "src/components/FloatingAssistant.vue",
+            "src/components/MessageContent.vue",
+            "src/stores/chatSessionStore.ts",
+            "src/services/pageContext.ts",
+        ],
+        ["L0", "L1", "L4"],
+    ),
+    (
         "swarms",
         [
             "backend/main.py",

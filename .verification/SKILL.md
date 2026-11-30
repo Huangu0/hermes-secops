@@ -38,7 +38,7 @@ description: Hermes SecOps v1.2 可持续风险驱动验证工程技能。任何
 | :--- | :--- | :--- |
 | 前端 / 代理（`preview`） | `.venv/bin/python scripts/verify.py run --layer L0` + `--layer L1 --group preview` | `vue-tsc`、`vite build`、Preview Host 放行、全模块无 400 |
 | 后端 / Bridge / 鉴权（`auth`） | `.venv/bin/python scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、Python `3.14` 与锁定版本、RBAC 越权、`X-Bridge-Token` |
-| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 18 项高风险边界、四版本锁定与双平台一致性单测（< 2s） |
+| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 19 项高风险边界、四版本锁定与双平台一致性单测（< 3s） |
 | 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E（含 `swarms`） |
 | 重大变更 / 发布前 / 多域改动 | `.venv/bin/python scripts/verify.py run --layer all` | 全量串行执行 `L3 -> L0 -> L4 -> L1` |
 

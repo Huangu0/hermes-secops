@@ -22,7 +22,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Coroutine, List, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Optional
 
 import httpx
 import websockets
@@ -1523,12 +1523,101 @@ async def tc_j4_swarm_list_prefill_idempotency_and_guards(client: httpx.AsyncCli
     return f"Swarm {sid} idempotency/list/pagination/parent-prefill/{child_id} & 400/404/409/503 guards verified"
 
 
+# ==================== Suite K: Floating Assistant (TinyRobot + Page Context) ====================
+
+
+async def tc_k1_floating_assistant_vite_modules(client: httpx.AsyncClient) -> str:
+    h = "ais-dev-preview-check.asia-northeast1.run.app"
+    headers = {"Host": h, "Origin": f"https://{h}", "Referer": f"https://{h}/"}
+
+    targets = [
+        "/src/components/FloatingAssistant.vue",
+        "/src/components/MessageContent.vue",
+        "/src/stores/chatSessionStore.ts",
+        "/src/services/pageContext.ts",
+        "/src/App.vue",
+    ]
+    bodies: Dict[str, str] = {}
+    for path in targets:
+        r = await client.get(path, headers=headers)
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        bodies[path] = r.text
+
+    fa_js = bodies["/src/components/FloatingAssistant.vue"]
+    for sym in ("TrContainer", "TrBubble", "TrPrompts", "TrSuggestionPills", "TrSender"):
+        assert sym in fa_js, f"Compiled FloatingAssistant.vue missing TinyRobot symbol: {sym}"
+    assert "captureCurrentPageContext" in fa_js and "useChatSessionStore" in fa_js, fa_js[:300]
+
+    pc_js = bodies["/src/services/pageContext.ts"]
+    assert "formatMessageWithPageContext" in pc_js and "parseMessageWithPageContext" in pc_js, pc_js[:300]
+    assert "FloatingAssistant" in bodies["/src/App.vue"]
+    return f"all {len(targets)} floating-assistant Vite modules loaded (200) with TinyRobot + pageContext bindings"
+
+
+async def tc_k2_floating_assistant_page_context_sync(client: httpx.AsyncClient) -> str:
+    # 1. Create a vrf- conversation representing the active session synced between ChatWorkspace and FloatingAssistant
+    cr = await client.post(
+        "/api/v1/conversations",
+        json={"profile": "incident-triage", "title": "vrf-floating-assistant-sync"},
+    )
+    assert cr.status_code == 200, cr.text
+    conv_id = cr.json()["conversation"]["id"]
+
+    # 2. Send a structured page-context message formatted identically to pageContext.ts over 1:1 WS
+    context_payload = (
+        "[页面上下文 | 协作任务 · 协作任务中心]\n"
+        "当前页面：协作任务（swarms）\n"
+        "抓取时间：21:20:00\n"
+        "关键标题：协作任务中心 / 验收清单\n"
+        "用户划选片段：\n"
+        "可疑主机 10.88.12.7 异常外联\n"
+        "页面内容摘要：\n"
+        "VRF-SWARM-CTX | running | 2/3 节点完成\n"
+        "[/页面上下文]\n\n"
+        "请结合当前协作任务页面内容总结风险与下一步动作"
+    )
+
+    deltas: List[str] = []
+    uri = f"{WS_BASE_URL}/ws/v1/conversations/{conv_id}?after_seq=0"
+    try:
+        async with websockets.connect(uri, open_timeout=10) as ws:
+            ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            assert ready["type"] == "status" and ready["state"] == "ready", ready
+
+            await ws.send(json.dumps({"type": "send_message", "text": context_payload}))
+            while True:
+                ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=60))
+                if ev["type"] == "text_delta":
+                    deltas.append(ev["delta"])
+                elif ev["type"] == "error":
+                    raise AssertionError(f"Floating assistant WS error: {ev}")
+                elif ev["type"] == "turn_end":
+                    break
+
+        full_reply = "".join(deltas)
+        assert len(full_reply) > 15, full_reply
+
+        # 3. Verify SQLite history synced for both FloatingAssistant and ChatWorkspace views
+        hist = (await client.get(f"/api/v1/conversations/{conv_id}/messages?after_seq=0")).json()
+        user_msgs = [m for m in hist["items"] if m["role"] == "user"]
+        assistant_msgs = [m for m in hist["items"] if m["role"] == "assistant" and m["event_type"] == "text"]
+        assert len(user_msgs) >= 1 and len(assistant_msgs) >= 1, hist
+        saved_user = user_msgs[-1]["content"] or ""
+        assert saved_user.startswith("[页面上下文 | 协作任务 · 协作任务中心]"), saved_user
+        assert "[/页面上下文]" in saved_user and "请结合当前协作任务页面内容总结风险与下一步动作" in saved_user
+        assert "<conversation_history" not in saved_user
+    finally:
+        await client.patch(f"/api/v1/conversations/{conv_id}/archive")
+
+    return f"conv={conv_id} page-context turn streamed ({len(full_reply)} chars) & synced to SQLite"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
         "--group",
         default="",
-        help="Comma-separated core domain groups to run: auth,profile,chat,kb-skill,task,preview,swarms (default: all)",
+        help="Comma-separated core domain groups to run: auth,profile,chat,floating-assistant,kb-skill,task,preview,swarms (default: all)",
     )
     parser.add_argument(
         "--case",
@@ -1587,6 +1676,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
         ("TC-J4", "swarms", "多智能体协作任务", "协作任务幂等去重、列表筛选分页、派生继续调查与 400/404/409/503 边界", tc_j4_swarm_list_prefill_idempotency_and_guards),
+        ("TC-K1", "floating-assistant", "悬浮助手", "TinyRobot 悬浮助手前端模块与页面上下文抓取模块加载校验", tc_k1_floating_assistant_vite_modules),
+        ("TC-K2", "floating-assistant", "悬浮助手", "悬浮助手附带页面上下文消息 1:1 WS 流式交互与同步落盘校验", tc_k2_floating_assistant_page_context_sync),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}

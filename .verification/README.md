@@ -3,7 +3,7 @@
 本目录与 `scripts/verify.py` 构成 Hermes SecOps v1.2 的风险驱动可持续验证工程。核心原则：**先查受影响域 → 按风险分层执行 → 同步增补未覆盖边界 → 以落盘证据为准 → 清理测试残留**。
 
 - **可持续验证技能（SOP）**：[`.verification/SKILL.md`](.verification/SKILL.md)
-- **功能验证地图（8 大域）**：[`.verification/features.md`](.verification/features.md)
+- **功能验证地图（9 大域）**：[`.verification/features.md`](.verification/features.md)
 
 ## 常用命令
 
@@ -17,7 +17,7 @@
 # 3. 按层执行验证（可选 L0 | L1 | L3 | L4 | all）
 .venv/bin/python scripts/verify.py run --layer L0
 .venv/bin/python scripts/verify.py run --layer L4
-.venv/bin/python scripts/verify.py run --layer L1 --group auth,profile,chat,task,kb-skill,preview,swarms
+.venv/bin/python scripts/verify.py run --layer L1 --group auth,profile,chat,floating-assistant,task,kb-skill,preview,swarms
 .venv/bin/python scripts/verify.py run --layer all
 
 # 4. 清理测试产生的 vrf-* 临时数据（Profile/会话/任务/协作任务看板/共享技能/自定义KB/文档），并核对默认 seed 完好

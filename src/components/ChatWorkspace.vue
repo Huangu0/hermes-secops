@@ -30,17 +30,12 @@ import {
   User,
   Wrench,
 } from 'lucide-vue-next';
-import { platformApi } from '../api/endpoints';
-import { PlatformHttpError } from '../api/http';
-import { ConversationWsClient } from '../api/wsClient';
+import { useChatSessionStore } from '../stores/chatSessionStore';
 import type {
   ConversationItem,
-  MessageItem,
   PendingSwarmLaunch,
-  WorkbenchAgentItem,
-  WsDownstreamEvent,
 } from '../types';
-import RichText from './RichText.vue';
+import MessageContent from './MessageContent.vue';
 
 const props = defineProps<{
   initialProfile?: string | null;
@@ -53,41 +48,29 @@ const emit = defineEmits<{
   (e: 'promote-swarm', launch: PendingSwarmLaunch): void;
 }>();
 
-const agents = ref<WorkbenchAgentItem[]>([]);
-const conversations = ref<ConversationItem[]>([]);
-const activeConvId = ref<string>('');
-const selectedNewAgent = ref<string>('incident-triage');
-const messages = ref<MessageItem[]>([]);
-const loadingList = ref(true);
-const loadingMessages = ref(false);
+const store = useChatSessionStore();
+
+const agents = store.agents;
+const conversations = store.conversations;
+const activeConvId = store.activeConvId;
+const selectedNewAgent = store.selectedNewAgent;
+const messages = store.messages;
+const loadingList = store.loadingList;
+const loadingMessages = store.loadingMessages;
+const wsState = store.wsState;
+const runtimeNotice = store.runtimeNotice;
+const wsErrorBanner = store.wsErrorBanner;
+const isStreaming = store.isStreaming;
+const syncingHistory = store.syncingHistory;
+const expandedTools = store.expandedTools;
+const fullToolOutputs = store.fullToolOutputs;
+const loadingToolOutput = store.loadingToolOutput;
+const activeConversation = store.activeConversation;
+const activeAgent = store.activeAgent;
 
 const sessionSearch = ref('');
 const inputValue = ref('');
-const wsState = ref<'connecting' | 'open' | 'reconnecting' | 'closed'>('closed');
-const runtimeNotice = ref<string | null>(null);
-const wsErrorBanner = ref<{ code: string; message: string } | null>(null);
-const isStreaming = ref(false);
-const syncingHistory = ref(false);
-
-const expandedTools = ref<Record<string, boolean>>({});
-const fullToolOutputs = ref<Record<string, string>>({});
-const loadingToolOutput = ref<Record<string, boolean>>({});
 const bubbleListRef = ref<HTMLDivElement | null>(null);
-
-let wsClient: ConversationWsClient | null = null;
-let lastKnownSeq = 0;
-let openRequestSeq = 0;
-let wasWsDisconnected = false;
-
-const activeConversation = computed(
-  () =>
-    conversations.value.find((c) => c.id === activeConvId.value) ||
-    conversations.value[0]
-);
-
-const activeAgent = computed(() =>
-  agents.value.find((a) => a.name === activeConversation.value?.profile)
-);
 
 interface SecOpsHistoryItem extends HistoryItem {
   id: string;
@@ -172,297 +155,11 @@ function scrollToBottom() {
   });
 }
 
-async function refreshAgents() {
-  const res = await platformApi.listEnabledAgents();
-  agents.value = res.items;
-  if (
-    agents.value.length > 0 &&
-    !agents.value.some((a) => a.name === selectedNewAgent.value)
-  ) {
-    selectedNewAgent.value = agents.value[0].name;
-  }
-}
-
-async function loadInitial() {
-  loadingList.value = true;
-  try {
-    const [agRes, convRes] = await Promise.all([
-      platformApi.listEnabledAgents(),
-      platformApi.listConversations(false),
-    ]);
-    agents.value = agRes.items;
-    conversations.value = convRes.items;
-    if (agents.value.length > 0) {
-      selectedNewAgent.value = agents.value[0].name;
-    }
-
-    // Check URL deep-link query: ?agent=<profile>&source_type=alert|ticket&source_id=<id>
-    const params = new URLSearchParams(window.location.search);
-    const dlAgent = params.get('agent');
-    const dlType = params.get('source_type') as 'alert' | 'ticket' | null;
-    const dlId = params.get('source_id');
-    if (dlType && dlId && (dlType === 'alert' || dlType === 'ticket')) {
-      const targetProfile =
-        dlAgent && agents.value.some((a) => a.name === dlAgent)
-          ? dlAgent
-          : agents.value[0]?.name || 'incident-triage';
-      await handleCreateConversation(targetProfile, dlType, dlId);
-      // Clear query so page refresh doesn't duplicate deep-link session
-      window.history.replaceState({}, '', window.location.pathname);
-    } else if (
-      props.initialProfile &&
-      agents.value.some((a) => a.name === props.initialProfile)
-    ) {
-      selectedNewAgent.value = props.initialProfile;
-      const target = props.initialProfile;
-      emit('consumed-initial-profile');
-      await handleCreateConversation(target);
-    } else if (conversations.value.length > 0) {
-      activeConvId.value = conversations.value[0].id;
-    }
-  } catch (err) {
-    emit(
-      'toast',
-      err instanceof Error ? err.message : '加载工作台会话失败',
-      'warn'
-    );
-  } finally {
-    loadingList.value = false;
-  }
-}
-
-function disconnectWs() {
-  if (wsClient) {
-    wsClient.close();
-    wsClient = null;
-  }
-  wasWsDisconnected = false;
-  syncingHistory.value = false;
-  wsState.value = 'closed';
-  isStreaming.value = false;
-  runtimeNotice.value = null;
-}
-
-function mergeHistoryMessages(
-  existing: MessageItem[],
-  incoming: MessageItem[],
-  incomingLastSeq: number
-): MessageItem[] {
-  const byId = new Map<string, MessageItem>();
-  for (const item of incoming) {
-    byId.set(item.id, item);
-  }
-  for (const item of existing) {
-    if (byId.has(item.id)) continue;
-    const isOptimistic = item.id.startsWith('local-');
-    if (isOptimistic && item.seq <= incomingLastSeq) continue;
-    if (item.seq > incomingLastSeq) {
-      byId.set(item.id, item);
-    }
-  }
-  return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
-}
-
-function handleWsEvent(event: WsDownstreamEvent, convId: string) {
-  if (activeConvId.value !== convId) return;
-  if (event.type === 'pong') return;
-  if (typeof event.seq === 'number' && event.seq > 0) {
-    if (event.seq <= lastKnownSeq) return;
-    lastKnownSeq = event.seq;
-  }
-
-  if (event.type === 'status') {
-    if (event.state === 'agent_starting') {
-      runtimeNotice.value = event.message;
-    } else if (event.state === 'interrupted') {
-      runtimeNotice.value = event.message;
-      isStreaming.value = false;
-    } else {
-      runtimeNotice.value = null;
-    }
-    refreshAgents().catch(() => {});
-    return;
-  }
-
-  if (event.type === 'error') {
-    isStreaming.value = false;
-    runtimeNotice.value = null;
-    wsErrorBanner.value = { code: event.code, message: event.message };
-    emit('toast', `[${event.code}] ${event.message}`, 'warn');
-    return;
-  }
-
-  if (event.type === 'tool_call_start') {
-    const exists = messages.value.find((m) => m.id === event.message_id);
-    if (!exists) {
-      messages.value = [
-        ...messages.value,
-        {
-          id: event.message_id,
-          conversation_id: convId,
-          seq: event.seq,
-          role: 'assistant',
-          event_type: 'tool_call',
-          call_id: event.call_id,
-          tool_name: event.tool_name,
-          args_summary: event.args_summary,
-          status: 'running',
-          result_summary: '工具执行中（YOLO 自动放行并留痕）...',
-          has_full_output: false,
-        },
-      ];
-      scrollToBottom();
-    }
-    return;
-  }
-
-  if (event.type === 'tool_call_end') {
-    const idx = messages.value.findIndex((m) => m.id === event.message_id);
-    const updated: MessageItem = {
-      id: event.message_id,
-      conversation_id: convId,
-      seq: event.seq,
-      role: 'assistant',
-      event_type: 'tool_call',
-      call_id: event.call_id,
-      tool_name: event.tool_name || messages.value[idx]?.tool_name || 'tool',
-      args_summary: event.args_summary || messages.value[idx]?.args_summary || '',
-      status: event.status,
-      result_summary: event.result_summary,
-      has_full_output: event.has_full_output,
-    };
-    if (idx >= 0) {
-      messages.value = messages.value.map((m, i) => (i === idx ? updated : m));
-    } else {
-      messages.value = [...messages.value, updated];
-    }
-    scrollToBottom();
-    return;
-  }
-
-  if (event.type === 'text_delta') {
-    const idx = messages.value.findIndex((m) => m.id === event.message_id);
-    if (idx >= 0) {
-      messages.value = messages.value.map((m, i) =>
-        i === idx
-          ? { ...m, seq: event.seq, content: (m.content || '') + event.delta }
-          : m
-      );
-    } else {
-      messages.value = [
-        ...messages.value,
-        {
-          id: event.message_id,
-          conversation_id: convId,
-          seq: event.seq,
-          role: 'assistant',
-          event_type: 'text',
-          content: event.delta,
-        },
-      ];
-    }
-    scrollToBottom();
-    return;
-  }
-
-  if (event.type === 'turn_end') {
-    isStreaming.value = false;
-    runtimeNotice.value = null;
-    refreshAgents().catch(() => {});
-  }
-}
-
-async function handleWsStateChange(
-  st: 'connecting' | 'open' | 'reconnecting' | 'closed',
-  convId: string,
-  reqSeq: number
-) {
-  if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-  wsState.value = st;
-  if (st === 'reconnecting') {
-    wasWsDisconnected = true;
-    syncingHistory.value = false;
-    isStreaming.value = false;
-    runtimeNotice.value = '连接已断开，正在尝试重连...';
-    return;
-  }
-  if (st === 'open' && wasWsDisconnected) {
-    wasWsDisconnected = false;
-    isStreaming.value = false;
-    syncingHistory.value = true;
-    runtimeNotice.value = '连接已恢复，正在同步历史消息...';
-    try {
-      const res = await platformApi.getMessages(convId, 0);
-      if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-      messages.value = mergeHistoryMessages(
-        messages.value,
-        res.items,
-        res.last_seq
-      );
-      lastKnownSeq = Math.max(lastKnownSeq, res.last_seq);
-      wsClient?.updateLastSeq(lastKnownSeq);
-      scrollToBottom();
-      runtimeNotice.value =
-        '连接已恢复并同步已保存的历史消息；若上一轮未完成，请手动重新发送。';
-    } catch {
-      if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-      runtimeNotice.value = '连接已恢复，请点击右下角「重新同步历史」刷新消息。';
-    } finally {
-      if (reqSeq === openRequestSeq && activeConvId.value === convId) {
-        syncingHistory.value = false;
-      }
-    }
-  }
-}
-
-async function openConversation(convId: string) {
-  const reqSeq = ++openRequestSeq;
-  disconnectWs();
-  wsErrorBanner.value = null;
-  messages.value = [];
-  lastKnownSeq = 0;
-  if (!convId) {
-    loadingMessages.value = false;
-    return;
-  }
-  loadingMessages.value = true;
-  try {
-    const res = await platformApi.getMessages(convId, 0);
-    if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-    messages.value = res.items;
-    lastKnownSeq = res.last_seq;
-    scrollToBottom();
-
-    wsClient = new ConversationWsClient(convId, lastKnownSeq, {
-      onEvent: (ev) => {
-        if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-        handleWsEvent(ev, convId);
-      },
-      onConnectionState: (st) => {
-        handleWsStateChange(st, convId, reqSeq);
-      },
-    });
-    wsClient.connect();
-  } catch (err) {
-    if (reqSeq !== openRequestSeq || activeConvId.value !== convId) return;
-    emit(
-      'toast',
-      err instanceof Error ? err.message : '加载历史消息失败',
-      'warn'
-    );
-  } finally {
-    if (reqSeq === openRequestSeq) {
-      loadingMessages.value = false;
-    }
-  }
-}
-
 watch(
-  activeConvId,
-  (id) => {
-    openConversation(id);
-  },
-  { immediate: false }
+  () => store.messageVersion.value,
+  () => {
+    scrollToBottom();
+  }
 );
 
 watch(
@@ -475,7 +172,7 @@ watch(
     ) {
       selectedNewAgent.value = profileName;
       emit('consumed-initial-profile');
-      handleCreateConversation(profileName);
+      store.createConversation(profileName);
     }
   }
 );
@@ -485,109 +182,47 @@ async function handleCreateConversation(
   sourceType: 'manual' | 'alert' | 'ticket' = 'manual',
   sourceId?: string
 ) {
-  const target = profileName || selectedNewAgent.value || agents.value[0]?.name;
-  if (!target) return;
-  try {
-    const { conversation } = await platformApi.createConversation({
-      profile: target,
-      source_type: sourceType,
-      source_id: sourceId,
-    });
-    conversations.value = [conversation, ...conversations.value];
-    activeConvId.value = conversation.id;
-    emit(
-      'toast',
-      sourceId
-        ? `已通过深链（${sourceType}:${sourceId}）创建会话并预填上下文`
-        : `已新建会话`,
-      'success'
-    );
-  } catch (err) {
-    if (err instanceof PlatformHttpError) {
-      wsErrorBanner.value = { code: err.code, message: err.message };
-    }
-    emit('toast', err instanceof Error ? err.message : '新建会话失败', 'warn');
-  }
+  await store.createConversation(profileName, sourceType, sourceId);
 }
 
 async function handleArchiveActive() {
-  const conv = activeConversation.value;
-  if (!conv) return;
-  try {
-    await platformApi.archiveConversation(conv.id);
-    conversations.value = conversations.value.filter((c) => c.id !== conv.id);
-    activeConvId.value = conversations.value[0]?.id || '';
-    emit('toast', `已归档会话「${conv.title}」`, 'info');
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '归档失败', 'warn');
-  }
+  await store.archiveActiveConversation();
 }
 
-function handleSend(val?: string) {
+async function handleSend(val?: string) {
   const text = (typeof val === 'string' ? val : inputValue.value).trim();
   if (!text) return;
-  if (!activeConvId.value) {
-    handleCreateConversation().then(() => {
-      setTimeout(() => handleSend(text), 250);
-    });
-    return;
+  const ok = await store.sendMessage(text);
+  if (ok) {
+    inputValue.value = '';
+    scrollToBottom();
   }
-  if (syncingHistory.value || loadingMessages.value) {
-    emit('toast', '正在同步历史消息，请稍候发送...', 'warn');
-    return;
-  }
-  if (!wsClient || wsState.value !== 'open') {
-    emit('toast', 'WebSocket 尚未就绪，正在重连...', 'warn');
-    return;
-  }
-
-  wsErrorBanner.value = null;
-  runtimeNotice.value = null;
-  const optimisticId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  messages.value = [
-    ...messages.value,
-    {
-      id: optimisticId,
-      conversation_id: activeConvId.value,
-      seq: lastKnownSeq + 1,
-      role: 'user',
-      event_type: 'text',
-      content: text,
-    },
-  ];
-  isStreaming.value = true;
-  inputValue.value = '';
-  wsClient.sendMessage(text);
-  scrollToBottom();
 }
 
 function handleCancelTurn() {
-  wsClient?.cancelTurn();
-  isStreaming.value = false;
-  emit('toast', '已发送中断信号（ACP session/cancel）', 'info');
+  store.cancelTurn();
+}
+
+function openConversation(convId: string) {
+  store.openConversation(convId, true);
 }
 
 async function toggleToolFullOutput(msgId: string) {
-  expandedTools.value[msgId] = !expandedTools.value[msgId];
-  if (expandedTools.value[msgId] && !fullToolOutputs.value[msgId]) {
-    loadingToolOutput.value[msgId] = true;
-    try {
-      const res = await platformApi.getToolFullOutput(msgId);
-      fullToolOutputs.value[msgId] = res.output;
-    } catch {
-      fullToolOutputs.value[msgId] = '暂未获取到完整工具输出。';
-    } finally {
-      loadingToolOutput.value[msgId] = false;
-    }
-  }
+  await store.toggleToolFullOutput(msgId);
 }
 
-onMounted(() => {
-  loadInitial();
+onMounted(async () => {
+  store.acquireConnection();
+  const initial = props.initialProfile;
+  if (initial) {
+    emit('consumed-initial-profile');
+  }
+  await store.ensureInitialized(initial);
+  scrollToBottom();
 });
 
 onUnmounted(() => {
-  disconnectWs();
+  store.releaseConnection();
 });
 </script>
 
@@ -930,7 +565,7 @@ onUnmounted(() => {
                 shape="corner"
               >
                 <div class="text-[13.5px] leading-6">
-                  <RichText :text="msg.content || ''" />
+                  <MessageContent :text="msg.content || ''" />
                 </div>
               </TrBubble>
             </div>

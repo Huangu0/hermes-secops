@@ -34,18 +34,23 @@ import KnowledgeMemory from './components/KnowledgeMemory.vue';
 import TaskDebugView from './components/TaskDebugView.vue';
 import ModelsConfig from './components/ModelsConfig.vue';
 import PlanExportModal from './components/PlanExportModal.vue';
+import FloatingAssistant from './components/FloatingAssistant.vue';
+import { useChatSessionStore } from './stores/chatSessionStore';
 
 const theme = ref<'light' | 'dark'>('light');
 const activeView = ref<ViewId>('chat');
 const showPlanModal = ref(false);
 const me = ref<PlatformMePayload | null>(null);
 const toasts = ref<ToastItem[]>([]);
+const mainStageRef = ref<HTMLElement | null>(null);
 
 const knowledgeTab = ref<'kb' | 'memory'>('kb');
 const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
 const pendingChatProfile = ref<string | null>(null);
 const pendingSwarmLaunch = ref<PendingSwarmLaunch | null>(null);
+
+const chatStore = useChatSessionStore();
 
 watch(
   theme,
@@ -78,6 +83,7 @@ async function loadMe() {
 }
 
 onMounted(() => {
+  chatStore.setToastHandler(showToast);
   loadMe();
   const params = new URLSearchParams(window.location.search);
   const viewParam = params.get('view');
@@ -230,7 +236,7 @@ function handleOpenAudit() {
         </nav>
 
         <!-- Lazy Per-Domain View Stage (no monolithic /api/bootstrap) -->
-        <main class="flex-1 min-w-0 min-h-0 flex overflow-hidden">
+        <main ref="mainStageRef" class="flex-1 min-w-0 min-h-0 flex overflow-hidden">
           <ChatWorkspace
             v-if="activeView === 'chat'"
             :initial-profile="pendingChatProfile"
@@ -304,6 +310,14 @@ function handleOpenAudit() {
       <PlanExportModal
         :open="showPlanModal"
         @close="showPlanModal = false"
+        @toast="showToast"
+      />
+
+      <!-- Global Floating Assistant (synced with ChatWorkspace + current page context capture) -->
+      <FloatingAssistant
+        :active-view="activeView"
+        :main-element="mainStageRef"
+        @open-chat-view="activeView = 'chat'"
         @toast="showToast"
       />
     </div>
