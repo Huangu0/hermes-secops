@@ -68,9 +68,10 @@ setup: setup-env ## 一键初始化本地开发环境（模板、冻结前端依
 	$(MAKE) setup-hermes
 	$(MAKE) check-pydeps
 
-setup-env: ## 仅在缺失时初始化 .env 与 .env.docker（不覆盖现有配置）
+setup-env: ## 仅在缺失时初始化 .env、.env.docker 与 docker/openviking/ov.conf（不覆盖现有配置）
 	@if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env && echo "[setup-env] created .env from .env.example"; fi
 	@if [ ! -f $(ENV_FILE) ] && [ -f .env.docker.example ]; then cp .env.docker.example $(ENV_FILE) && echo "[setup-env] created $(ENV_FILE) from .env.docker.example"; fi
+	@if [ ! -f docker/openviking/ov.conf ] && [ -f docker/openviking/ov.conf.example ]; then cp docker/openviking/ov.conf.example docker/openviking/ov.conf && echo "[setup-env] created docker/openviking/ov.conf from ov.conf.example"; fi
 
 setup-hermes: ## 在 /tmp 安装精简版 hermes-agent（Python 3.14 + uv，不污染工作区）
 	bash scripts/fetch_slim_hermes.sh

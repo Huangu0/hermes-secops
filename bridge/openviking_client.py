@@ -565,17 +565,87 @@ class OpenVikingClient:
                 )
         storage.delete_kb_document(kb_id, doc_id)
 
-    async def reindex_kb(self, kb_id: str) -> None:
+    async def reindex_kb(self, kb_id: str) -> Dict[str, Any]:
+        kb = next((k for k in storage.list_kbs() if k["id"] == kb_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
         if not self.is_remote:
-            return
+            return {
+                "ok": True,
+                "kb_id": kb_id,
+                "synced_docs": len(kb.get("documents") or []),
+                "message": "嵌入式本地知识库索引校验完成",
+            }
+        client = self._http()
         try:
-            await self._http().post(
-                "/api/v1/relations/wait",
+            await client.post(
+                "/api/v1/fs/mkdir",
                 headers=self._headers(admin=True),
-                json={"target": f"viking://resources/{kb_id}/"},
+                json={"uri": kb["viking_uri"]},
             )
+            ls_res = await client.get(
+                "/api/v1/fs/ls",
+                headers=self._headers(admin=True),
+                params={"uri": kb["viking_uri"]},
+            )
+            if ls_res.status_code >= 400:
+                raise RuntimeError(f"HTTP {ls_res.status_code}: {ls_res.text[:200]}")
+            ls_data = ls_res.json() if ls_res.content else {}
+            entries = (
+                ls_data.get("result")
+                if isinstance(ls_data.get("result"), list)
+                else (ls_data.get("items") or [])
+            )
+            remote_names = {
+                str(
+                    e.get("name") or str(e.get("uri") or "").rstrip("/").split("/")[-1]
+                    if isinstance(e, dict)
+                    else str(e).rstrip("/").split("/")[-1]
+                )
+                for e in entries
+            }
+            synced = 0
+            for doc in kb.get("documents") or []:
+                fname = str(doc.get("filename") or "").strip()
+                if not fname or fname in remote_names:
+                    continue
+                local_path = self._local_doc_path(kb["id"], doc)
+                raw_bytes = (
+                    local_path.read_bytes()
+                    if (local_path and local_path.exists())
+                    else _seed_kb_doc_bytes(kb["id"], fname)
+                )
+                if raw_bytes is None:
+                    continue
+                await self._upload_remote_resource(kb["id"], fname, raw_bytes)
+                synced += 1
+            return {
+                "ok": True,
+                "kb_id": kb_id,
+                "synced_docs": synced,
+                "message": (
+                    f"已补传并同步 {synced} 份远端缺失文档"
+                    if synced
+                    else "远端知识库文档与向量索引状态已校验完成"
+                ),
+            }
+        except PlatformApiError:
+            raise
         except Exception as exc:
-            logger.debug("OpenViking reindex wait skipped for %s: %s", kb_id, exc)
+            logger.warning("OpenViking reindex check failed for %s: %s", kb_id, exc)
+            if bridge_settings.openviking_strict_remote:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 知识库校验同步失败：{exc}",
+                    {"kb_id": kb_id},
+                )
+            return {
+                "ok": False,
+                "kb_id": kb_id,
+                "synced_docs": 0,
+                "message": f"远端 OpenViking 校验失败（已保留本地缓存）：{exc}",
+            }
 
     async def find_l0(
         self,
@@ -592,6 +662,7 @@ class OpenVikingClient:
         else:
             target_kbs = sorted(allowed) if allowed is not None else [k["id"] for k in storage.list_kbs()]
 
+        req_headers = self._headers(profile_name) if profile_name else self._headers(admin=True)
         if self.is_remote and target_kbs:
             remote_hits: List[Dict[str, Any]] = []
             remote_errors: List[str] = []
@@ -601,7 +672,7 @@ class OpenVikingClient:
                 try:
                     res = await client.post(
                         "/api/v1/search/find",
-                        headers=self._headers(profile_name),
+                        headers=req_headers,
                         json={"query": query, "target_uri": target_uri, "limit": limit},
                     )
                     if res.status_code == 200:
@@ -719,10 +790,11 @@ class OpenVikingClient:
         kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
         if self.is_remote:
             remote_err = ""
+            req_headers = self._headers(profile_name) if profile_name else self._headers(admin=True)
             try:
                 res = await self._http().get(
                     "/api/v1/content/overview",
-                    headers=self._headers(profile_name),
+                    headers=req_headers,
                     params={"uri": uri},
                 )
                 if res.status_code == 200:
@@ -777,10 +849,11 @@ class OpenVikingClient:
         kb_id, fname = self._validate_kb_uri_scope(uri, profile_name)
         if self.is_remote:
             remote_err = ""
+            req_headers = self._headers(profile_name) if profile_name else self._headers(admin=True)
             try:
                 res = await self._http().get(
                     "/api/v1/content/read",
-                    headers=self._headers(profile_name),
+                    headers=req_headers,
                     params={"uri": uri},
                 )
                 if res.status_code == 200:
@@ -876,17 +949,27 @@ class OpenVikingClient:
             logger.warning("OpenViking add_skill skipped for %s: %s", slug, exc)
             return False
 
-    async def delete_shared_skill(self, slug: str) -> None:
+    async def delete_shared_skill(self, slug: str) -> bool:
         if not self.is_remote:
-            return
+            return True
         try:
-            await self._http().delete(
+            res = await self._http().delete(
                 "/api/v1/fs",
                 headers=self._headers(admin=True),
                 params={"uri": f"viking://agent/skills/{slug}/", "recursive": "true"},
             )
+            if res.status_code >= 400 and res.status_code != 404:
+                logger.warning(
+                    "OpenViking delete_skill failed for %s (HTTP %s): %s",
+                    slug,
+                    res.status_code,
+                    res.text[:200],
+                )
+                return False
+            return True
         except Exception as exc:
-            logger.debug("OpenViking delete skill skipped for %s: %s", slug, exc)
+            logger.warning("OpenViking delete skill skipped for %s: %s", slug, exc)
+            return False
 
     # ==================== Per-Agent Long-Term Memories ====================
 

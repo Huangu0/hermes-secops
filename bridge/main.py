@@ -993,13 +993,24 @@ async def create_shared_skill(
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
     skill = storage.upsert_shared_skill(name, body.model_dump(), caller.user_id, is_create=True)
-    await openviking_client.sync_shared_skill(
+    synced = await openviking_client.sync_shared_skill(
         slug=skill["name"],
         title=skill.get("title", skill["name"]),
         description=skill.get("description", ""),
         content=skill.get("content", ""),
     )
-    return {"skill": skill}
+    if openviking_client.is_remote and not synced and bridge_settings.openviking_strict_remote:
+        storage.delete_shared_skill(name, caller.user_id)
+        raise_api_error(
+            502,
+            ErrorCode.EXECUTION_FAILED,
+            "共享技能同步至远端 OpenViking 失败，已回滚本地创建",
+            {"skill": skill["name"]},
+        )
+    resp: Dict[str, Any] = {"skill": skill, "openviking_synced": synced}
+    if not synced:
+        resp["warning"] = "共享技能已保存至平台本地库，但远端 OpenViking 同步失败"
+    return resp
 
 
 @app.put("/api/v1/skills/shared/{name}")
@@ -1009,13 +1020,23 @@ async def update_shared_skill(
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
     skill = storage.upsert_shared_skill(name, body.model_dump(), caller.user_id, is_create=False)
-    await openviking_client.sync_shared_skill(
+    synced = await openviking_client.sync_shared_skill(
         slug=skill["name"],
         title=skill.get("title", skill["name"]),
         description=skill.get("description", ""),
         content=skill.get("content", ""),
     )
-    return {"skill": skill}
+    if openviking_client.is_remote and not synced and bridge_settings.openviking_strict_remote:
+        raise_api_error(
+            502,
+            ErrorCode.EXECUTION_FAILED,
+            "共享技能已更新本地，但远端 OpenViking 同步失败",
+            {"skill": skill["name"]},
+        )
+    resp: Dict[str, Any] = {"skill": skill, "openviking_synced": synced}
+    if not synced:
+        resp["warning"] = "共享技能已更新本地，但远端 OpenViking 同步失败"
+    return resp
 
 
 @app.delete("/api/v1/skills/shared/{name}")
@@ -1023,8 +1044,18 @@ async def delete_shared_skill(
     name: str, caller: CallerContext = Depends(verify_bridge_caller)
 ):
     storage.delete_shared_skill(name, caller.user_id)
-    await openviking_client.delete_shared_skill(name)
-    return {"ok": True}
+    deleted_remote = await openviking_client.delete_shared_skill(name)
+    if openviking_client.is_remote and not deleted_remote and bridge_settings.openviking_strict_remote:
+        raise_api_error(
+            502,
+            ErrorCode.EXECUTION_FAILED,
+            "共享技能已从平台本地移除，但远端 OpenViking 删除失败",
+            {"skill": name},
+        )
+    resp: Dict[str, Any] = {"ok": True, "openviking_synced": deleted_remote}
+    if not deleted_remote:
+        resp["warning"] = "共享技能已从平台本地移除，但远端 OpenViking 删除失败"
+    return resp
 
 
 @app.get("/api/v1/skills/machine")
@@ -1226,8 +1257,7 @@ async def delete_kb_document(
 async def reindex_kb(
     kb_id: str, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
-    await openviking_client.reindex_kb(kb_id)
-    return {"ok": True, "kb_id": kb_id, "message": "OpenViking 已触发增量重索引"}
+    return await openviking_client.reindex_kb(kb_id)
 
 
 @app.post("/api/v1/knowledge-bases/recall")

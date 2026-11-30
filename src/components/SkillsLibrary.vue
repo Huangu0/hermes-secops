@@ -117,7 +117,7 @@ async function handleSaveShared() {
   if (!selectedSkill.value || selectedSkill.value.kind !== 'shared') return;
   saving.value = true;
   try {
-    const { skill } = await platformApi.updateSharedSkill(
+    const res = await platformApi.updateSharedSkill(
       selectedSkill.value.name,
       {
         title: editTitle.value,
@@ -128,11 +128,16 @@ async function handleSaveShared() {
         content: editContent.value,
       }
     );
+    const { skill } = res;
     sharedSkills.value = sharedSkills.value.map((s) =>
       s.name === skill.name ? skill : s
     );
     selectedSkill.value = { kind: 'shared', ...skill };
-    emit('toast', `共享技能「${skill.title}」已保存到 OpenViking`, 'success');
+    if (res.openviking_synced === false) {
+      emit('toast', res.warning || `共享技能「${skill.title}」已保存本地，但远端 OpenViking 同步失败`, 'warn');
+    } else {
+      emit('toast', `共享技能「${skill.title}」已保存到 OpenViking`, 'success');
+    }
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '保存失败', 'warn');
   } finally {
@@ -152,7 +157,7 @@ async function handleCreateShared() {
     return;
   }
   try {
-    const { skill } = await platformApi.createSharedSkill(
+    const res = await platformApi.createSharedSkill(
       slug,
       {
         title,
@@ -163,12 +168,17 @@ async function handleCreateShared() {
         content: createForm.value.content,
       }
     );
+    const { skill } = res;
     sharedSkills.value = [skill, ...sharedSkills.value];
     showCreateModal.value = false;
     createForm.value.name = '';
     createForm.value.title = '';
     createForm.value.description = '';
-    emit('toast', `已在 OpenViking 新建共享技能「${skill.title}」`, 'success');
+    if (res.openviking_synced === false) {
+      emit('toast', res.warning || `共享技能「${skill.title}」已创建本地，但远端 OpenViking 同步失败`, 'warn');
+    } else {
+      emit('toast', `已在 OpenViking 新建共享技能「${skill.title}」`, 'success');
+    }
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '创建失败', 'warn');
   }
@@ -176,10 +186,14 @@ async function handleCreateShared() {
 
 async function handleDeleteShared(name: string) {
   try {
-    await platformApi.deleteSharedSkill(name);
+    const res = await platformApi.deleteSharedSkill(name);
     sharedSkills.value = sharedSkills.value.filter((s) => s.name !== name);
     selectedSkill.value = null;
-    emit('toast', `已删除共享技能 [${name}]`, 'warn');
+    if (res.openviking_synced === false) {
+      emit('toast', res.warning || `已从本地删除 [${name}]，但远端 OpenViking 删除失败`, 'warn');
+    } else {
+      emit('toast', `已删除共享技能 [${name}]`, 'warn');
+    }
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '删除失败', 'warn');
   }

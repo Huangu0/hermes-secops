@@ -49,7 +49,7 @@ cp .env.docker.example .env.docker
 | `SECOPS_PORT` | `3000` | 宿主机对外访问端口 |
 | `BRIDGE_SERVICE_TOKEN` | `REPLACE_WITH_INTERNAL_BRIDGE_TOKEN` | `secops` 与 `agent-runtime` 间鉴权令牌，**生产务必替换为高强度随机串** |
 | `AUTH_MODE` | `platform` | 生产默认 `platform`（严格校验平台网关身份头）；本地开发可显式切为 `dev` |
-| `PLATFORM_GATEWAY_SECRET` | 空 | `AUTH_MODE=platform` 时要求受信平台网关在 HTTP/WS 注入的共享密钥头 `X-Platform-Gateway-Secret` |
+| `PLATFORM_GATEWAY_SECRET` | 空 | `AUTH_MODE=platform` 时要求受信平台网关在 HTTP/WS 注入的共享密钥头 `X-Platform-Gateway-Secret`（**生产模式必填，未配置将直接拒绝请求返回 401**） |
 | `CORS_ALLOWED_ORIGINS` | 空 | 生产显式允许的跨域来源（逗号分隔），不再使用通配符 `*` |
 | `ALERT_API_URL` | 空 | 平台真实告警查询接口模板（如 `http://soc-api.internal/api/alerts/{source_id}`），`platform` 模式未配置或上游无权/不存在将返回明确错误 |
 | `ALERT_API_TOKEN` | 空 | 访问 `ALERT_API_URL` 的可选服务端 Bearer 凭据 |
@@ -67,8 +67,9 @@ cp .env.docker.example .env.docker
 | `OPENVIKING_AUTH_MODE` | `trusted` | OpenViking 鉴权模式，默认 `trusted`（仅内网 `secops-net` 可达；每次请求携带网关 `X-API-Key` 并按 `X-OpenViking-User=<profile>` 与 `X-OpenViking-Role=user` 严格隔离） |
 | `OPENVIKING_ACCOUNT` | `default` | OpenViking 租户/账户头（`X-OpenViking-Account`） |
 | `OPENVIKING_API_KEY` | 空 | 对应 OpenViking 服务端 `server.root_api_key`；在 `trusted` 模式下作为内部网关凭据由 Bridge 及内存/临时 `0600` key 文件（`OPENVIKING_KEY_FILE`）提供给 MCP，严禁写入各 Profile `.env` |
+| `OPENVIKING_CONFIG_FILE` | `/app/.openviking/ov.conf` | OpenViking 配置文件路径；首次启动若未在卷内预设配置，可执行 `make setup-env` 生成 `docker/openviking/ov.conf`（已只读挂载至容器 `/app/ov-config/ov.conf`），并将该变量设为 `/app/ov-config/ov.conf` |
 
-> **OpenViking 服务端配置提示**：容器启动前可根据 `docker/openviking/ov.conf.example` 准备 `/app/.openviking/ov.conf`（配置 `server.auth_mode: "trusted"`、`server.root_api_key`、`storage`、`embedding.dense` 与 `vlm` 端点）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；Bridge 启动时自动将缺失的默认种子知识库文档（含 `powershell-c2-triage-sop.md` 等）导入 `viking://resources/<kb_id>/` 并把共享技能同步至 `viking://agent/skills/`；`agent-runtime` 通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`，按 Profile 隔离 `viking://user/<profile>/memories/` 与会话，并严格受限于当前 Profile 的 `bound_kb_ids`。
+> **OpenViking 服务端配置与进程隔离提示**：执行 `make setup-env` 时会自动复制生成 `.env.docker` 与 `docker/openviking/ov.conf`（默认包含 `server.auth_mode: "trusted"` 与 `server.root_api_key` 占位配置，首次接入可直接在 `.env.docker` 指定 `OPENVIKING_CONFIG_FILE=/app/ov-config/ov.conf`）。`openviking:1933` 仅通过 `expose` 暴露在 `secops-net` 内网，防止外部伪造身份头；`agent-runtime` 启动 `hermes --yolo acp` 与 `hermes kanban` 子进程时采用最小环境变量白名单（剥离 `BRIDGE_SERVICE_TOKEN`、`OPENVIKING_API_KEY`、`PLATFORM_GATEWAY_SECRET` 等服务端凭据），并通过 **方案 C（内置渐进式知识库 MCP + 轻量记忆 Hook）** 连接 `openviking:1933`。Bridge 启动时自动将缺失的默认种子知识库文档（含 `powershell-c2-triage-sop.md` 等）导入 `viking://resources/<kb_id>/` 并把共享技能同步至 `viking://agent/skills/`。
 
 ### 3.2 构建与启动
 

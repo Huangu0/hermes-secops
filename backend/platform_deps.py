@@ -35,17 +35,22 @@ def _parse_user_from_headers(headers: Dict[str, str]) -> CurrentUser:
             allowed_profiles=allowed,
         )
 
-    # AUTH_MODE == "platform": strictly require trusted gateway boundary + asserted user identity
-    if settings.gateway_shared_secret:
-        provided_secret = (lower.get("x-platform-gateway-secret") or "").strip()
-        if not provided_secret or not hmac.compare_digest(
-            provided_secret, settings.gateway_shared_secret
-        ):
-            raise_api_error(
-                401,
-                ErrorCode.UNAUTHORIZED,
-                "请求未通过受信平台网关鉴权边界",
-            )
+    # AUTH_MODE == "platform": fail-closed when gateway secret is unconfigured
+    if not settings.gateway_shared_secret:
+        raise_api_error(
+            401,
+            ErrorCode.UNAUTHORIZED,
+            "生产鉴权模式未配置平台网关共享密钥（PLATFORM_GATEWAY_SECRET）",
+        )
+    provided_secret = (lower.get("x-platform-gateway-secret") or "").strip()
+    if not provided_secret or not hmac.compare_digest(
+        provided_secret, settings.gateway_shared_secret
+    ):
+        raise_api_error(
+            401,
+            ErrorCode.UNAUTHORIZED,
+            "请求未通过受信平台网关鉴权边界",
+        )
 
     user_id = (lower.get("x-platform-user-id") or lower.get("x-user-id") or "").strip()
     if not user_id:

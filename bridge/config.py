@@ -153,3 +153,56 @@ def cleanup_openviking_key_file(settings: Optional[BridgeSettings] = None) -> No
         Path(cfg.openviking_key_file).unlink(missing_ok=True)
     except Exception:
         pass
+
+
+_HERMES_SUBPROCESS_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "TZ",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "VIRTUAL_ENV",
+    "UV_PYTHON_INSTALL_DIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+)
+
+
+def build_hermes_subprocess_env(
+    extra: Optional[dict[str, str]] = None,
+    *,
+    source_env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """
+    Build a minimal allowlisted environment for Hermes child processes so
+    Bridge/Platform service secrets (BRIDGE_SERVICE_TOKEN, OPENVIKING_API_KEY,
+    PLATFORM_GATEWAY_SECRET, ALERT_API_TOKEN, etc.) are never inherited.
+    """
+    src = os.environ if source_env is None else source_env
+    clean: dict[str, str] = {}
+    for key in _HERMES_SUBPROCESS_ENV_ALLOWLIST:
+        val = src.get(key)
+        if val is not None:
+            clean[key] = val
+    if extra:
+        clean.update(extra)
+    return clean

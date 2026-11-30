@@ -379,8 +379,10 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
     fail_next_upload = False
     fail_next_skill = False
 
+    fail_next_delete = False
+
     def _mock_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal session_created, fail_next_upload, fail_next_skill
+        nonlocal session_created, fail_next_upload, fail_next_skill, fail_next_delete
         seen_requests.append((request.method, str(request.url.path), dict(request.headers), request.content))
         if request.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
@@ -401,6 +403,9 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
             to_uri = body.get("to") or "viking://resources/kb-soc-runbooks/vrf-doc.md"
             return httpx.Response(200, json={"result": {"root_uri": to_uri}})
         if request.url.path == "/api/v1/fs" and request.method == "DELETE":
+            if fail_next_delete:
+                fail_next_delete = False
+                return httpx.Response(500, json={"error": "delete blocked"})
             return httpx.Response(200, json={"status": "deleted"})
         if request.url.path == "/api/v1/content/overview":
             return httpx.Response(200, json={"result": "# L1 Remote Overview\nSummary from container."})
@@ -641,6 +646,38 @@ async def b7_openviking_mcp_isolation_and_remote_http() -> str:
                         assert spayload.get("wait") is True, spayload
                         assert sreq[2].get("x-openviking-role") == "admin", sreq[2]
                         assert sreq[2].get("x-api-key") == "vrf-ov-root-key", sreq[2]
+
+                    # 4b. Global KB search/overview/read (profile_name=None) sends admin identity headers (trusted v0.5.6.2 contract)
+                    seen_requests.clear()
+                    await ov.find_l0("powershell", profile_name=None)
+                    await ov.overview_l1("viking://resources/kb-soc-runbooks/remote-sop.md", profile_name=None)
+                    await ov.read_l2("viking://resources/kb-soc-runbooks/remote-sop.md", profile_name=None)
+                    for gpath in ("/api/v1/search/find", "/api/v1/content/overview", "/api/v1/content/read"):
+                        greq = next(r for r in seen_requests if r[1] == gpath)
+                        assert greq[2].get("x-openviking-user") == "admin", (gpath, greq[2])
+                        assert greq[2].get("x-openviking-role") == "admin", (gpath, greq[2])
+                        assert greq[2].get("x-api-key") == "vrf-ov-root-key", (gpath, greq[2])
+
+                    # 4c. reindex_kb syncs missing docs via /api/v1/resources & raises 502 on failure under strict_remote
+                    seen_requests.clear()
+                    reidx_res = await ov.reindex_kb("kb-soc-runbooks")
+                    assert reidx_res["ok"] is True and reidx_res["synced_docs"] == 2, reidx_res
+                    assert any(r[1] == "/api/v1/resources" for r in seen_requests), seen_requests
+
+                    strict_ov_settings = replace(remote_settings, openviking_strict_remote=True)
+                    with patch.object(ov_client_mod, "bridge_settings", strict_ov_settings):
+                        fail_next_upload = True
+                        strict_reidx_err = False
+                        try:
+                            await ov.reindex_kb("kb-soc-runbooks")
+                        except PlatformApiError as exc:
+                            strict_reidx_err = exc.status_code == 502
+                        assert strict_reidx_err, "Expected 502 from reindex_kb on upstream failure when strict_remote=True"
+
+                    # 4d. delete_shared_skill returns accurate bool status
+                    fail_next_delete = True
+                    assert await ov.delete_shared_skill("vrf-skill") is False
+                    assert await ov.delete_shared_skill("vrf-skill") is True
 
                 # 5. api_key mode omits ignored X-OpenViking-User/Account headers and uses X-API-Key
                 key_settings = replace(remote_settings, openviking_auth_mode="api_key")
@@ -901,6 +938,8 @@ async def b11_container_parity_and_runtime_invariants() -> str:
         assert 'HERMES_LOCKED_VERSION: "${HERMES_LOCKED_VERSION:-0.23.1}"' in compose_text
         assert 'OPENVIKING_LOCKED_VERSION: "${OPENVIKING_LOCKED_VERSION:-0.5.6.2}"' in compose_text
         assert 'OPENVIKING_AUTH_MODE: "${OPENVIKING_AUTH_MODE:-trusted}"' in compose_text
+        assert 'OPENVIKING_CONFIG_FILE: "${OPENVIKING_CONFIG_FILE:-/app/.openviking/ov.conf}"' in compose_text
+        assert "./docker/openviking:/app/ov-config:ro" in compose_text
         # Plan A security invariant: openviking must be internal-only (`expose: "1933"`), NEVER host-mapped via `ports:`
         ov_block = compose_text.split("  agent-runtime:", 1)[0]
         assert '    expose:\n      - "1933"' in ov_block, ov_block
@@ -923,10 +962,42 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert 'OPENVIKING_AUTH_MODE="trusted"' in env_ex
     assert "HERMES_LOCKED_VERSION=0.23.1" in env_docker_ex and "OPENVIKING_LOCKED_VERSION=0.5.6.2" in env_docker_ex
     assert "OPENVIKING_AUTH_MODE=trusted" in env_docker_ex and "OPENVIKING_PORT=" not in env_docker_ex
+    assert "OPENVIKING_CONFIG_FILE=/app/.openviking/ov.conf" in env_docker_ex
+
+    # Verify minimal allowlisted subprocess env strips all Bridge/Platform service secrets
+    from bridge.config import build_hermes_subprocess_env
+    from bridge.swarm_service import SwarmService
+
+    polluted_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": "/tmp/home",
+        "BRIDGE_SERVICE_TOKEN": "leak-bridge-tok",
+        "OPENVIKING_API_KEY": "leak-ov-root",
+        "PLATFORM_GATEWAY_SECRET": "leak-gw-secret",
+        "ALERT_API_TOKEN": "leak-alert-tok",
+        "OPENAI_API_KEY": "leak-global-openai",
+        "PYTHONPATH": "/tmp/bad-py",
+    }
+    clean_env = build_hermes_subprocess_env(extra={"HERMES_HOME": "/tmp/prof-1", "HERMES_YOLO_MODE": "1"}, source_env=polluted_env)
+    assert clean_env.get("HERMES_HOME") == "/tmp/prof-1" and clean_env.get("PATH") == "/usr/bin:/bin", clean_env
+    for secret_var in (
+        "BRIDGE_SERVICE_TOKEN",
+        "OPENVIKING_API_KEY",
+        "PLATFORM_GATEWAY_SECRET",
+        "ALERT_API_TOKEN",
+        "OPENAI_API_KEY",
+        "PYTHONPATH",
+    ):
+        assert secret_var not in clean_env, (secret_var, clean_env)
+
+    with patch.dict("os.environ", polluted_env, clear=False):
+        swarm_env = SwarmService()._hermes_env()
+        for secret_var in ("BRIDGE_SERVICE_TOKEN", "OPENVIKING_API_KEY", "PLATFORM_GATEWAY_SECRET", "ALERT_API_TOKEN"):
+            assert secret_var not in swarm_env, (secret_var, swarm_env)
 
     return (
         f"verified AMD64/ARM64 Compose parity ({len(diffs)} platform-only diffs), "
-        "internal-only OpenViking trusted mode, Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, & PYTHONPATH isolation"
+        "internal-only OpenViking trusted mode + ov.conf mount, Node 24 / Python 3.14 / Hermes 0.23.1 / OpenViking 0.5.6.2 locks, & subprocess env allowlist isolation"
     )
 
 
@@ -1000,6 +1071,21 @@ async def b13_production_auth_boundary_and_tool_ownership() -> str:
             )
         )
         assert u.user_id == "soc-alice" and u.role == "readonly", u
+
+    # 2b. Empty gateway secret in AUTH_MODE=platform MUST fail closed (401)
+    empty_gw_cfg = replace(backend_cfg_mod.settings, auth_mode="platform", gateway_shared_secret="")
+    with (
+        patch.object(platform_deps_mod, "settings", empty_gw_cfg),
+        patch.object(backend_cfg_mod, "settings", empty_gw_cfg),
+    ):
+        fail_closed = False
+        try:
+            await platform_deps_mod.get_current_user(
+                _make_req({"X-Platform-User-Id": "soc-admin", "X-Platform-Role": "platform_admin"})
+            )
+        except PlatformApiError as exc:
+            fail_closed = exc.status_code == 401 and exc.code == ErrorCode.UNAUTHORIZED
+        assert fail_closed, "AUTH_MODE=platform with empty PLATFORM_GATEWAY_SECRET must fail closed with 401"
 
     # 3. Conversation UUID uniqueness + tool-output ownership isolation
     with tempfile.TemporaryDirectory(prefix="vrf-own-") as tmpdir:

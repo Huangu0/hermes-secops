@@ -11,8 +11,10 @@ services:
       - "1933"
     environment:
       OPENVIKING_SERVER_PORT: "1933"
+      OPENVIKING_CONFIG_FILE: "${OPENVIKING_CONFIG_FILE:-/app/.openviking/ov.conf}"
     volumes:
       - openviking-data:/app/.openviking
+      - ./docker/openviking:/app/ov-config:ro
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:1933/health', timeout=3)"]
       interval: 15s

@@ -83,14 +83,20 @@ class AcpSubprocessClient:
         self._session_handlers.pop(session_id, None)
 
     async def start(self, timeout_sec: float = 30.0) -> Dict[str, Any]:
+        from bridge.config import build_hermes_subprocess_env
+
         argv = shlex.split(self.command)
-        env = os.environ.copy()
-        if "bridge.fake_acp_server" not in self.command:
+        env = build_hermes_subprocess_env(
+            {
+                "HERMES_HOME": str(self.hermes_home),
+                "HERMES_YOLO_MODE": "1",
+                "PYTHONUNBUFFERED": "1",
+            }
+        )
+        if "bridge.fake_acp_server" in self.command and "PYTHONPATH" in os.environ:
+            env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        else:
             env.pop("PYTHONPATH", None)
-        # Critical alignment with hermes_constants.py: pass explicit HERMES_HOME per Profile
-        env["HERMES_HOME"] = str(self.hermes_home)
-        env["HERMES_YOLO_MODE"] = "1"
-        env["PYTHONUNBUFFERED"] = "1"
 
         self.proc = await asyncio.create_subprocess_exec(
             *argv,

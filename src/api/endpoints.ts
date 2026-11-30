@@ -132,7 +132,7 @@ export const platformApi = {
       content: string;
     }
   ) =>
-    apiRequest<{ skill: SharedSkillItem }>(
+    apiRequest<{ skill: SharedSkillItem; openviking_synced?: boolean; warning?: string }>(
       `/api/v1/skills/shared/${encodeURIComponent(name)}`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
@@ -147,12 +147,12 @@ export const platformApi = {
       content: string;
     }
   ) =>
-    apiRequest<{ skill: SharedSkillItem }>(
+    apiRequest<{ skill: SharedSkillItem; openviking_synced?: boolean; warning?: string }>(
       `/api/v1/skills/shared/${encodeURIComponent(name)}`,
       { method: 'PUT', body: JSON.stringify(payload) }
     ),
   deleteSharedSkill: (name: string) =>
-    apiRequest<{ ok: boolean }>(
+    apiRequest<{ ok: boolean; openviking_synced?: boolean; warning?: string }>(
       `/api/v1/skills/shared/${encodeURIComponent(name)}`,
       { method: 'DELETE' }
     ),

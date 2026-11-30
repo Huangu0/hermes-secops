@@ -243,12 +243,18 @@ class SwarmService:
         return self._board_dir(board_slug) / "kanban.db"
 
     def _hermes_env(self) -> Dict[str, str]:
-        """Build clean Hermes CLI environment: strip outer PYTHONPATH, pin root & single dispatch."""
-        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        env["HERMES_HOME"] = str(bridge_settings.data_dir)
-        env["HERMES_KANBAN_HOME"] = str(bridge_settings.data_dir)
-        env["HERMES_KANBAN_DISPATCH_IN_GATEWAY"] = "0"
-        env["HERMES_YOLO_MODE"] = "1"
+        """Build clean allowlisted Hermes CLI environment: strip secrets & outer PYTHONPATH."""
+        from bridge.config import build_hermes_subprocess_env
+
+        env = build_hermes_subprocess_env(
+            {
+                "HERMES_HOME": str(bridge_settings.data_dir),
+                "HERMES_KANBAN_HOME": str(bridge_settings.data_dir),
+                "HERMES_KANBAN_DISPATCH_IN_GATEWAY": "0",
+                "HERMES_YOLO_MODE": "1",
+            }
+        )
+        env.pop("PYTHONPATH", None)
         return env
 
     def _run_kanban_cli_sync(
