@@ -4,7 +4,10 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
+  Copy,
   Database,
+  FolderSearch,
+  Layers,
   Play,
   Plus,
   RefreshCw,
@@ -18,7 +21,11 @@ import {
 import { platformApi } from '../api/endpoints';
 import type {
   KnowledgeBaseItem,
+  NativeDiscoveredProfileItem,
+  ProfileCreationMode,
+  ProfileCreationSourcesPayload,
   ProfileItem,
+  ProfilePresetSourceItem,
   ProviderItem,
   SharedSkillItem,
   ToolsetMetadataItem,
@@ -39,6 +46,24 @@ const providers = ref<ProviderItem[]>([]);
 
 // Create Profile Drawer (strictly 1 Agent = 1 Profile, NO lightweight agents)
 const showCreateDrawer = ref(false);
+const createDrawerTab = ref<'preset' | 'adopt_native' | 'blank'>('preset');
+const presetSourceGroup = ref<'builtin' | 'existing'>('builtin');
+const loadingSources = ref(false);
+const sourcesError = ref<string | null>(null);
+const profileSources = ref<ProfileCreationSourcesPayload>({
+  builtin_presets: [],
+  existing_profiles: [],
+  native_profiles: [],
+});
+const selectedPresetSource = ref<ProfilePresetSourceItem | null>(null);
+const selectedNativeSource = ref<NativeDiscoveredProfileItem | null>(null);
+const creatingProfile = ref(false);
+
+const DEFAULT_AGENTS_MD =
+  '# 职责规范 (AGENTS.md)\n\n- 严格遵循最小权限只读原则，禁止执行阻断或隔离处置动作。\n';
+const DEFAULT_SOUL_MD =
+  '# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体，结论先行、证据链完整。\n';
+
 const createForm = ref({
   name: '',
   display_name: '',
@@ -46,10 +71,13 @@ const createForm = ref({
   tier: 'on_demand' as 'resident' | 'on_demand',
   task_concurrency_limit: 4,
   model: 'qwen3-72b-secops',
+  provider_id: 'prov-internal-gateway',
   reasoning_effort: 'Medium' as ProfileItem['reasoning_effort'],
   use_default_tools: true,
-  agents_md: '# 职责规范 (AGENTS.md)\n\n- 严格遵循最小权限只读原则，禁止执行阻断或隔离处置动作。\n',
-  soul_md: '# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体，结论先行、证据链完整。\n',
+  enabled_toolsets: [] as string[],
+  shared_skills: [] as string[],
+  agents_md: DEFAULT_AGENTS_MD,
+  soul_md: DEFAULT_SOUL_MD,
   bound_kb_ids: [] as string[],
 });
 
@@ -93,6 +121,62 @@ const hasHighRiskToolSelected = computed(() => {
     toolsetsMeta.value.filter((t) => t.risk_level === 'high').map((t) => t.id)
   );
   return configForm.value.enabled_toolsets.some((id) => highIds.has(id));
+});
+
+const hasHighRiskCreateToolSelected = computed(() => {
+  const highIds = new Set(
+    toolsetsMeta.value.filter((t) => t.risk_level === 'high').map((t) => t.id)
+  );
+  return createForm.value.enabled_toolsets.some((id) => highIds.has(id));
+});
+
+const existingProfileNames = computed(
+  () => new Set(profiles.value.map((p) => p.name.toLowerCase()))
+);
+
+const createSlugConflict = computed(() => {
+  const slug = createForm.value.name.trim().toLowerCase();
+  if (!slug) return false;
+  return existingProfileNames.value.has(slug);
+});
+
+const createSlugLocked = computed(
+  () =>
+    createDrawerTab.value === 'adopt_native' &&
+    Boolean(selectedNativeSource.value?.in_place_adopt)
+);
+
+const activePresetList = computed(() =>
+  presetSourceGroup.value === 'builtin'
+    ? profileSources.value.builtin_presets
+    : profileSources.value.existing_profiles
+);
+
+const unmanagedNativeCount = computed(
+  () => profileSources.value.native_profiles.filter((n) => !n.already_managed).length
+);
+
+const activeSourceLabel = computed(() => {
+  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
+    return selectedPresetSource.value.source_kind === 'existing_profile'
+      ? `克隆已有智能体：${selectedPresetSource.value.display_name} (${selectedPresetSource.value.source_profile})`
+      : `内置预设蓝图：${selectedPresetSource.value.display_name}`;
+  }
+  if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
+    return `原生 Hermes Profile：${selectedNativeSource.value.display_label}`;
+  }
+  return '';
+});
+
+const createSubmitLabel = computed(() => {
+  if (creatingProfile.value) return '正在创建...';
+  if (createDrawerTab.value === 'adopt_native') return '纳管并创建 Profile';
+  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
+    return selectedPresetSource.value.source_kind === 'existing_profile'
+      ? '克隆创建 Profile'
+      : '基于预设创建 Profile';
+  }
+  return '创建空白 Profile';
 });
 
 async function loadData() {
@@ -151,31 +235,219 @@ function applyDefaultTools() {
   emit('toast', `已勾选 ${defaults.length} 项平台默认只读工具`, 'info');
 }
 
+function defaultToolIds(): string[] {
+  return toolsetsMeta.value.filter((t) => t.is_default).map((t) => t.id);
+}
+
+function buildNonConflictingSlug(baseSlug: string): string {
+  const clean = baseSlug.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'agent-profile';
+  if (!existingProfileNames.value.has(clean)) return clean;
+  for (let i = 2; i <= 99; i++) {
+    const candidate = `${clean}-${i}`;
+    if (!existingProfileNames.value.has(candidate)) return candidate;
+  }
+  return `${clean}-${Date.now().toString().slice(-4)}`;
+}
+
+function resetCreateFormToBlank() {
+  selectedPresetSource.value = null;
+  selectedNativeSource.value = null;
+  createForm.value = {
+    name: '',
+    display_name: '',
+    description: '',
+    tier: 'on_demand',
+    task_concurrency_limit: 4,
+    model: allModels.value[0]?.id || 'qwen3-72b-secops',
+    provider_id: 'prov-internal-gateway',
+    reasoning_effort: 'Medium',
+    use_default_tools: true,
+    enabled_toolsets: defaultToolIds(),
+    shared_skills: [],
+    agents_md: DEFAULT_AGENTS_MD,
+    soul_md: DEFAULT_SOUL_MD,
+    bound_kb_ids: [],
+  };
+}
+
+function applyPresetSource(src: ProfilePresetSourceItem) {
+  selectedPresetSource.value = src;
+  selectedNativeSource.value = null;
+  const availableModelIds = new Set(allModels.value.map((m) => m.id));
+  const resolvedModel =
+    availableModelIds.size === 0 || availableModelIds.has(src.model)
+      ? src.model
+      : allModels.value[0].id;
+  const existingSkillNames = new Set(sharedSkills.value.map((s) => s.name));
+  const existingKbIds = new Set(knowledgeBases.value.map((k) => k.id));
+
+  createForm.value = {
+    name: buildNonConflictingSlug(src.suggested_slug),
+    display_name:
+      src.source_kind === 'existing_profile'
+        ? `${src.display_name}（派生）`
+        : src.display_name,
+    description: src.description,
+    tier: src.tier,
+    task_concurrency_limit: src.task_concurrency_limit,
+    model: resolvedModel,
+    provider_id: src.provider_id || 'prov-internal-gateway',
+    reasoning_effort: src.reasoning_effort,
+    use_default_tools: false,
+    enabled_toolsets: [...src.enabled_toolsets],
+    shared_skills: src.shared_skills.filter(
+      (s) => existingSkillNames.size === 0 || existingSkillNames.has(s)
+    ),
+    agents_md: src.agents_md,
+    soul_md: src.soul_md,
+    bound_kb_ids: src.bound_kb_ids.filter(
+      (k) => existingKbIds.size === 0 || existingKbIds.has(k)
+    ),
+  };
+}
+
+function applyNativeSource(item: NativeDiscoveredProfileItem) {
+  if (item.already_managed) return;
+  selectedNativeSource.value = item;
+  selectedPresetSource.value = null;
+  const pf = item.prefill;
+  const availableModelIds = new Set(allModels.value.map((m) => m.id));
+  const resolvedModel =
+    availableModelIds.size === 0 || availableModelIds.has(pf.model)
+      ? pf.model
+      : allModels.value[0].id;
+
+  createForm.value = {
+    name: item.in_place_adopt ? item.slug : buildNonConflictingSlug(pf.name || item.slug),
+    display_name: pf.display_name,
+    description: pf.description,
+    tier: pf.tier,
+    task_concurrency_limit: pf.task_concurrency_limit,
+    model: resolvedModel,
+    provider_id: pf.provider_id || 'prov-internal-gateway',
+    reasoning_effort: pf.reasoning_effort,
+    use_default_tools: false,
+    enabled_toolsets: [...pf.enabled_toolsets],
+    shared_skills: [...pf.shared_skills],
+    agents_md: pf.agents_md,
+    soul_md: pf.soul_md,
+    bound_kb_ids: [...pf.bound_kb_ids],
+  };
+}
+
+function resetToSelectedSource() {
+  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
+    applyPresetSource(selectedPresetSource.value);
+    emit('toast', '已恢复当前来源的默认预填配置', 'info');
+  } else if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
+    applyNativeSource(selectedNativeSource.value);
+    emit('toast', '已恢复原生 Profile 解析出的默认配置', 'info');
+  }
+}
+
+function applyDefaultCreateTools() {
+  createForm.value.enabled_toolsets = defaultToolIds();
+  emit('toast', `已恢复 ${createForm.value.enabled_toolsets.length} 项平台默认只读工具`, 'info');
+}
+
+async function loadProfileCreationSources() {
+  loadingSources.value = true;
+  sourcesError.value = null;
+  try {
+    profileSources.value = await platformApi.listProfileCreationSources();
+  } catch (err) {
+    sourcesError.value =
+      err instanceof Error ? err.message : '加载内置预设与原生 Profile 来源失败';
+  } finally {
+    loadingSources.value = false;
+  }
+}
+
+async function openCreateDrawer(initialTab: 'preset' | 'adopt_native' | 'blank' = 'preset') {
+  createDrawerTab.value = initialTab;
+  presetSourceGroup.value = 'builtin';
+  resetCreateFormToBlank();
+  showCreateDrawer.value = true;
+  await loadProfileCreationSources();
+}
+
+function switchCreateTab(tab: 'preset' | 'adopt_native' | 'blank') {
+  createDrawerTab.value = tab;
+  if (tab === 'blank') {
+    resetCreateFormToBlank();
+  } else if (tab === 'preset') {
+    selectedNativeSource.value = null;
+  } else if (tab === 'adopt_native') {
+    selectedPresetSource.value = null;
+  }
+}
+
+function jumpToManagedProfile(slug: string) {
+  const existing = profiles.value.find((p) => p.name === slug);
+  if (!existing) return;
+  showCreateDrawer.value = false;
+  openConfigDrawer(existing);
+}
+
 async function handleCreateProfile() {
   const slug = createForm.value.name.trim().toLowerCase();
   const displayName = createForm.value.display_name.trim();
+  if (createDrawerTab.value === 'adopt_native' && !selectedNativeSource.value) {
+    emit('toast', '请先在上方选择一个未纳管的原生 Hermes Profile', 'warn');
+    return;
+  }
   if (!slug || !displayName) {
-    emit('toast', '请填写 Profile 标识与智能体名称', 'warn');
+    emit('toast', '请填写 Profile 标识与智能体显示名称', 'warn');
     return;
   }
-  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(slug)) {
-    emit('toast', 'Profile 标识仅允许小写字母、数字与连字符（如 vuln-triage）', 'warn');
+  if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(slug)) {
+    emit('toast', 'Profile 标识仅允许小写字母、数字、中划线或下划线（如 phishing-analyst）', 'warn');
     return;
   }
+  if (createSlugConflict.value) {
+    emit('toast', `Profile 标识 [${slug}] 已存在，请更换一个新的唯一标识`, 'warn');
+    return;
+  }
+
+  let creationMode: ProfileCreationMode = 'blank';
+  let sourceRef: string | undefined;
+  if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
+    creationMode = 'adopt_native';
+    sourceRef = selectedNativeSource.value.native_id;
+  } else if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
+    creationMode =
+      selectedPresetSource.value.source_kind === 'existing_profile' ? 'clone' : 'preset';
+    sourceRef = selectedPresetSource.value.preset_id;
+  }
+
+  creatingProfile.value = true;
   try {
-    const { profile } = await platformApi.createProfile({
+    const res = await platformApi.createProfile({
       ...createForm.value,
       name: slug,
       display_name: displayName,
+      enabled_toolsets: [...createForm.value.enabled_toolsets],
+      shared_skills: [...createForm.value.shared_skills],
+      bound_kb_ids: [...createForm.value.bound_kb_ids],
+      creation_mode: creationMode,
+      source_ref: sourceRef,
     });
-    profiles.value = [...profiles.value, profile];
+    profiles.value = [...profiles.value, res.profile];
     showCreateDrawer.value = false;
-    createForm.value.name = '';
-    createForm.value.display_name = '';
-    createForm.value.description = '';
-    emit('toast', `已创建 Profile [${profile.name}] 并生成 Git 快照`, 'success');
+    resetCreateFormToBlank();
+    const modeHint =
+      creationMode === 'adopt_native'
+        ? '已纳管原生 Profile'
+        : creationMode === 'clone'
+          ? '已克隆创建 Profile'
+          : creationMode === 'preset'
+            ? '已基于内置预设创建 Profile'
+            : '已新建 Profile';
+    emit('toast', `${modeHint} [${res.profile.name}] 并生成 Git 快照`, 'success');
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '创建失败', 'warn');
+  } finally {
+    creatingProfile.value = false;
   }
 }
 
@@ -307,11 +579,11 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium inline-flex items-center gap-1.5"
-          @click="showCreateDrawer = true"
+          class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          @click="openCreateDrawer('preset')"
         >
           <Plus class="w-4 h-4" />
-          新建 Profile 智能体
+          新建 / 纳管 Profile 智能体
         </button>
       </div>
     </div>
@@ -488,159 +760,583 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Create Profile Drawer -->
+    <!-- Create / Adopt Profile Drawer -->
     <div
       v-if="showCreateDrawer"
       class="fixed inset-0 z-40 bg-slate-900/45 flex justify-end"
       @click.self="showCreateDrawer = false"
     >
       <div
-        class="w-full max-w-xl bg-white dark:bg-[#181b22] h-full flex flex-col border-l border-slate-200 dark:border-[#2a2f3c] shadow-2xl"
+        class="w-full max-w-2xl bg-white dark:bg-[#181b22] h-full flex flex-col border-l border-slate-200 dark:border-[#2a2f3c] shadow-2xl"
       >
+        <!-- Drawer Header -->
         <div
-          class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between"
+          class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-3 shrink-0"
         >
           <div>
-            <h2 class="text-[15px] font-semibold">新建 Hermes Profile 智能体</h2>
-            <p class="text-[12px] text-slate-500">
-              v1.2 已取消轻量智能体，所有智能体均对应独立 Hermes 0.23.1 Profile
+            <h2 class="text-[15px] font-semibold">创建或纳管 Hermes Profile 智能体</h2>
+            <p class="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
+              严格遵循 1 智能体 = 1 独立 Profile；继承工具、技能与知识库，绝不复制密钥且启用独立记忆空间
             </p>
           </div>
           <button
             type="button"
-            class="w-8 h-8 rounded hover:bg-slate-100 dark:hover:bg-[#232836] flex items-center justify-center"
+            class="w-8 h-8 rounded hover:bg-slate-100 dark:hover:bg-[#232836] flex items-center justify-center shrink-0"
             @click="showCreateDrawer = false"
           >
             <X class="w-4 h-4" />
           </button>
         </div>
 
-        <div class="flex-1 overflow-y-auto p-5 space-y-4 text-[13px]">
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[12px] font-medium mb-1">Profile 标识（英文）*</label>
-              <input
-                v-model="createForm.name"
-                type="text"
-                placeholder="如 phishing-analyst"
-                class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12.5px]"
+        <!-- Three-Mode Segmented Switcher -->
+        <div
+          class="px-5 py-3 border-b border-slate-200 dark:border-[#2a2f3c] bg-[#f8fafd] dark:bg-[#14171d] shrink-0"
+        >
+          <div
+            class="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-200/70 dark:bg-[#202532]"
+            role="tablist"
+            aria-label="智能体创建方式"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="createDrawerTab === 'preset'"
+              :class="[
+                'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
+                createDrawerTab === 'preset'
+                  ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+              ]"
+              @click="switchCreateTab('preset')"
+            >
+              <Layers class="w-3.5 h-3.5 shrink-0" />
+              <span>内置预设 / 现有派生</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="createDrawerTab === 'adopt_native'"
+              :class="[
+                'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
+                createDrawerTab === 'adopt_native'
+                  ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+              ]"
+              @click="switchCreateTab('adopt_native')"
+            >
+              <FolderSearch class="w-3.5 h-3.5 shrink-0" />
+              <span>纳管原生 Profile</span>
+              <span
+                v-if="unmanagedNativeCount > 0"
+                class="font-mono tabular-nums text-[11px] opacity-80"
+              >
+                ({{ unmanagedNativeCount }})
+              </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="createDrawerTab === 'blank'"
+              :class="[
+                'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
+                createDrawerTab === 'blank'
+                  ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+              ]"
+              @click="switchCreateTab('blank')"
+            >
+              <Plus class="w-3.5 h-3.5 shrink-0" />
+              <span>从零新建</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-5 space-y-5 text-[13px]">
+          <!-- Mode A: Built-in Presets & Existing Profile Cloning -->
+          <section v-if="createDrawerTab === 'preset'" class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-[#202532]">
+                <button
+                  type="button"
+                  :class="[
+                    'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap',
+                    presetSourceGroup === 'builtin'
+                      ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+                  ]"
+                  @click="presetSourceGroup = 'builtin'"
+                >
+                  内置安全预设 ({{ profileSources.builtin_presets.length }})
+                </button>
+                <button
+                  type="button"
+                  :class="[
+                    'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap inline-flex items-center gap-1',
+                    presetSourceGroup === 'existing'
+                      ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+                  ]"
+                  @click="presetSourceGroup = 'existing'"
+                >
+                  <Copy class="w-3 h-3" />
+                  <span>克隆已有智能体 ({{ profileSources.existing_profiles.length }})</span>
+                </button>
+              </div>
+              <button
+                type="button"
+                class="text-[12px] text-slate-500 hover:text-[#1476ff] inline-flex items-center gap-1 whitespace-nowrap"
+                :disabled="loadingSources"
+                @click="loadProfileCreationSources"
+              >
+                <RefreshCw class="w-3 h-3" :class="loadingSources ? 'animate-spin' : ''" />
+                刷新来源
+              </button>
+            </div>
+
+            <div
+              v-if="sourcesError"
+              class="p-3 rounded-lg border border-rose-200 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/20 text-[12px] text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
+            >
+              <span>{{ sourcesError }}</span>
+              <button
+                type="button"
+                class="underline font-medium shrink-0"
+                @click="loadProfileCreationSources"
+              >
+                重试
+              </button>
+            </div>
+
+            <div v-else-if="loadingSources" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div
+                v-for="n in 4"
+                :key="n"
+                class="h-24 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50 dark:bg-[#14171d] animate-pulse"
               />
             </div>
+
+            <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                v-for="src in activePresetList"
+                :key="src.preset_id"
+                type="button"
+                :class="[
+                  'text-left p-3 rounded-lg border transition-colors flex flex-col justify-between gap-1.5',
+                  selectedPresetSource?.preset_id === src.preset_id
+                    ? 'border-[#1476ff] bg-[#1476ff]/6 dark:bg-[#3b8bff]/12'
+                    : 'border-slate-200 dark:border-[#2a2f3c] hover:border-slate-300 dark:hover:border-[#3d465c] bg-white dark:bg-[#14171d]',
+                ]"
+                @click="applyPresetSource(src)"
+              >
+                <div>
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-semibold text-[13px] text-slate-900 dark:text-slate-100 truncate">
+                      {{ src.display_name }}
+                    </span>
+                    <CheckCircle2
+                      v-if="selectedPresetSource?.preset_id === src.preset_id"
+                      class="w-4 h-4 text-[#1476ff] shrink-0"
+                    />
+                  </div>
+                  <p class="text-[11.5px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5 leading-relaxed">
+                    {{ src.description }}
+                  </p>
+                </div>
+                <div class="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
+                  {{ src.category }} · {{ src.tier === 'resident' ? '常驻档' : '按需档' }} · {{ src.enabled_toolsets.length }} 工具 · {{ src.shared_skills.length }} 技能 · {{ src.bound_kb_ids.length }} 知识库
+                </div>
+              </button>
+            </div>
+          </section>
+
+          <!-- Mode B: Adopt Native Hermes Profile -->
+          <section v-else-if="createDrawerTab === 'adopt_native'" class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-[12px] text-slate-500 dark:text-slate-400">
+                仅扫描服务端白名单目录（受控 profiles 目录与 Hermes 原生主目录），安全导入声明式配置
+              </div>
+              <button
+                type="button"
+                class="text-[12px] text-slate-500 hover:text-[#1476ff] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                :disabled="loadingSources"
+                @click="loadProfileCreationSources"
+              >
+                <RefreshCw class="w-3 h-3" :class="loadingSources ? 'animate-spin' : ''" />
+                刷新扫描
+              </button>
+            </div>
+
+            <div
+              v-if="sourcesError"
+              class="p-3 rounded-lg border border-rose-200 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/20 text-[12px] text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
+            >
+              <span>{{ sourcesError }}</span>
+              <button
+                type="button"
+                class="underline font-medium shrink-0"
+                @click="loadProfileCreationSources"
+              >
+                重试
+              </button>
+            </div>
+
+            <div v-else-if="loadingSources" class="space-y-2">
+              <div
+                v-for="n in 2"
+                :key="n"
+                class="h-20 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50 dark:bg-[#14171d] animate-pulse"
+              />
+            </div>
+
+            <div
+              v-else-if="profileSources.native_profiles.length === 0"
+              class="p-5 rounded-lg border border-dashed border-slate-300 dark:border-[#323846] text-center space-y-2"
+            >
+              <div class="text-[13px] font-medium text-slate-700 dark:text-slate-200">
+                未发现待纳管的原生 Hermes Profile
+              </div>
+              <p class="text-[12px] text-slate-500 dark:text-slate-400">
+                当运行环境存在 Hermes 默认 Profile（~/.hermes）或在 profiles/ 目录放入未注册的原生 Profile 后，点击「刷新扫描」即可发现并纳管。
+              </p>
+              <button
+                type="button"
+                class="mt-1 h-8 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] text-[12px] hover:bg-slate-50 dark:hover:bg-[#222733]"
+                @click="switchCreateTab('preset')"
+              >
+                改用内置安全预设派生
+              </button>
+            </div>
+
+            <div v-else class="space-y-2">
+              <div
+                v-for="item in profileSources.native_profiles"
+                :key="item.native_id"
+                :class="[
+                  'p-3 rounded-lg border transition-colors flex items-start justify-between gap-3',
+                  item.already_managed
+                    ? 'border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171d]/60 opacity-80'
+                    : selectedNativeSource?.native_id === item.native_id
+                      ? 'border-[#1476ff] bg-[#1476ff]/6 dark:bg-[#3b8bff]/12 cursor-pointer'
+                      : 'border-slate-200 dark:border-[#2a2f3c] hover:border-slate-300 dark:hover:border-[#3d465c] bg-white dark:bg-[#14171d] cursor-pointer',
+                ]"
+                @click="!item.already_managed && applyNativeSource(item)"
+              >
+                <div class="min-w-0 space-y-1">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold text-[13px] text-slate-900 dark:text-slate-100 truncate">
+                      {{ item.display_label }}
+                    </span>
+                    <span class="text-[11px] font-mono text-slate-400">
+                      {{ item.slug }}
+                    </span>
+                  </div>
+                  <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
+                    {{ item.description }}
+                  </p>
+                  <div class="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                    检测到：{{ item.detected_files.join(' / ') || '基础目录' }}
+                    <span v-if="item.local_skills.length"> · {{ item.local_skills.length }} 项本地技能</span>
+                    <span v-if="item.has_env_ignored"> · 已自动忽略源 .env 密钥</span>
+                  </div>
+                </div>
+                <div class="shrink-0 flex items-center gap-2">
+                  <button
+                    v-if="item.already_managed"
+                    type="button"
+                    class="h-7 px-2.5 rounded border border-slate-300 dark:border-[#343b4d] text-[11.5px] text-slate-600 dark:text-slate-300 hover:text-[#1476ff]"
+                    @click.stop="jumpToManagedProfile(item.slug)"
+                  >
+                    已纳管 · 去配置
+                  </button>
+                  <CheckCircle2
+                    v-else-if="selectedNativeSource?.native_id === item.native_id"
+                    class="w-4 h-4 text-[#1476ff]"
+                  />
+                  <span
+                    v-else
+                    class="text-[12px] font-medium text-[#1476ff] dark:text-[#6ea8ff]"
+                  >
+                    选用
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Active Source & Isolation Banner -->
+          <div
+            v-if="activeSourceLabel"
+            class="px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-[#f8fafd] dark:bg-[#14171d] flex flex-wrap items-center justify-between gap-2 text-[12px]"
+          >
+            <div class="text-slate-700 dark:text-slate-200">
+              <span class="font-medium">{{ activeSourceLabel }}</span>
+              <span class="text-slate-500 dark:text-slate-400"> · 已自动预填下方配置，可自由微调后创建</span>
+            </div>
+            <button
+              type="button"
+              class="text-[12px] text-[#1476ff] hover:underline whitespace-nowrap shrink-0"
+              @click="resetToSelectedSource"
+            >
+              重置为来源默认
+            </button>
+          </div>
+
+          <!-- Divider -->
+          <div class="border-t border-slate-200 dark:border-[#2a2f3c] pt-4 space-y-4">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[12px] font-medium mb-1">
+                  Profile 标识（英文唯一）*
+                </label>
+                <input
+                  v-model="createForm.name"
+                  type="text"
+                  :disabled="createSlugLocked"
+                  placeholder="如 phishing-analyst"
+                  :class="[
+                    'w-full h-9 px-3 rounded-md border bg-white dark:bg-[#14171d] font-mono text-[12.5px]',
+                    createSlugConflict
+                      ? 'border-rose-400 dark:border-rose-500'
+                      : 'border-slate-300 dark:border-[#343b4d]',
+                    createSlugLocked ? 'opacity-65 cursor-not-allowed' : '',
+                  ]"
+                />
+                <p v-if="createSlugLocked" class="text-[11px] text-slate-500 mt-1">
+                  原地纳管受控目录内的原生 Profile 时标识与目录名保持一致。
+                </p>
+                <p v-else-if="createSlugConflict" class="text-[11px] text-rose-500 mt-1">
+                  标识 [{{ createForm.name }}] 已存在，请修改为新的唯一标识。
+                </p>
+              </div>
+              <div>
+                <label class="block text-[12px] font-medium mb-1">显示名称 *</label>
+                <input
+                  v-model="createForm.display_name"
+                  type="text"
+                  placeholder="如 钓鱼邮件研判专员"
+                  class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+                />
+              </div>
+            </div>
+
             <div>
-              <label class="block text-[12px] font-medium mb-1">显示名称 *</label>
+              <label class="block text-[12px] font-medium mb-1">职责描述</label>
               <input
-                v-model="createForm.display_name"
+                v-model="createForm.description"
                 type="text"
-                placeholder="如 钓鱼邮件研判助手"
+                placeholder="一句话说明该岗位智能体职责与工具边界"
                 class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
               />
             </div>
-          </div>
 
-          <div>
-            <label class="block text-[12px] font-medium mb-1">职责描述</label>
-            <input
-              v-model="createForm.description"
-              type="text"
-              placeholder="一句话说明该岗位智能体职责与工具边界"
-              class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
-            />
-          </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[12px] font-medium mb-1">对话模型</label>
+                <select
+                  v-model="createForm.model"
+                  class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+                >
+                  <option v-for="m in allModels" :key="m.id" :value="m.id">
+                    {{ m.label }}
+                  </option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[12px] font-medium mb-1">推理强度</label>
+                <select
+                  v-model="createForm.reasoning_effort"
+                  class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+                >
+                  <option value="Off">Off</option>
+                  <option value="Low">Low</option>
+                  <option value="Medium">Medium</option>
+                  <option value="High">High</option>
+                </select>
+              </div>
+            </div>
 
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[12px] font-medium mb-1">对话模型</label>
-              <select
-                v-model="createForm.model"
-                class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
-              >
-                <option v-for="m in allModels" :key="m.id" :value="m.id">
-                  {{ m.label }}
-                </option>
-              </select>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block text-[12px] font-medium mb-1">ACP 进程档位</label>
+                <select
+                  v-model="createForm.tier"
+                  class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+                >
+                  <option value="on_demand">按需拉起（空闲自动回收）</option>
+                  <option value="resident">常驻档（免冷启动）</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-[12px] font-medium mb-1">单 Agent 任务并发上限</label>
+                <input
+                  v-model.number="createForm.task_concurrency_limit"
+                  type="number"
+                  min="1"
+                  max="10"
+                  class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono tabular-nums"
+                />
+              </div>
             </div>
-            <div>
-              <label class="block text-[12px] font-medium mb-1">推理强度</label>
-              <select
-                v-model="createForm.reasoning_effort"
-                class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
-              >
-                <option value="Off">Off</option>
-                <option value="Low">Low</option>
-                <option value="Medium">Medium</option>
-                <option value="High">High</option>
-              </select>
-            </div>
-          </div>
 
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[12px] font-medium mb-1">ACP 进程档位</label>
-              <select
-                v-model="createForm.tier"
-                class="w-full h-9 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+            <!-- Toolsets Selection -->
+            <div class="space-y-2 pt-1">
+              <div class="flex items-center justify-between gap-2">
+                <label class="text-[12px] font-medium">
+                  启用工具集（已选 <span class="font-mono tabular-nums">{{ createForm.enabled_toolsets.length }}</span> 项）
+                </label>
+                <button
+                  type="button"
+                  class="text-[11.5px] text-[#1476ff] hover:underline"
+                  @click="applyDefaultCreateTools"
+                >
+                  恢复默认只读工具
+                </button>
+              </div>
+
+              <div
+                v-if="hasHighRiskCreateToolSelected"
+                class="p-2.5 rounded-md border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/25 text-[11.5px] text-rose-700 dark:text-rose-300 flex items-start gap-2"
               >
-                <option value="on_demand">按需拉起（空闲 15min 回收）</option>
-                <option value="resident">常驻档（免冷启动）</option>
-              </select>
+                <ShieldAlert class="w-4 h-4 shrink-0 mt-0.5" />
+                <span>当前勾选了高危工具（execute_code 或 terminal），创建操作将记入高风险管理审计日志。</span>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label
+                  v-for="tool in toolsetsMeta"
+                  :key="tool.id"
+                  :class="[
+                    'p-2.5 rounded-md border cursor-pointer flex items-start gap-2 transition-colors',
+                    createForm.enabled_toolsets.includes(tool.id)
+                      ? tool.risk_level === 'high'
+                        ? 'border-rose-300 dark:border-rose-800 bg-rose-50/50 dark:bg-rose-950/20'
+                        : 'border-[#1476ff]/50 bg-[#1476ff]/4 dark:bg-[#3b8bff]/10'
+                      : 'border-slate-200 dark:border-[#2a2f3c] bg-white dark:bg-[#14171d]',
+                  ]"
+                >
+                  <input
+                    type="checkbox"
+                    class="mt-0.5 rounded border-slate-300"
+                    :checked="createForm.enabled_toolsets.includes(tool.id)"
+                    @change="toggleArrayItem(createForm.enabled_toolsets, tool.id)"
+                  />
+                  <div class="min-w-0">
+                    <div class="text-[12px] font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <span class="truncate">{{ tool.name }}</span>
+                      <span
+                        v-if="tool.risk_level === 'high'"
+                        class="text-[10.5px] text-rose-600 dark:text-rose-400 font-medium shrink-0"
+                      >
+                        高危
+                      </span>
+                    </div>
+                    <div class="text-[11px] font-mono text-slate-400 truncate">{{ tool.id }}</div>
+                  </div>
+                </label>
+              </div>
             </div>
+
+            <!-- Shared Skills & Knowledge Bases -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div class="space-y-1.5">
+                <label class="block text-[12px] font-medium">
+                  订阅共享技能（<span class="font-mono tabular-nums">{{ createForm.shared_skills.length }}</span>）
+                </label>
+                <div class="max-h-36 overflow-y-auto rounded-md border border-slate-200 dark:border-[#2a2f3c] divide-y divide-slate-100 dark:divide-[#232836]">
+                  <label
+                    v-for="sk in sharedSkills"
+                    :key="sk.name"
+                    class="px-2.5 py-2 flex items-start gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-[#1d222d]"
+                  >
+                    <input
+                      type="checkbox"
+                      class="mt-0.5 rounded border-slate-300"
+                      :checked="createForm.shared_skills.includes(sk.name)"
+                      @change="toggleArrayItem(createForm.shared_skills, sk.name)"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-[12px] font-medium truncate">{{ sk.title }}</div>
+                      <div class="text-[11px] font-mono text-slate-400 truncate">{{ sk.name }}</div>
+                    </div>
+                  </label>
+                  <div v-if="sharedSkills.length === 0" class="p-3 text-[11.5px] text-slate-400">
+                    暂无 OpenViking 共享技能
+                  </div>
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <label class="block text-[12px] font-medium">
+                  绑定知识库（<span class="font-mono tabular-nums">{{ createForm.bound_kb_ids.length }}</span>）
+                </label>
+                <div class="max-h-36 overflow-y-auto rounded-md border border-slate-200 dark:border-[#2a2f3c] divide-y divide-slate-100 dark:divide-[#232836]">
+                  <label
+                    v-for="kb in knowledgeBases"
+                    :key="kb.id"
+                    class="px-2.5 py-2 flex items-start gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-[#1d222d]"
+                  >
+                    <input
+                      type="checkbox"
+                      class="mt-0.5 rounded border-slate-300"
+                      :checked="createForm.bound_kb_ids.includes(kb.id)"
+                      @change="toggleArrayItem(createForm.bound_kb_ids, kb.id)"
+                    />
+                    <div class="min-w-0">
+                      <div class="text-[12px] font-medium truncate">{{ kb.name }}</div>
+                      <div class="text-[11px] font-mono text-slate-400 truncate">{{ kb.id }}</div>
+                    </div>
+                  </label>
+                  <div v-if="knowledgeBases.length === 0" class="p-3 text-[11.5px] text-slate-400">
+                    暂无 OpenViking 知识库
+                  </div>
+                </div>
+              </div>
+            </div>
+
             <div>
-              <label class="block text-[12px] font-medium mb-1">单 Agent 任务并发上限</label>
-              <input
-                v-model.number="createForm.task_concurrency_limit"
-                type="number"
-                min="1"
-                max="10"
-                class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d]"
+              <label class="block text-[12px] font-medium mb-1">AGENTS.md（职责与行为规范）</label>
+              <textarea
+                v-model="createForm.agents_md"
+                rows="4"
+                class="w-full p-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12px]"
               />
             </div>
-          </div>
 
-          <label class="flex items-center gap-2 text-[12.5px] cursor-pointer">
-            <input
-              v-model="createForm.use_default_tools"
-              type="checkbox"
-              class="rounded border-slate-300"
-            />
-            <span>初始化时自动启用平台「默认只读工具」集</span>
-          </label>
-
-          <div>
-            <label class="block text-[12px] font-medium mb-1">AGENTS.md（职责与行为规范）</label>
-            <textarea
-              v-model="createForm.agents_md"
-              rows="4"
-              class="w-full p-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12px]"
-            />
-          </div>
-
-          <div>
-            <label class="block text-[12px] font-medium mb-1">SOUL.md（角色定位与风格）</label>
-            <textarea
-              v-model="createForm.soul_md"
-              rows="3"
-              class="w-full p-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12px]"
-            />
+            <div>
+              <label class="block text-[12px] font-medium mb-1">SOUL.md（角色定位与风格）</label>
+              <textarea
+                v-model="createForm.soul_md"
+                rows="3"
+                class="w-full p-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12px]"
+              />
+            </div>
           </div>
         </div>
 
         <div
-          class="px-5 py-3.5 border-t border-slate-200 dark:border-[#2a2f3c] flex justify-end gap-2"
+          class="px-5 py-3.5 border-t border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-3 shrink-0"
         >
-          <button
-            type="button"
-            class="h-9 px-4 rounded-md border border-slate-300 dark:border-[#343b4d] text-[13px]"
-            @click="showCreateDrawer = false"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium"
-            @click="handleCreateProfile"
-          >
-            创建 Profile
-          </button>
+          <span class="text-[11.5px] text-slate-500 dark:text-slate-400 truncate">
+            安全保障：不拷贝源 .env / MCP 密钥 · 自动分配独立长期记忆空间
+          </span>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              class="h-9 px-4 rounded-md border border-slate-300 dark:border-[#343b4d] text-[13px] whitespace-nowrap"
+              :disabled="creatingProfile"
+              @click="showCreateDrawer = false"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] disabled:opacity-50 text-white text-[13px] font-medium whitespace-nowrap"
+              :disabled="creatingProfile || createSlugConflict"
+              @click="handleCreateProfile"
+            >
+              {{ createSubmitLabel }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

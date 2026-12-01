@@ -14,6 +14,8 @@ import type {
   OpenVikingMemoryItem,
   PermissionLogItem,
   PlatformMePayload,
+  ProfileCreationMode,
+  ProfileCreationSourcesPayload,
   ProfileItem,
   ProviderItem,
   RecallHitItem,
@@ -68,6 +70,8 @@ export const platformApi = {
 
   // 2. Profiles (1 Agent = 1 Profile)
   listProfiles: () => apiRequest<{ items: ProfileItem[] }>('/api/v1/profiles'),
+  listProfileCreationSources: () =>
+    apiRequest<ProfileCreationSourcesPayload>('/api/v1/profiles/sources'),
   createProfile: (payload: {
     name: string;
     display_name: string;
@@ -75,13 +79,23 @@ export const platformApi = {
     tier: 'resident' | 'on_demand';
     task_concurrency_limit: number;
     model: string;
+    provider_id?: string;
     reasoning_effort: ProfileItem['reasoning_effort'];
     agents_md: string;
     soul_md: string;
     use_default_tools: boolean;
+    enabled_toolsets?: string[];
+    shared_skills?: string[];
     bound_kb_ids: string[];
+    creation_mode?: ProfileCreationMode;
+    source_ref?: string;
   }) =>
-    apiRequest<{ profile: ProfileItem }>('/api/v1/profiles', {
+    apiRequest<{
+      profile: ProfileItem;
+      creation_mode?: ProfileCreationMode;
+      source_ref?: string | null;
+      imported_native_skills?: string[];
+    }>('/api/v1/profiles', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

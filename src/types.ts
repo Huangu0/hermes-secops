@@ -87,6 +87,62 @@ export interface ProfileItem {
   runtime: RuntimeStatusInfo;
 }
 
+export type ProfileCreationMode = 'blank' | 'preset' | 'clone' | 'adopt_native';
+
+export interface ProfilePresetSourceItem {
+  preset_id: string;
+  source_kind: 'builtin_preset' | 'existing_profile';
+  source_profile?: string;
+  category: string;
+  suggested_slug: string;
+  display_name: string;
+  description: string;
+  tier: 'resident' | 'on_demand';
+  task_concurrency_limit: number;
+  model: string;
+  provider_id: string;
+  reasoning_effort: ProfileItem['reasoning_effort'];
+  agents_md: string;
+  soul_md: string;
+  enabled_toolsets: string[];
+  shared_skills: string[];
+  bound_kb_ids: string[];
+}
+
+export interface NativeDiscoveredProfileItem {
+  native_id: string;
+  slug: string;
+  source_scope: 'bridge_profiles_dir' | 'hermes_home_default' | 'hermes_home_profiles';
+  display_label: string;
+  description: string;
+  already_managed: boolean;
+  in_place_adopt: boolean;
+  detected_files: string[];
+  local_skills: string[];
+  has_env_ignored: boolean;
+  prefill: {
+    name: string;
+    display_name: string;
+    description: string;
+    tier: 'resident' | 'on_demand';
+    task_concurrency_limit: number;
+    model: string;
+    provider_id: string;
+    reasoning_effort: ProfileItem['reasoning_effort'];
+    agents_md: string;
+    soul_md: string;
+    enabled_toolsets: string[];
+    shared_skills: string[];
+    bound_kb_ids: string[];
+  };
+}
+
+export interface ProfileCreationSourcesPayload {
+  builtin_presets: ProfilePresetSourceItem[];
+  existing_profiles: ProfilePresetSourceItem[];
+  native_profiles: NativeDiscoveredProfileItem[];
+}
+
 export interface WorkbenchAgentItem {
   name: string;
   display_name: string;

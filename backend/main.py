@@ -73,6 +73,8 @@ class CreateProfileBody(BaseModel):
     enabled_toolsets: Optional[List[str]] = None
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
+    creation_mode: str = "blank"  # blank | preset | clone | adopt_native
+    source_ref: Optional[str] = None
 
 
 class UpdateProfileBody(BaseModel):
@@ -371,6 +373,16 @@ async def list_profiles(
     return {"items": mock_bridge.list_profiles()}
 
 
+@app.get("/api/v1/profiles/sources")
+async def list_profile_sources(
+    request: Request, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/profiles/sources", user)
+    return mock_bridge.list_profile_creation_sources()
+
+
 @app.post("/api/v1/profiles")
 async def create_profile(
     request: Request,
@@ -381,7 +393,12 @@ async def create_profile(
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/profiles", user)
     profile = mock_bridge.create_profile(body.model_dump(), user)
-    return {"profile": profile}
+    return {
+        "profile": profile,
+        "creation_mode": body.creation_mode,
+        "source_ref": body.source_ref,
+        "imported_native_skills": [],
+    }
 
 
 @app.get("/api/v1/profiles/{name}")

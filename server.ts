@@ -1,4 +1,4 @@
-import { spawn, ChildProcess } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
@@ -31,6 +31,7 @@ const SHOULD_SPAWN_FAKE_LLM =
 let fakeLlmProcess: ChildProcess | null = null;
 let bridgeProcess: ChildProcess | null = null;
 let pyProcess: ChildProcess | null = null;
+let pythonBootstrapping = false;
 
 function resolvePythonBin(): string {
   const venvPython = path.resolve(process.cwd(), '.venv', 'bin', 'python');
@@ -38,6 +39,54 @@ function resolvePythonBin(): string {
     return venvPython;
   }
   return 'python3';
+}
+
+function hasPythonRuntime(): boolean {
+  try {
+    const check = spawnSync(
+      resolvePythonBin(),
+      ['-c', 'import fastapi, uvicorn, pydantic, httpx'],
+      {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          PYTHONPATH: buildPythonPath(),
+        },
+        stdio: 'ignore',
+        timeout: 5000,
+      }
+    );
+    return check.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+function bootstrapPythonRuntimeInBackground(onReady: () => Promise<void>): void {
+  if (pythonBootstrapping) return;
+  pythonBootstrapping = true;
+  console.log('[server] Python FastAPI runtime missing; auto-bootstrapping .venv in background...');
+  const cmd = [
+    'mkdir -p /tmp/uv-bin',
+    '[ -x /tmp/uv-bin/uv ] || curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/tmp/uv-bin INSTALLER_NO_MODIFY_PATH=1 sh',
+    'UV_PYTHON_INSTALL_DIR=/tmp/uv-python UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv venv .venv --python 3.14',
+    'UV_CACHE_DIR=/tmp/uv-cache /tmp/uv-bin/uv pip install --python .venv/bin/python -r backend/requirements.txt',
+  ].join(' && ');
+  const proc = spawn('bash', ['-lc', cmd], {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  pipeChildLogs(proc, 'py-bootstrap');
+  proc.on('exit', async (code) => {
+    pythonBootstrapping = false;
+    if (code === 0 && hasPythonRuntime()) {
+      console.log('[server] Python .venv ready; launching backend services...');
+      await onReady();
+    } else {
+      console.error(`[server] Python .venv bootstrap failed with exit code ${code}`);
+    }
+  });
 }
 
 function buildPythonPath(): string {
@@ -291,6 +340,14 @@ function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
 
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
+      if (pythonBootstrapping) {
+        res.status(503).json({
+          code: 'SERVICE_STARTING',
+          message: '平台后端运行时正在自动初始化，请稍候 10~20 秒后刷新',
+          detail: { error: err.message },
+        });
+        return;
+      }
       res.status(502).json({
         code: 'BRIDGE_UNREACHABLE',
         message: '平台后端（FastAPI）暂时不可达',
@@ -306,8 +363,8 @@ function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
   }
 }
 
-async function startServer(): Promise<void> {
-  if (SHOULD_SPAWN_FAKE_LLM) {
+async function launchPythonServices(): Promise<void> {
+  if (SHOULD_SPAWN_FAKE_LLM && fs.existsSync(SLIM_HERMES_BIN)) {
     startFakeOpenAiServer();
     await waitForHttpReady(
       `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1/models`,
@@ -332,6 +389,14 @@ async function startServer(): Promise<void> {
     60,
     () => pyProcess?.exitCode !== null
   );
+}
+
+async function startServer(): Promise<void> {
+  if (hasPythonRuntime()) {
+    await launchPythonServices();
+  } else {
+    bootstrapPythonRuntimeInBackground(launchPythonServices);
+  }
 
   const app = express();
   app.set('trust proxy', true);

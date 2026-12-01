@@ -60,9 +60,29 @@ export default defineConfig(() => {
       ws: false,
       hmr: false,
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      proxy: {
+        '/api': {
+          target: `http://127.0.0.1:${process.env.FASTAPI_PORT || 18080}`,
+          changeOrigin: true,
+        },
+        '/ws': {
+          target: `ws://127.0.0.1:${process.env.FASTAPI_PORT || 18080}`,
+          ws: true,
+        },
+      },
     },
     preview: {
       allowedHosts: true,
+      proxy: {
+        '/api': {
+          target: `http://127.0.0.1:${process.env.FASTAPI_PORT || 18080}`,
+          changeOrigin: true,
+        },
+        '/ws': {
+          target: `ws://127.0.0.1:${process.env.FASTAPI_PORT || 18080}`,
+          ws: true,
+        },
+      },
     },
   };
 });

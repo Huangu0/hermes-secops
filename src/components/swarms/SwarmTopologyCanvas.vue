@@ -4,9 +4,11 @@ import {
   nextTick,
   onMounted,
   onUnmounted,
+   reactive,
   ref,
   watch,
 } from 'vue';
+import * as d3 from 'd3';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,7 +19,9 @@ import {
   Loader2,
   Maximize2,
   Minus,
+  Move,
   Plus,
+  RotateCcw,
 } from 'lucide-vue-next';
 import type {
   SwarmCommentItem,
@@ -39,39 +43,85 @@ const emit = defineEmits<{
   (e: 'select-node', node: SwarmNodeItem): void;
 }>();
 
-interface ComputedEdge {
+export type NodeVisualState =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'retrying'
+  | 'blocked';
+
+export type EdgeVisualState =
+  | 'pending'
+  | 'flowing'
+  | 'completed'
+  | 'retrying'
+  | 'blocked';
+
+interface PositionedNode {
+  node: SwarmNodeItem;
+  stageIndex: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visualState: NodeVisualState;
+  attemptCount: number;
+  isHistoricalSynthesizer: boolean;
+  historicalIndex: number;
+}
+
+interface ComputedD3Edge {
   id: string;
   sourceId: string;
   targetId: string;
   relation: 'parent_of' | 'blocks' | 'retry_of';
-  state: 'completed' | 'flowing' | 'blocked' | 'pending';
+  state: EdgeVisualState;
   path: string;
   labelX: number;
   labelY: number;
   labelText: string;
+  sourceX: number;
+  sourceY: number;
+  targetX: number;
+  targetY: number;
   isHighlighted: boolean;
 }
 
-const canvasWrapRef = ref<HTMLElement | null>(null);
-const stageSurfaceRef = ref<HTMLElement | null>(null);
-const nodeElMap = new Map<string, HTMLElement>();
+const NODE_WIDTH = 216;
+const NODE_HEIGHT = 124;
+const STAGE_X: Record<number, number> = {
+  0: 36,
+  1: 312,
+  2: 588,
+  3: 864,
+};
+const STAGE_HEADERS = [
+  { index: 0, x: STAGE_X[0], title: '01 · 任务黑板分派 (Root)' },
+  { index: 1, x: STAGE_X[1], title: '02 · 并行查证 (Workers)' },
+  { index: 2, x: STAGE_X[2], title: '03 · 交叉核验汇聚 (Verifier)' },
+  { index: 3, x: STAGE_X[3], title: '04 · 最终汇总与演进 (Synthesizer)' },
+];
 
-const zoomLevel = ref<number>(1);
+const svgViewportRef = ref<SVGSVGElement | null>(null);
+const zoomGroupRef = ref<SVGGElement | null>(null);
+
+const zoomTransform = ref<{ x: number; y: number; k: number }>({
+  x: 0,
+  y: 0,
+  k: 1,
+});
 const highlightPathOnly = ref<boolean>(false);
+const hoveredNodeId = ref<string>('');
 const nowTick = ref<number>(Date.now());
-const renderedEdges = ref<ComputedEdge[]>([]);
-const svgSize = ref<{ width: number; height: number }>({ width: 920, height: 480 });
 
+// User drag overrides keyed by task_id
+const manualPositions = reactive<Record<string, { x: number; y: number }>>({});
+const hasCustomDragPositions = computed(
+  () => Object.keys(manualPositions).length > 0
+);
+
+let d3ZoomBehavior: d3.ZoomBehavior<SVGSVGElement, unknown> | null = null;
 let tickTimer: number | null = null;
-let resizeObserver: ResizeObserver | null = null;
-
-function setNodeRef(taskId: string, el: Element | null) {
-  if (el instanceof HTMLElement) {
-    nodeElMap.set(taskId, el);
-  } else {
-    nodeElMap.delete(taskId);
-  }
-}
 
 const profileMap = computed(() => {
   const map = new Map<string, SwarmProfilePermissionItem>();
@@ -96,7 +146,7 @@ const stageGroups = computed(() => {
   const workers = all.filter((n) => n.role === 'worker');
   const verifiers = all.filter((n) => n.role === 'verifier');
   const synthesizers = all.filter((n) => n.role === 'synthesizer');
-  // Sort synthesizers so historical attempts appear above the current active synthesizer
+  // Historical synthesizer attempts ordered before current active synthesizer
   const sortedSynthesizers = [...synthesizers].sort((a, b) => {
     if (a.is_current_synthesizer === b.is_current_synthesizer) return 0;
     return a.is_current_synthesizer ? 1 : -1;
@@ -109,12 +159,136 @@ const stageGroups = computed(() => {
   };
 });
 
-const logicalLinks = computed(() => {
-  const nodeById = new Map<string, SwarmNodeItem>();
-  for (const n of props.nodes || []) {
-    nodeById.set(n.task_id, n);
+/**
+ * Resolve each node's semantic visual state:
+ * - 'retrying': node is actively retrying / recovering (multiple runs while active, consecutive_failures > 0 while active, or newly spawned retry synthesizer)
+ * - 'running': actively executing first attempt
+ * - 'completed': finished ('done') and passed validation
+ * - 'blocked': blocked, historical invalid synthesizer, or failed current synthesizer validation
+ * - 'pending': waiting in queue ('todo' | 'ready' | 'review')
+ */
+function resolveNodeVisualState(
+  node: SwarmNodeItem,
+  totalSynthesizers: number
+): NodeVisualState {
+  if (node.role === 'synthesizer' && !node.is_current_synthesizer) {
+    return 'blocked';
   }
+  if (
+    node.role === 'synthesizer' &&
+    node.is_current_synthesizer &&
+    props.invalidSynthesizerDone
+  ) {
+    return 'blocked';
+  }
+  if (node.status === 'blocked') {
+    return 'blocked';
+  }
+  const runCount = node.runs?.length || 0;
+  const isRetryingAttempt =
+    runCount > 1 ||
+    node.consecutive_failures > 0 ||
+    (node.role === 'synthesizer' &&
+      node.is_current_synthesizer &&
+      totalSynthesizers > 1);
 
+  if (
+    isRetryingAttempt &&
+    (node.status === 'running' ||
+      node.status === 'ready' ||
+      node.status === 'review')
+  ) {
+    return 'retrying';
+  }
+  if (node.status === 'running') {
+    return 'running';
+  }
+  if (node.status === 'done') {
+    return 'completed';
+  }
+  if (isRetryingAttempt && node.status === 'todo') {
+    return 'retrying';
+  }
+  return 'pending';
+}
+
+const canvasLogicalHeight = computed(() => {
+  const maxColumnCount = Math.max(
+    1,
+    stageGroups.value.root.length,
+    stageGroups.value.workers.length,
+    stageGroups.value.verifiers.length,
+    stageGroups.value.synthesizers.length
+  );
+  return Math.max(430, 88 + maxColumnCount * (NODE_HEIGHT + 34));
+});
+
+const canvasLogicalWidth = 1120;
+
+const positionedNodes = computed<PositionedNode[]>(() => {
+  const { root, workers, verifiers, synthesizers } = stageGroups.value;
+  const totalH = canvasLogicalHeight.value;
+  const topOffset = 58;
+  const usableH = totalH - topOffset - 24;
+
+  const placeColumn = (
+    list: SwarmNodeItem[],
+    stageIdx: number
+  ): PositionedNode[] => {
+    const count = list.length || 1;
+    const totalNodesH = count * NODE_HEIGHT + Math.max(0, count - 1) * 32;
+    const startY =
+      topOffset + Math.max(12, Math.round((usableH - totalNodesH) / 2));
+
+    return list.map((node, idx) => {
+      const defaultX = STAGE_X[stageIdx];
+      const defaultY = startY + idx * (NODE_HEIGHT + 32);
+      const override = manualPositions[node.task_id];
+      const visualState = resolveNodeVisualState(node, synthesizers.length);
+      const attemptCount = Math.max(
+        node.runs?.length || 0,
+        node.status === 'done' ? 1 : 0,
+        node.role === 'synthesizer' &&
+          node.is_current_synthesizer &&
+          synthesizers.length > 1
+          ? synthesizers.length
+          : 0
+      );
+
+      return {
+        node,
+        stageIndex: stageIdx,
+        x: override ? override.x : defaultX,
+        y: override ? override.y : defaultY,
+        width: NODE_WIDTH,
+        height: NODE_HEIGHT,
+        visualState,
+        attemptCount,
+        isHistoricalSynthesizer:
+          node.role === 'synthesizer' && !node.is_current_synthesizer,
+        historicalIndex: idx + 1,
+      };
+    });
+  };
+
+  return [
+    ...placeColumn(root, 0),
+    ...placeColumn(workers, 1),
+    ...placeColumn(verifiers, 2),
+    ...placeColumn(synthesizers, 3),
+  ];
+});
+
+const positionedById = computed(() => {
+  const map = new Map<string, PositionedNode>();
+  for (const p of positionedNodes.value) {
+    map.set(p.node.task_id, p);
+  }
+  return map;
+});
+
+const logicalLinks = computed(() => {
+  const nodeMap = positionedById.value;
   const edges: Array<{
     sourceId: string;
     targetId: string;
@@ -128,7 +302,7 @@ const logicalLinks = computed(() => {
     relation: 'parent_of' | 'blocks' | 'retry_of'
   ) => {
     if (!sourceId || !targetId || sourceId === targetId) return;
-    if (!nodeById.has(sourceId) || !nodeById.has(targetId)) return;
+    if (!nodeMap.has(sourceId) || !nodeMap.has(targetId)) return;
     const key = `${sourceId}->${targetId}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -140,7 +314,7 @@ const logicalLinks = computed(() => {
     addEdge(l.from_task_id, l.to_task_id, rel);
   }
 
-  // Fallback topology links if board snapshot links are sparse
+  // Fallback stage topology links if board snapshot links are sparse
   const { root, workers, verifiers, synthesizers } = stageGroups.value;
   if (edges.length === 0) {
     for (const r of root) {
@@ -160,7 +334,7 @@ const logicalLinks = computed(() => {
     }
   }
 
-  // Add retry evolution lineage between historical synthesizer attempts and current synthesizer
+  // Retry evolution lineage between sequential synthesizer attempts
   if (synthesizers.length > 1) {
     for (let i = 0; i < synthesizers.length - 1; i++) {
       addEdge(
@@ -174,16 +348,19 @@ const logicalLinks = computed(() => {
   return edges;
 });
 
-const connectedNodeIds = computed(() => {
-  const activeId = props.selectedNodeId;
-  const set = new Set<string>();
-  if (!activeId) return set;
-  set.add(activeId);
+const activeFocusNodeId = computed(
+  () => hoveredNodeId.value || props.selectedNodeId
+);
 
-  // Traverse upstream and downstream along logicalLinks
+const connectedNodeIds = computed(() => {
+  const focusId = activeFocusNodeId.value;
+  const set = new Set<string>();
+  if (!focusId) return set;
+  set.add(focusId);
+
   let changed = true;
-  const upstream = new Set<string>([activeId]);
-  const downstream = new Set<string>([activeId]);
+  const upstream = new Set<string>([focusId]);
+  const downstream = new Set<string>([focusId]);
 
   while (changed) {
     changed = false;
@@ -205,38 +382,42 @@ const connectedNodeIds = computed(() => {
 });
 
 function deriveEdgeState(
-  source: SwarmNodeItem,
-  target: SwarmNodeItem,
+  source: PositionedNode,
+  target: PositionedNode,
   relation: 'parent_of' | 'blocks' | 'retry_of'
-): 'completed' | 'flowing' | 'blocked' | 'pending' {
+): EdgeVisualState {
   if (relation === 'retry_of') {
-    return target.status === 'running' ? 'flowing' : 'blocked';
+    return target.visualState === 'running' || target.visualState === 'retrying'
+      ? 'retrying'
+      : 'completed';
+  }
+  if (target.visualState === 'retrying') {
+    return 'retrying';
   }
   if (
-    source.status === 'blocked' ||
-    target.status === 'blocked' ||
-    (!source.is_current_synthesizer && source.role === 'synthesizer') ||
-    (!target.is_current_synthesizer && target.role === 'synthesizer')
+    source.visualState === 'blocked' ||
+    target.visualState === 'blocked' ||
+    source.isHistoricalSynthesizer ||
+    target.isHistoricalSynthesizer
   ) {
     return 'blocked';
   }
+  if (target.visualState === 'running') {
+    return 'flowing';
+  }
+  if (source.visualState === 'running' && relation === 'parent_of') {
+    return 'flowing';
+  }
   if (
-    target.role === 'synthesizer' &&
-    target.is_current_synthesizer &&
-    props.invalidSynthesizerDone
+    source.visualState === 'completed' &&
+    target.visualState === 'completed'
   ) {
-    return 'blocked';
-  }
-  if (target.status === 'running') {
-    return 'flowing';
-  }
-  if (source.status === 'running' && relation === 'parent_of') {
-    return 'flowing';
-  }
-  if (source.status === 'done' && target.status === 'done') {
     return 'completed';
   }
-  if (source.status === 'done' && (target.status === 'ready' || target.status === 'review')) {
+  if (
+    source.visualState === 'completed' &&
+    (target.node.status === 'ready' || target.node.status === 'review')
+  ) {
     return 'flowing';
   }
   return 'pending';
@@ -244,188 +425,311 @@ function deriveEdgeState(
 
 function edgeRelationLabel(
   relation: 'parent_of' | 'blocks' | 'retry_of',
-  state: 'completed' | 'flowing' | 'blocked' | 'pending'
+  state: EdgeVisualState
 ): string {
-  if (relation === 'retry_of') return '重试演进';
+  if (relation === 'retry_of') {
+    return state === 'retrying' ? '重试演进中' : '已演进重试';
+  }
   if (relation === 'parent_of') {
-    return state === 'completed' ? '已分派' : state === 'flowing' ? '分派中' : '待分派';
+    if (state === 'completed') return '已分派';
+    if (state === 'retrying') return '重试分派';
+    if (state === 'flowing') return '分派流转';
+    return '待分派';
   }
   if (state === 'completed') return '已汇聚';
+  if (state === 'retrying') return '重试流转';
   if (state === 'flowing') return '流转中';
   if (state === 'blocked') return '已阻塞';
   return '前置依赖';
 }
 
-function recomputeSvgEdges() {
-  const surface = stageSurfaceRef.value;
-  if (!surface) return;
+// D3 horizontal & vertical cubic link generators
+const horizontalLinkGen = d3.linkHorizontal<
+  { source: [number, number]; target: [number, number] },
+  [number, number]
+>()
+  .x((d) => d[0])
+  .y((d) => d[1]);
 
-  const surfaceRect = surface.getBoundingClientRect();
-  const scale = zoomLevel.value || 1;
-  const width = Math.max(surface.scrollWidth, Math.round(surfaceRect.width / scale));
-  const height = Math.max(surface.scrollHeight, Math.round(surfaceRect.height / scale));
-  svgSize.value = { width, height };
+const verticalLinkGen = d3.linkVertical<
+  { source: [number, number]; target: [number, number] },
+  [number, number]
+>()
+  .x((d) => d[0])
+  .y((d) => d[1]);
 
-  const nodeById = new Map<string, SwarmNodeItem>();
-  for (const n of props.nodes || []) {
-    nodeById.set(n.task_id, n);
-  }
+const renderedEdges = computed<ComputedD3Edge[]>(() => {
+  const map = positionedById.value;
+  const focusId = activeFocusNodeId.value;
+  const result: ComputedD3Edge[] = [];
 
-  const nextEdges: ComputedEdge[] = [];
   for (const link of logicalLinks.value) {
-    const srcNode = nodeById.get(link.sourceId);
-    const dstNode = nodeById.get(link.targetId);
-    const srcEl = nodeElMap.get(link.sourceId);
-    const dstEl = nodeElMap.get(link.targetId);
-    if (!srcNode || !dstNode || !srcEl || !dstEl) continue;
+    const src = map.get(link.sourceId);
+    const dst = map.get(link.targetId);
+    if (!src || !dst) continue;
 
-    const sRect = srcEl.getBoundingClientRect();
-    const tRect = dstEl.getBoundingClientRect();
-
-    const state = deriveEdgeState(srcNode, dstNode, link.relation);
+    const state = deriveEdgeState(src, dst, link.relation);
     const isHighlighted =
-      props.selectedNodeId === link.sourceId ||
-      props.selectedNodeId === link.targetId ||
+      focusId === link.sourceId ||
+      focusId === link.targetId ||
       (connectedNodeIds.value.has(link.sourceId) &&
         connectedNodeIds.value.has(link.targetId));
 
     if (link.relation === 'retry_of') {
-      // Vertical evolution arrow from bottom-center of historical synthesizer to top-center of next synthesizer
-      const x1 = (sRect.left - surfaceRect.left + sRect.width / 2) / scale;
-      const y1 = (sRect.bottom - surfaceRect.top) / scale;
-      const x2 = (tRect.left - surfaceRect.left + tRect.width / 2) / scale;
-      const y2 = (tRect.top - surfaceRect.top) / scale;
-      const midY = (y1 + y2) / 2;
-      const path = `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`;
-      nextEdges.push({
+      const sx = src.x + src.width / 2;
+      const sy = src.y + src.height;
+      const tx = dst.x + dst.width / 2;
+      const ty = dst.y;
+      const path =
+        verticalLinkGen({
+          source: [sx, sy],
+          target: [tx, ty],
+        }) || `M ${sx} ${sy} L ${tx} ${ty}`;
+
+      result.push({
         id: `${link.sourceId}->${link.targetId}`,
         sourceId: link.sourceId,
         targetId: link.targetId,
         relation: link.relation,
         state,
         path,
-        labelX: (x1 + x2) / 2 + 34,
-        labelY: midY,
+        labelX: (sx + tx) / 2 + 44,
+        labelY: (sy + ty) / 2 + 3,
         labelText: edgeRelationLabel(link.relation, state),
+        sourceX: sx,
+        sourceY: sy,
+        targetX: tx,
+        targetY: ty,
         isHighlighted,
       });
     } else {
-      // Horizontal cubic bezier from right-center of source to left-center of target
-      const x1 = (sRect.right - surfaceRect.left) / scale;
-      const y1 = (sRect.top - surfaceRect.top + sRect.height / 2) / scale;
-      const x2 = (tRect.left - surfaceRect.left) / scale;
-      const y2 = (tRect.top - surfaceRect.top + tRect.height / 2) / scale;
-      const dx = Math.max(36, Math.abs(x2 - x1) * 0.48);
-      const path = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-      nextEdges.push({
+      const sx = src.x + src.width;
+      const sy = src.y + src.height / 2;
+      const tx = dst.x;
+      const ty = dst.y + dst.height / 2;
+      const path =
+        horizontalLinkGen({
+          source: [sx, sy],
+          target: [tx, ty],
+        }) || `M ${sx} ${sy} L ${tx} ${ty}`;
+
+      result.push({
         id: `${link.sourceId}->${link.targetId}`,
         sourceId: link.sourceId,
         targetId: link.targetId,
         relation: link.relation,
         state,
         path,
-        labelX: (x1 + x2) / 2,
-        labelY: (y1 + y2) / 2 - 7,
+        labelX: (sx + tx) / 2,
+        labelY: (sy + ty) / 2 - 8,
         labelText: edgeRelationLabel(link.relation, state),
+        sourceX: sx,
+        sourceY: sy,
+        targetX: tx,
+        targetY: ty,
         isHighlighted,
       });
     }
   }
 
-  renderedEdges.value = nextEdges;
+  return result;
+});
+
+const statusCounts = computed(() => {
+  const counts = {
+    completed: 0,
+    running: 0,
+    retrying: 0,
+    pending: 0,
+    blocked: 0,
+  };
+  for (const item of positionedNodes.value) {
+    counts[item.visualState] += 1;
+  }
+  return counts;
+});
+
+function setupD3ZoomAndDrag() {
+  const svgEl = svgViewportRef.value;
+  if (!svgEl) return;
+
+  const svgSelection = d3.select(svgEl);
+
+  d3ZoomBehavior = d3.zoom<SVGSVGElement, unknown>()
+    .scaleExtent([0.55, 1.65])
+    .filter((event: any) => {
+      // Prevent zoom start when dragging a node card
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest('[data-dag-node="true"]')) {
+        return event.type === 'wheel';
+      }
+      return !event.button;
+    })
+    .on('zoom', (event: d3.D3ZoomEvent<SVGSVGElement, unknown>) => {
+      zoomTransform.value = {
+        x: event.transform.x,
+        y: event.transform.y,
+        k: event.transform.k,
+      };
+    });
+
+  svgSelection.call(d3ZoomBehavior).on('dblclick.zoom', null);
+  bindD3NodeDrag();
 }
 
-function scheduleRecompute() {
-  nextTick(() => {
-    window.requestAnimationFrame(() => {
-      recomputeSvgEdges();
+function bindD3NodeDrag() {
+  const svgEl = svgViewportRef.value;
+  if (!svgEl) return;
+
+  const nodeElements = d3.select(svgEl)
+    .selectAll<SVGGElement, unknown>('g[data-dag-node="true"]');
+
+  let dragMoved = false;
+  let startX = 0;
+  let startY = 0;
+
+  const dragBehavior = d3.drag<SVGGElement, unknown>()
+    .on('start', function (event: any) {
+      event.sourceEvent?.stopPropagation?.();
+      dragMoved = false;
+      const taskId = this.getAttribute('data-task-id') || '';
+      const current = positionedById.value.get(taskId);
+      startX = current ? current.x : 0;
+      startY = current ? current.y : 0;
+    })
+    .on('drag', function (event: any) {
+      const taskId = this.getAttribute('data-task-id') || '';
+      if (!taskId) return;
+      if (Math.abs(event.dx) > 1 || Math.abs(event.dy) > 1) {
+        dragMoved = true;
+      }
+      startX = Math.max(12, Math.min(canvasLogicalWidth - NODE_WIDTH - 12, startX + event.dx));
+      startY = Math.max(24, Math.min(canvasLogicalHeight.value - NODE_HEIGHT - 12, startY + event.dy));
+      manualPositions[taskId] = {
+        x: Math.round(startX),
+        y: Math.round(startY),
+      };
+    })
+    .on('end', function () {
+      const taskId = this.getAttribute('data-task-id') || '';
+      if (!dragMoved && taskId) {
+        const found = positionedById.value.get(taskId);
+        if (found) {
+          emit('select-node', found.node);
+        }
+      }
     });
-  });
+
+  nodeElements.call(dragBehavior);
+}
+
+function fitToViewport() {
+  const svgEl = svgViewportRef.value;
+  if (!svgEl || !d3ZoomBehavior) return;
+  const rect = svgEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+
+  const scaleX = (rect.width - 28) / canvasLogicalWidth;
+  const scaleY = (rect.height - 28) / canvasLogicalHeight.value;
+  const k = Math.max(0.62, Math.min(1.05, Number(Math.min(scaleX, scaleY).toFixed(2))));
+  const tx = Math.max(8, Math.round((rect.width - canvasLogicalWidth * k) / 2));
+  const ty = Math.max(8, Math.round((rect.height - canvasLogicalHeight.value * k) / 2));
+
+  d3.select(svgEl)
+    .transition()
+    .duration(220)
+    .call(
+      d3ZoomBehavior.transform,
+      d3.zoomIdentity.translate(tx, ty).scale(k)
+    );
 }
 
 function adjustZoom(delta: number) {
-  const next = Math.min(1.25, Math.max(0.75, Number((zoomLevel.value + delta).toFixed(2))));
-  zoomLevel.value = next;
-  scheduleRecompute();
+  const svgEl = svgViewportRef.value;
+  if (!svgEl || !d3ZoomBehavior) return;
+  const factor = delta > 0 ? 1.15 : 0.87;
+  d3.select(svgEl).transition().duration(160).call(d3ZoomBehavior.scaleBy, factor);
 }
 
-function resetZoom() {
-  zoomLevel.value = 1;
+function resetLayoutAndZoom() {
+  for (const key of Object.keys(manualPositions)) {
+    delete manualPositions[key];
+  }
   highlightPathOnly.value = false;
-  scheduleRecompute();
+  fitToViewport();
 }
 
-function nodeStatusLabel(node: SwarmNodeItem): string {
-  if (node.role === 'synthesizer' && !node.is_current_synthesizer) {
-    return '历史尝试';
+function visualStateLabel(item: PositionedNode): string {
+  if (item.isHistoricalSynthesizer) {
+    return `历史尝试 #${item.historicalIndex}`;
   }
   if (
-    node.role === 'synthesizer' &&
-    node.is_current_synthesizer &&
+    item.node.role === 'synthesizer' &&
+    item.node.is_current_synthesizer &&
     props.invalidSynthesizerDone
   ) {
     return '校验未通过';
   }
-  const map: Record<string, string> = {
-    todo: '待就绪',
-    ready: '待派发',
-    running: '执行中',
-    done: '已完成',
+  const map: Record<NodeVisualState, string> = {
+    pending: item.node.status === 'ready' ? '待派发' : '待处理',
+    running: '运行中',
+    completed: '已完成',
+    retrying: `重试中 (#${Math.max(2, item.attemptCount)})`,
     blocked: '已阻塞',
-    review: '待核验',
-    archived: '已归档',
   };
-  return map[node.status] || node.status;
+  return map[item.visualState];
 }
 
-function nodeAccentBarClass(node: SwarmNodeItem): string {
-  if (node.role === 'synthesizer' && !node.is_current_synthesizer) {
-    return 'bg-rose-400/70 dark:bg-rose-500/60';
-  }
-  if (
-    node.role === 'synthesizer' &&
-    node.is_current_synthesizer &&
-    props.invalidSynthesizerDone
-  ) {
-    return 'bg-rose-500';
-  }
-  switch (node.status) {
-    case 'done':
+function nodeAccentBarClass(state: NodeVisualState): string {
+  switch (state) {
+    case 'completed':
       return 'bg-emerald-500';
     case 'running':
       return 'bg-[#1476ff]';
+    case 'retrying':
+      return 'bg-amber-500';
     case 'blocked':
       return 'bg-rose-500';
-    case 'ready':
-    case 'review':
-      return 'bg-amber-500';
     default:
       return 'bg-slate-300 dark:bg-slate-600';
   }
 }
 
-function nodeStatusTextClass(node: SwarmNodeItem): string {
-  if (
-    (node.role === 'synthesizer' && !node.is_current_synthesizer) ||
-    (node.role === 'synthesizer' &&
-      node.is_current_synthesizer &&
-      props.invalidSynthesizerDone)
-  ) {
-    return 'text-rose-600 dark:text-rose-400';
-  }
-  switch (node.status) {
-    case 'done':
+function nodeStatusTextClass(state: NodeVisualState): string {
+  switch (state) {
+    case 'completed':
       return 'text-emerald-600 dark:text-emerald-400';
     case 'running':
       return 'text-[#1476ff] dark:text-[#6ea8ff]';
+    case 'retrying':
+      return 'text-amber-600 dark:text-amber-400';
     case 'blocked':
       return 'text-rose-600 dark:text-rose-400';
-    case 'ready':
-    case 'review':
-      return 'text-amber-600 dark:text-amber-400';
     default:
       return 'text-slate-500 dark:text-slate-400';
   }
+}
+
+function nodeCardBorderClass(item: PositionedNode): string {
+  const isSelected = props.selectedNodeId === item.node.task_id;
+  if (item.isHistoricalSynthesizer) {
+    return isSelected
+      ? 'border-[#1476ff] ring-2 ring-[#1476ff]/25 bg-rose-50/40 dark:bg-[#191722]'
+      : 'border-dashed border-rose-300 dark:border-rose-800/70 bg-slate-50/90 dark:bg-[#151821]';
+  }
+  if (isSelected) {
+    return 'border-[#1476ff] ring-2 ring-[#1476ff]/25 bg-white dark:bg-[#181b22] shadow-md';
+  }
+  if (item.visualState === 'running') {
+    return 'border-[#1476ff]/70 dark:border-[#3b8bff]/70 bg-white dark:bg-[#181b22] shadow-xs';
+  }
+  if (item.visualState === 'retrying') {
+    return 'border-amber-400/80 dark:border-amber-500/70 bg-amber-50/20 dark:bg-[#1c1a17] shadow-xs';
+  }
+  if (item.visualState === 'blocked') {
+    return 'border-rose-300 dark:border-rose-800/70 bg-white dark:bg-[#181b22]';
+  }
+  return 'border-slate-200/95 dark:border-[#2c3242] hover:border-slate-300 dark:hover:border-[#3e475e] bg-white dark:bg-[#181b22]';
 }
 
 function formatNodeDuration(node: SwarmNodeItem): string {
@@ -455,38 +759,39 @@ function profileDisplayName(slug: string): string {
   return profileMap.value.get(slug)?.display_name || slug;
 }
 
-function profileSummaryMeta(node: SwarmNodeItem): string {
-  const perm = profileMap.value.get(node.assignee);
+function profileSummaryMeta(item: PositionedNode): string {
+  const perm = profileMap.value.get(item.node.assignee);
   const parts: string[] = [];
   if (perm) {
     parts.push(`工具 ${perm.enabled_toolsets.length}`);
     parts.push(`知识库 ${perm.bound_kb_ids.length}`);
   }
-  const attempts = Math.max(node.runs?.length || 0, node.status === 'done' ? 1 : 0);
-  parts.push(`尝试 #${attempts}`);
-  const clues = commentCountByTask.value.get(node.task_id) || 0;
+  parts.push(`尝试 #${item.attemptCount}`);
+  const clues = commentCountByTask.value.get(item.node.task_id) || 0;
   if (clues > 0) {
     parts.push(`线索 ${clues}`);
   }
   return parts.join(' · ');
 }
 
-function isNodeDimmed(node: SwarmNodeItem): boolean {
-  if (!highlightPathOnly.value || !props.selectedNodeId) return false;
-  return !connectedNodeIds.value.has(node.task_id);
+function isNodeDimmed(item: PositionedNode): boolean {
+  if (!highlightPathOnly.value || !activeFocusNodeId.value) return false;
+  return !connectedNodeIds.value.has(item.node.task_id);
 }
 
-function isEdgeDimmed(edge: ComputedEdge): boolean {
-  if (!highlightPathOnly.value || !props.selectedNodeId) return false;
+function isEdgeDimmed(edge: ComputedD3Edge): boolean {
+  if (!highlightPathOnly.value || !activeFocusNodeId.value) return false;
   return !edge.isHighlighted;
 }
 
-function edgeStrokeColor(edge: ComputedEdge): string {
+function edgeStrokeColor(edge: ComputedD3Edge): string {
   switch (edge.state) {
     case 'completed':
       return '#10b981';
     case 'flowing':
       return '#1476ff';
+    case 'retrying':
+      return '#f59e0b';
     case 'blocked':
       return '#f43f5e';
     default:
@@ -495,25 +800,22 @@ function edgeStrokeColor(edge: ComputedEdge): string {
 }
 
 watch(
-  () => [props.nodes, props.links, props.selectedNodeId, zoomLevel.value],
+  () => props.nodes.map((n) => n.task_id).join(','),
   () => {
-    scheduleRecompute();
-  },
-  { deep: true }
+    nextTick(() => {
+      bindD3NodeDrag();
+    });
+  }
 );
 
 onMounted(() => {
-  scheduleRecompute();
+  setupD3ZoomAndDrag();
+  nextTick(() => {
+    fitToViewport();
+  });
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 1000);
-  if (typeof ResizeObserver !== 'undefined' && stageSurfaceRef.value) {
-    resizeObserver = new ResizeObserver(() => {
-      recomputeSvgEdges();
-    });
-    resizeObserver.observe(stageSurfaceRef.value);
-  }
-  window.addEventListener('resize', scheduleRecompute);
 });
 
 onUnmounted(() => {
@@ -521,52 +823,50 @@ onUnmounted(() => {
     window.clearInterval(tickTimer);
     tickTimer = null;
   }
-  if (resizeObserver) {
-    resizeObserver.disconnect();
-    resizeObserver = null;
-  }
-  window.removeEventListener('resize', scheduleRecompute);
 });
 </script>
 
 <template>
   <div
-    ref="canvasWrapRef"
     class="rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] flex flex-col overflow-hidden"
   >
-    <!-- Top Canvas Control Bar -->
+    <!-- Top D3 DAG Toolbar -->
     <div
       class="px-4 py-2.5 border-b border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171f] flex flex-wrap items-center justify-between gap-3"
     >
       <div class="flex items-center gap-2.5">
         <div class="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
           <GitBranch class="w-3.5 h-3.5 text-[#1476ff]" />
-          <span>多智能体协作 DAG 拓扑</span>
+          <span>多智能体协作 D3 DAG 拓扑画布</span>
         </div>
         <span class="text-slate-300 dark:text-slate-600">·</span>
         <span class="text-[11.5px] text-slate-500 dark:text-slate-400 tabular-nums">
-          {{ nodes.length }} 节点 · {{ renderedEdges.length }} 协作连线
+          {{ nodes.length }} 节点 · {{ renderedEdges.length }} 动态连线
         </span>
       </div>
 
       <div class="flex flex-wrap items-center gap-3">
-        <!-- Legend (Clean Unboxed Text) -->
-        <div class="hidden xl:flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+        <!-- 4+1 State Legend with Live Counters -->
+        <div class="hidden xl:flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
           <span class="inline-flex items-center gap-1">
-            <span class="w-2 h-2 rounded-full bg-emerald-500" />
-            <span>已完成导通</span>
+            <span class="w-2 h-2 rounded-full bg-slate-400" />
+            <span>待处理 ({{ statusCounts.pending }})</span>
           </span>
           <span class="inline-flex items-center gap-1">
             <span class="w-2 h-2 rounded-full bg-[#1476ff] animate-pulse" />
-            <span>执行流转中</span>
+            <span>运行中 ({{ statusCounts.running }})</span>
           </span>
           <span class="inline-flex items-center gap-1">
-            <span class="w-2 h-2 rounded-full bg-slate-400" />
-            <span>待前置就绪</span>
+            <span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+            <span>重试中 ({{ statusCounts.retrying }})</span>
           </span>
           <span class="inline-flex items-center gap-1">
+            <span class="w-2 h-2 rounded-full bg-emerald-500" />
+            <span>已完成 ({{ statusCounts.completed }})</span>
+          </span>
+          <span v-if="statusCounts.blocked > 0" class="inline-flex items-center gap-1">
             <span class="w-2 h-2 rounded-full bg-rose-500" />
-            <span>阻塞/历史重试</span>
+            <span>阻塞/历史 ({{ statusCounts.blocked }})</span>
           </span>
         </div>
 
@@ -577,7 +877,7 @@ onUnmounted(() => {
             :class="[
               'h-6 px-2 rounded text-[11px] font-medium transition-colors inline-flex items-center gap-1',
               !highlightPathOnly
-                ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-xs'
+                ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900',
             ]"
             @click="highlightPathOnly = false"
@@ -590,7 +890,7 @@ onUnmounted(() => {
             :class="[
               'h-6 px-2 rounded text-[11px] font-medium transition-colors inline-flex items-center gap-1',
               highlightPathOnly
-                ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-xs'
+                ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900',
             ]"
             @click="highlightPathOnly = true"
@@ -600,14 +900,13 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <!-- Zoom Controls -->
+        <!-- D3 Zoom & Reset Controls -->
         <div
           class="flex items-center rounded-md border border-slate-200 dark:border-[#2e3445] bg-white dark:bg-[#181b22]"
         >
           <button
             type="button"
-            class="w-6 h-6 flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-40"
-            :disabled="zoomLevel <= 0.75"
+            class="w-6 h-6 flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
             title="缩小画布"
             @click="adjustZoom(-0.1)"
           >
@@ -616,12 +915,11 @@ onUnmounted(() => {
           <span
             class="px-1.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 select-none"
           >
-            {{ Math.round(zoomLevel * 100) }}%
+            {{ Math.round(zoomTransform.k * 100) }}%
           </span>
           <button
             type="button"
-            class="w-6 h-6 flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 disabled:opacity-40"
-            :disabled="zoomLevel >= 1.25"
+            class="w-6 h-6 flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
             title="放大画布"
             @click="adjustZoom(0.1)"
           >
@@ -630,81 +928,121 @@ onUnmounted(() => {
           <button
             type="button"
             class="w-6 h-6 border-l border-slate-200 dark:border-[#2e3445] flex items-center justify-center text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
-            title="复位视图"
-            @click="resetZoom"
+            title="自适应居中视图"
+            @click="fitToViewport"
           >
             <Maximize2 class="w-3 h-3" />
+          </button>
+          <button
+            v-if="hasCustomDragPositions"
+            type="button"
+            class="h-6 px-1.5 border-l border-slate-200 dark:border-[#2e3445] flex items-center gap-1 text-[10.5px] text-[#1476ff] hover:bg-slate-50 dark:hover:bg-[#222733]"
+            title="重置拖拽节点位置"
+            @click="resetLayoutAndZoom"
+          >
+            <RotateCcw class="w-2.5 h-2.5" />
+            <span>重置布局</span>
           </button>
         </div>
       </div>
     </div>
 
-    <!-- Main Interactive DAG Viewport -->
+    <!-- Interactive D3 SVG Canvas -->
     <div
-      class="relative flex-1 min-h-[420px] overflow-auto bg-[#f8fafd] dark:bg-[#12151c] p-5"
+      class="relative flex-1 min-h-[450px] bg-[#f8fafd] dark:bg-[#12151c] overflow-hidden select-none"
       style="
         background-image: radial-gradient(rgba(148, 163, 184, 0.22) 1px, transparent 1px);
         background-size: 18px 18px;
       "
     >
-      <div
-        ref="stageSurfaceRef"
-        class="relative min-w-[780px] transition-transform duration-150 origin-top-left"
-        :style="{ transform: `scale(${zoomLevel})` }"
+      <svg
+        ref="svgViewportRef"
+        class="w-full h-[460px] cursor-grab active:cursor-grabbing"
       >
-        <!-- SVG Directed Edges Layer -->
-        <svg
-          class="pointer-events-none absolute inset-0 z-0 overflow-visible"
-          :width="svgSize.width"
-          :height="svgSize.height"
-        >
-          <defs>
-            <marker
-              id="dag-arrow-completed"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
-            </marker>
-            <marker
-              id="dag-arrow-flowing"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1476ff" />
-            </marker>
-            <marker
-              id="dag-arrow-blocked"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f43f5e" />
-            </marker>
-            <marker
-              id="dag-arrow-pending"
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
-            </marker>
-          </defs>
+        <defs>
+          <marker
+            id="d3-dag-arrow-completed"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#10b981" />
+          </marker>
+          <marker
+            id="d3-dag-arrow-flowing"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1476ff" />
+          </marker>
+          <marker
+            id="d3-dag-arrow-retrying"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b" />
+          </marker>
+          <marker
+            id="d3-dag-arrow-blocked"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f43f5e" />
+          </marker>
+          <marker
+            id="d3-dag-arrow-pending"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#94a3b8" />
+          </marker>
+        </defs>
 
+        <!-- D3 Zoom & Pan Transform Group -->
+        <g
+          ref="zoomGroupRef"
+          :transform="`translate(${zoomTransform.x}, ${zoomTransform.y}) scale(${zoomTransform.k})`"
+        >
+          <!-- Stage Column Header Lanes -->
+          <g v-for="col in STAGE_HEADERS" :key="col.index">
+            <rect
+              :x="col.x - 10"
+              y="14"
+              :width="NODE_WIDTH + 20"
+              :height="canvasLogicalHeight - 28"
+              rx="10"
+              class="fill-slate-200/25 dark:fill-[#181c26]/55 stroke-slate-200/60 dark:stroke-[#232836]"
+              stroke-dasharray="4 4"
+            />
+            <text
+              :x="col.x + 2"
+              y="36"
+              class="text-[11px] font-semibold fill-slate-500 dark:fill-slate-400"
+            >
+              {{ col.title }}
+            </text>
+          </g>
+
+          <!-- D3 Directed Bezier Edges Layer -->
           <g
             v-for="edge in renderedEdges"
             :key="edge.id"
@@ -713,291 +1051,174 @@ onUnmounted(() => {
               isEdgeDimmed(edge) ? 'opacity-25' : 'opacity-100',
             ]"
           >
-            <!-- Base Path -->
+            <!-- Soft Halo for Highlighted Edges -->
+            <path
+              v-if="edge.isHighlighted"
+              :d="edge.path"
+              fill="none"
+              :stroke="edgeStrokeColor(edge)"
+              stroke-width="6"
+              stroke-opacity="0.14"
+            />
+
+            <!-- Primary Directed Curve -->
             <path
               :d="edge.path"
               fill="none"
               :stroke="edgeStrokeColor(edge)"
               :stroke-width="edge.isHighlighted ? 2.4 : 1.75"
               :stroke-dasharray="
-                edge.state === 'pending' || edge.state === 'blocked'
+                edge.state === 'pending' ||
+                edge.state === 'blocked' ||
+                edge.state === 'retrying'
                   ? '5 4'
                   : undefined
               "
-              :marker-end="`url(#dag-arrow-${edge.state})`"
+              :marker-end="`url(#d3-dag-arrow-${edge.state})`"
             />
 
-            <!-- Animated Flow Pulse Overlay for Running / Active Edges -->
+            <!-- Animated Flowing Stream for Running or Retrying Edges -->
             <path
-              v-if="edge.state === 'flowing'"
+              v-if="edge.state === 'flowing' || edge.state === 'retrying'"
               :d="edge.path"
               fill="none"
-              stroke="#60a5fa"
+              :stroke="edge.state === 'retrying' ? '#fbbf24' : '#60a5fa'"
               stroke-width="2.6"
               stroke-dasharray="6 8"
               class="dag-edge-flowing"
             />
 
-            <!-- Edge Relation Label -->
+            <!-- Edge Midpoint Status Text -->
             <text
               :x="edge.labelX"
               :y="edge.labelY"
               text-anchor="middle"
-              class="text-[10px] font-mono select-none fill-slate-400 dark:fill-slate-500"
+              class="text-[10px] font-mono fill-slate-500 dark:fill-slate-400"
             >
               {{ edge.labelText }}
             </text>
           </g>
-        </svg>
 
-        <!-- 4-Stage Layered DAG Grid -->
-        <div class="relative z-10 grid grid-cols-4 gap-8 items-center min-h-[370px]">
-          <!-- STAGE 1: Root Blackboard -->
-          <div class="flex flex-col justify-center space-y-4">
-            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tracking-wide">
-              01. 任务黑板分派 (Root)
-            </div>
+          <!-- Draggable & Clickable DAG Node Cards (foreignObject inside D3 <g>) -->
+          <g
+            v-for="item in positionedNodes"
+            :key="item.node.task_id"
+            data-dag-node="true"
+            :data-task-id="item.node.task_id"
+            :transform="`translate(${item.x}, ${item.y})`"
+            class="cursor-pointer"
+            @mouseenter="hoveredNodeId = item.node.task_id"
+            @mouseleave="hoveredNodeId = ''"
+            @click.stop="emit('select-node', item.node)"
+          >
+            <!-- Input Port Circle -->
+            <circle
+              v-if="item.stageIndex > 0"
+              cx="0"
+              :cy="item.height / 2"
+              r="4.5"
+              class="fill-white dark:fill-[#181b22] stroke-slate-400 dark:stroke-slate-500"
+              stroke-width="2"
+            />
 
-            <button
-              v-for="node in stageGroups.root"
-              :key="node.task_id"
-              :ref="(el) => setNodeRef(node.task_id, el as Element | null)"
-              type="button"
-              :class="[
-                'group relative w-full text-left rounded-lg bg-white dark:bg-[#181b22] border transition-all overflow-hidden',
-                selectedNodeId === node.task_id
-                  ? 'border-[#1476ff] ring-2 ring-[#1476ff]/20 shadow-sm'
-                  : 'border-slate-200/90 dark:border-[#2c3242] hover:border-slate-300 dark:hover:border-[#3e475e]',
-                isNodeDimmed(node) ? 'opacity-35' : 'opacity-100',
-              ]"
-              @click="emit('select-node', node)"
+            <!-- Output Port Circle -->
+            <circle
+              v-if="item.stageIndex < 3"
+              :cx="item.width"
+              :cy="item.height / 2"
+              r="4.5"
+              class="fill-white dark:fill-[#181b22] stroke-[#1476ff]"
+              stroke-width="2"
+            />
+
+            <foreignObject
+              x="0"
+              y="0"
+              :width="item.width"
+              :height="item.height"
+              class="overflow-visible"
             >
-              <div :class="['h-1 w-full', nodeAccentBarClass(node)]" />
-              <div class="p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2 text-[11px]">
-                  <span :class="['font-medium inline-flex items-center gap-1', nodeStatusTextClass(node)]">
-                    <Loader2 v-if="node.status === 'running'" class="w-3 h-3 animate-spin" />
-                    <CheckCircle2 v-else-if="node.status === 'done'" class="w-3 h-3" />
-                    <AlertCircle v-else-if="node.status === 'blocked'" class="w-3 h-3" />
-                    <Clock v-else class="w-3 h-3" />
-                    <span>{{ nodeStatusLabel(node) }}</span>
-                  </span>
-                  <span class="font-mono tabular-nums text-slate-400">
-                    {{ formatNodeDuration(node) }}
-                  </span>
-                </div>
+              <div
+                :class="[
+                  'w-full h-full rounded-lg border transition-all overflow-hidden flex flex-col justify-between',
+                  nodeCardBorderClass(item),
+                  isNodeDimmed(item) ? 'opacity-35' : 'opacity-100',
+                ]"
+              >
+                <!-- Top 3px Visual State Bar -->
+                <div :class="['h-1 w-full shrink-0', nodeAccentBarClass(item.visualState)]" />
 
-                <div class="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
-                  {{ node.title }}
-                </div>
-
-                <div class="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                  <span>{{ profileDisplayName(node.assignee) }}</span>
-                  <span class="text-slate-400 font-mono ml-1">@{{ node.assignee }}</span>
-                </div>
-
-                <div class="pt-1.5 border-t border-slate-100 dark:border-[#232836] text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                  {{ profileSummaryMeta(node) }}
-                </div>
-              </div>
-              <!-- Right Anchor Dot -->
-              <span
-                class="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-[#1476ff]"
-              />
-            </button>
-          </div>
-
-          <!-- STAGE 2: Parallel Workers -->
-          <div class="flex flex-col justify-center space-y-4">
-            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tracking-wide">
-              02. 并行查证 ({{ stageGroups.workers.length }} Workers)
-            </div>
-
-            <button
-              v-for="node in stageGroups.workers"
-              :key="node.task_id"
-              :ref="(el) => setNodeRef(node.task_id, el as Element | null)"
-              type="button"
-              :class="[
-                'group relative w-full text-left rounded-lg bg-white dark:bg-[#181b22] border transition-all overflow-hidden',
-                selectedNodeId === node.task_id
-                  ? 'border-[#1476ff] ring-2 ring-[#1476ff]/20 shadow-sm'
-                  : 'border-slate-200/90 dark:border-[#2c3242] hover:border-slate-300 dark:hover:border-[#3e475e]',
-                isNodeDimmed(node) ? 'opacity-35' : 'opacity-100',
-              ]"
-              @click="emit('select-node', node)"
-            >
-              <div :class="['h-1 w-full', nodeAccentBarClass(node)]" />
-              <div class="p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2 text-[11px]">
-                  <span :class="['font-medium inline-flex items-center gap-1', nodeStatusTextClass(node)]">
-                    <Loader2 v-if="node.status === 'running'" class="w-3 h-3 animate-spin" />
-                    <CheckCircle2 v-else-if="node.status === 'done'" class="w-3 h-3" />
-                    <AlertCircle v-else-if="node.status === 'blocked'" class="w-3 h-3" />
-                    <Clock v-else class="w-3 h-3" />
-                    <span>{{ nodeStatusLabel(node) }}</span>
-                  </span>
-                  <span class="font-mono tabular-nums text-slate-400">
-                    {{ formatNodeDuration(node) }}
-                  </span>
-                </div>
-
-                <div class="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
-                  {{ node.title }}
-                </div>
-
-                <div class="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                  <span>{{ profileDisplayName(node.assignee) }}</span>
-                  <span class="text-slate-400 font-mono ml-1">@{{ node.assignee }}</span>
-                </div>
-
-                <div class="pt-1.5 border-t border-slate-100 dark:border-[#232836] text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                  {{ profileSummaryMeta(node) }}
-                </div>
-              </div>
-              <!-- Left & Right Anchor Dots -->
-              <span
-                class="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-slate-400 dark:border-slate-500"
-              />
-              <span
-                class="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-[#1476ff]"
-              />
-            </button>
-          </div>
-
-          <!-- STAGE 3: Cross-Verifier -->
-          <div class="flex flex-col justify-center space-y-4">
-            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tracking-wide">
-              03. 交叉核验汇聚 (Verifier)
-            </div>
-
-            <button
-              v-for="node in stageGroups.verifiers"
-              :key="node.task_id"
-              :ref="(el) => setNodeRef(node.task_id, el as Element | null)"
-              type="button"
-              :class="[
-                'group relative w-full text-left rounded-lg bg-white dark:bg-[#181b22] border transition-all overflow-hidden',
-                selectedNodeId === node.task_id
-                  ? 'border-[#1476ff] ring-2 ring-[#1476ff]/20 shadow-sm'
-                  : 'border-slate-200/90 dark:border-[#2c3242] hover:border-slate-300 dark:hover:border-[#3e475e]',
-                isNodeDimmed(node) ? 'opacity-35' : 'opacity-100',
-              ]"
-              @click="emit('select-node', node)"
-            >
-              <div :class="['h-1 w-full', nodeAccentBarClass(node)]" />
-              <div class="p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2 text-[11px]">
-                  <span :class="['font-medium inline-flex items-center gap-1', nodeStatusTextClass(node)]">
-                    <Loader2 v-if="node.status === 'running'" class="w-3 h-3 animate-spin" />
-                    <CheckCircle2 v-else-if="node.status === 'done'" class="w-3 h-3" />
-                    <AlertCircle v-else-if="node.status === 'blocked'" class="w-3 h-3" />
-                    <Clock v-else class="w-3 h-3" />
-                    <span>{{ nodeStatusLabel(node) }}</span>
-                  </span>
-                  <span class="font-mono tabular-nums text-slate-400">
-                    {{ formatNodeDuration(node) }}
-                  </span>
-                </div>
-
-                <div class="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
-                  {{ node.title }}
-                </div>
-
-                <div class="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                  <span>{{ profileDisplayName(node.assignee) }}</span>
-                  <span class="text-slate-400 font-mono ml-1">@{{ node.assignee }}</span>
-                </div>
-
-                <div class="pt-1.5 border-t border-slate-100 dark:border-[#232836] text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                  {{ profileSummaryMeta(node) }}
-                </div>
-              </div>
-              <!-- Left & Right Anchor Dots -->
-              <span
-                class="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-slate-400 dark:border-slate-500"
-              />
-              <span
-                class="absolute right-0 top-1/2 -translate-y-1/2 translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-[#1476ff]"
-              />
-            </button>
-          </div>
-
-          <!-- STAGE 4: Final Synthesizer & Retry Lineage -->
-          <div class="flex flex-col justify-center space-y-5">
-            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tracking-wide">
-              04. 最终汇总 ({{ stageGroups.synthesizers.length > 1 ? '含重试演进链' : 'Synthesizer' }})
-            </div>
-
-            <button
-              v-for="(node, sIdx) in stageGroups.synthesizers"
-              :key="node.task_id"
-              :ref="(el) => setNodeRef(node.task_id, el as Element | null)"
-              type="button"
-              :class="[
-                'group relative w-full text-left rounded-lg transition-all overflow-hidden',
-                !node.is_current_synthesizer
-                  ? 'bg-slate-50/90 dark:bg-[#151821] border border-dashed border-rose-300 dark:border-rose-800/70'
-                  : 'bg-white dark:bg-[#181b22] border',
-                selectedNodeId === node.task_id
-                  ? 'border-[#1476ff] ring-2 ring-[#1476ff]/20 shadow-sm'
-                  : node.is_current_synthesizer
-                    ? 'border-slate-200/90 dark:border-[#2c3242] hover:border-slate-300 dark:hover:border-[#3e475e]'
-                    : '',
-                isNodeDimmed(node) ? 'opacity-35' : 'opacity-100',
-              ]"
-              @click="emit('select-node', node)"
-            >
-              <div :class="['h-1 w-full', nodeAccentBarClass(node)]" />
-              <div class="p-3 space-y-2">
-                <div class="flex items-center justify-between gap-2 text-[11px]">
-                  <span :class="['font-medium inline-flex items-center gap-1', nodeStatusTextClass(node)]">
-                    <Loader2 v-if="node.status === 'running'" class="w-3 h-3 animate-spin" />
-                    <AlertCircle
-                      v-else-if="!node.is_current_synthesizer || invalidSynthesizerDone"
-                      class="w-3 h-3"
-                    />
-                    <CheckCircle2 v-else-if="node.status === 'done'" class="w-3 h-3" />
-                    <Clock v-else class="w-3 h-3" />
-                    <span>
-                      {{
-                        !node.is_current_synthesizer
-                          ? `历史尝试 #${sIdx + 1}`
-                          : nodeStatusLabel(node)
-                      }}
+                <div class="p-2.5 flex-1 flex flex-col justify-between">
+                  <!-- Row 1: Visual State (待处理 / 运行中 / 已完成 / 重试中 / 已阻塞) + Live Duration -->
+                  <div class="flex items-center justify-between gap-1.5 text-[11px]">
+                    <span
+                      :class="[
+                        'font-semibold inline-flex items-center gap-1',
+                        nodeStatusTextClass(item.visualState),
+                      ]"
+                    >
+                      <Loader2
+                        v-if="item.visualState === 'running'"
+                        class="w-3 h-3 animate-spin"
+                      />
+                      <RotateCcw
+                        v-else-if="item.visualState === 'retrying'"
+                        class="w-3 h-3 animate-spin"
+                      />
+                      <CheckCircle2
+                        v-else-if="item.visualState === 'completed'"
+                        class="w-3 h-3"
+                      />
+                      <AlertCircle
+                        v-else-if="item.visualState === 'blocked'"
+                        class="w-3 h-3"
+                      />
+                      <Clock v-else class="w-3 h-3" />
+                      <span>{{ visualStateLabel(item) }}</span>
                     </span>
-                  </span>
-                  <span class="font-mono tabular-nums text-slate-400">
-                    {{ formatNodeDuration(node) }}
-                  </span>
-                </div>
 
-                <div class="text-[12.5px] font-semibold text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
-                  {{ node.title }}
-                </div>
+                    <span class="font-mono tabular-nums text-[10.5px] text-slate-400">
+                      {{ formatNodeDuration(item.node) }}
+                    </span>
+                  </div>
 
-                <div class="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                  <span>{{ profileDisplayName(node.assignee) }}</span>
-                  <span class="text-slate-400 font-mono ml-1">@{{ node.assignee }}</span>
-                </div>
+                  <!-- Row 2: Task Title -->
+                  <div
+                    class="text-[12px] font-semibold text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug"
+                    :title="item.node.title"
+                  >
+                    {{ item.node.title }}
+                  </div>
 
-                <div class="pt-1.5 border-t border-slate-100 dark:border-[#232836] text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                  {{
-                    !node.is_current_synthesizer
-                      ? `格式未通过 · 已演进至新汇总节点`
-                      : stageGroups.synthesizers.length > 1
-                        ? `当前生效汇总 · ${profileSummaryMeta(node)}`
-                        : profileSummaryMeta(node)
-                  }}
+                  <!-- Row 3: Assigned Agent Profile -->
+                  <div class="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                    <span>{{ profileDisplayName(item.node.assignee) }}</span>
+                    <span class="text-slate-400 font-mono ml-1">@{{ item.node.assignee }}</span>
+                  </div>
+
+                  <!-- Row 4: Quiet Metadata (Toolsets · KBs · Attempts · Clues) -->
+                  <div
+                    class="pt-1 border-t border-slate-100 dark:border-[#232836] text-[10px] text-slate-500 dark:text-slate-400 tabular-nums truncate"
+                  >
+                    {{
+                      item.isHistoricalSynthesizer
+                        ? '格式未通过 · 已演进至新汇总节点'
+                        : profileSummaryMeta(item)
+                    }}
+                  </div>
                 </div>
               </div>
-              <!-- Left Anchor Dot -->
-              <span
-                class="absolute left-0 top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full bg-white dark:bg-[#181b22] border-2 border-slate-400 dark:border-slate-500"
-              />
-            </button>
-          </div>
-        </div>
+            </foreignObject>
+          </g>
+        </g>
+      </svg>
+
+      <!-- Bottom Interactive Hint Overlay -->
+      <div
+        class="pointer-events-none absolute bottom-2.5 left-3.5 px-2.5 py-1 rounded bg-white/85 dark:bg-[#181b22]/85 border border-slate-200/80 dark:border-[#2a2f3c] text-[10.5px] text-slate-500 dark:text-slate-400 inline-flex items-center gap-1.5"
+      >
+        <Move class="w-3 h-3 text-[#1476ff]" />
+        <span>支持滚轮缩放、画布平移、拖拽节点调整位置；点击任意节点在右侧查看详情</span>
       </div>
     </div>
   </div>
@@ -1011,6 +1232,6 @@ onUnmounted(() => {
 }
 
 .dag-edge-flowing {
-  animation: dagDashFlow 0.9s linear infinite;
+  animation: dagDashFlow 0.85s linear infinite;
 }
 </style>

@@ -206,6 +206,8 @@ class CreateProfileBody(BaseModel):
     enabled_toolsets: Optional[List[str]] = None
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
+    creation_mode: str = "blank"  # blank | preset | clone | adopt_native
+    source_ref: Optional[str] = None
 
 
 class UpdateProfileBody(BaseModel):
@@ -833,6 +835,13 @@ async def list_profiles(_caller: CallerContext = Depends(verify_bridge_caller)):
     }
 
 
+@app.get("/api/v1/profiles/sources")
+async def list_profile_sources(
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return storage.list_profile_creation_sources()
+
+
 @app.post("/api/v1/profiles")
 async def create_profile(
     body: CreateProfileBody,
@@ -841,6 +850,34 @@ async def create_profile(
     slug = validate_slug(body.name, "Profile")
     if any(c["name"] == slug for c in storage.list_profile_configs()):
         raise_api_error(400, ErrorCode.BAD_REQUEST, f"Profile [{slug}] 已存在")
+
+    mode = (body.creation_mode or "blank").strip().lower()
+    if mode not in ("blank", "preset", "clone", "adopt_native"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的创建模式 [{body.creation_mode}]")
+
+    source_ref = (body.source_ref or "").strip() or None
+    adopted_scope: Optional[str] = None
+    adopted_dir: Optional[Path] = None
+    imported_native_skills: List[str] = []
+
+    if mode == "adopt_native":
+        if not source_ref:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "纳管原生 Profile 时必须指定 source_ref")
+        adopted_scope, native_slug, adopted_dir = storage.resolve_native_profile_source(source_ref)
+        if adopted_scope == "bridge_profiles_dir" and slug != native_slug:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"原地纳管本地 Profile 时标识须保持为 [{native_slug}]",
+            )
+    elif mode == "clone" and source_ref:
+        # Validate source profile exists (never copy .env, MCP secrets, or memories)
+        src_slug = source_ref.split(":", 1)[1] if source_ref.startswith("clone:") else source_ref
+        storage.get_profile_config(src_slug)
+    elif mode == "preset" and source_ref:
+        valid_presets = {p["preset_id"] for p in storage.builtin_profile_presets()}
+        if source_ref not in valid_presets:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"内置预设 [{source_ref}] 不存在")
 
     default_tools = (
         [t["id"] for t in storage.list_toolsets_metadata() if t["is_default"]]
@@ -866,19 +903,52 @@ async def create_profile(
         "last_skill_sync_at": None,
         "profile_skills": ["hermes-core-structured-output"],
         "bound_kb_ids": list(body.bound_kb_ids),
+        # Strictly isolate secrets & MCP credentials: never copy MCP secrets or .env from source
         "mcp_servers": [],
     }
     storage._write_profile_files(new_cfg)
+
+    if mode == "adopt_native" and adopted_dir is not None and adopted_scope != "bridge_profiles_dir":
+        imported_native_skills = storage.copy_native_local_skills_safely(adopted_dir, slug)
+        if imported_native_skills:
+            cfg_now = storage.get_profile_config(slug)
+            merged_profile_skills = list(
+                dict.fromkeys([*(cfg_now.get("profile_skills") or []), *imported_native_skills])
+            )
+            cfg_now["profile_skills"] = merged_profile_skills
+            storage._write_profile_files(cfg_now)
+
     storage.mirror_shared_skills_to_profile(slug)
+
+    if mode == "preset" and source_ref:
+        summary = f"基于内置预设 [{source_ref}] 创建 Profile [{slug}]（{new_cfg['display_name']}）"
+    elif mode == "clone" and source_ref:
+        summary = f"克隆已有 Profile [{source_ref}] 创建 [{slug}]（{new_cfg['display_name']}）"
+    elif mode == "adopt_native" and source_ref:
+        summary = f"纳管原生 Profile [{source_ref}] 为 [{slug}]（{new_cfg['display_name']}）"
+    else:
+        summary = f"新建 Profile [{slug}]（{new_cfg['display_name']}）"
+
+    high_risk_ids = {
+        t["id"] for t in storage.list_toolsets_metadata() if t.get("risk_level") == "high"
+    }
+    has_high_risk = any(t in high_risk_ids for t in (new_cfg.get("enabled_toolsets") or []))
+
     storage.commit_snapshot(
         operator=caller.user_id,
         profile=slug,
         endpoint="POST /api/v1/profiles",
-        summary=f"新建 Profile [{slug}]（{new_cfg['display_name']}）",
+        summary=summary,
+        high_risk=has_high_risk,
     )
     if new_cfg["tier"] == "resident":
         await process_pool.ensure_started(slug)
-    return {"profile": process_pool.hydrate_profile(storage.get_profile_config(slug))}
+    return {
+        "profile": process_pool.hydrate_profile(storage.get_profile_config(slug)),
+        "creation_mode": mode,
+        "source_ref": source_ref,
+        "imported_native_skills": imported_native_skills,
+    }
 
 
 @app.get("/api/v1/profiles/{name}")

@@ -883,6 +883,174 @@ class MockBridgeStore:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{name}] 不存在")
         return p
 
+    def list_profile_creation_sources(self) -> Dict[str, Any]:
+        builtin_presets = [
+            {
+                "preset_id": "preset-incident-triage",
+                "source_kind": "builtin_preset",
+                "category": "事件研判",
+                "suggested_slug": "incident-triage",
+                "display_name": "安全事件研判基线",
+                "description": "面向 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（只查不处置）。",
+                "tier": "resident",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": "# 安全事件研判基线 (AGENTS.md)\n\n- 严格遵循只读分析边界：禁止执行封禁、隔离、重启等写操作。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是企业 SOC 一线/二线资深事件研判分析师，风格严谨克制、证据优先。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
+                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+            {
+                "preset_id": "preset-sec-product-ops",
+                "source_kind": "builtin_preset",
+                "category": "产品运维",
+                "suggested_slug": "sec-product-ops",
+                "display_name": "安全产品运维基线",
+                "description": "面向边界 WAF/EDR/防火墙规则排障、误报核查与最小粒度策略调优建议。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": "# 安全产品运维基线 (AGENTS.md)\n\n- 优先检索 WAF/EDR 运维手册与历史误报记录。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是熟悉边界 WAF、EDR 与防火墙策略调优的安全运维专家。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "read_file"],
+                "shared_skills": ["waf-false-positive-check"],
+                "bound_kb_ids": ["kb-sec-products"],
+            },
+            {
+                "preset_id": "preset-biz-compliance",
+                "source_kind": "builtin_preset",
+                "category": "安全合规",
+                "suggested_slug": "biz-consult",
+                "display_name": "业务安全合规基线",
+                "description": "面向研发与业务团队解答合规基线、对外 API 鉴权规范与数据分级分类问题。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": "deepseek-r1-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Low",
+                "agents_md": "# 业务安全合规基线 (AGENTS.md)\n\n- 所有合规答复必须引用 OpenViking 知识库中的制度条款名称与章节。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是面向业务研发团队的安全架构师与合规顾问。\n",
+                "enabled_toolsets": ["openviking_search", "read_file"],
+                "shared_skills": ["security-compliance-faq"],
+                "bound_kb_ids": ["kb-biz-compliance"],
+            },
+            {
+                "preset_id": "preset-phishing-analyst",
+                "source_kind": "builtin_preset",
+                "category": "事件研判",
+                "suggested_slug": "phishing-analyst",
+                "display_name": "钓鱼邮件与社工研判专员",
+                "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": "# 钓鱼邮件与社工研判专员 (AGENTS.md)\n\n- 严禁主动点击外部可疑链接，仅通过只读情报检索与知识库比对输出结论。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是专注反钓鱼与社会工程攻击识别的安全分析师。\n",
+                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                "shared_skills": ["ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+            {
+                "preset_id": "preset-vuln-assessor",
+                "source_kind": "builtin_preset",
+                "category": "漏洞评估",
+                "suggested_slug": "vuln-assessor",
+                "display_name": "漏洞评估与补丁优先级顾问",
+                "description": "负责 CVE 影响面评估、利用链可达性分析、临时缓解策略与修复优先级排序。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "deepseek-r1-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": "# 漏洞评估与补丁优先级顾问 (AGENTS.md)\n\n- 结合资产暴露面与公开 PoC 活跃度给出修复优先级（P0-P3）。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是资深漏洞治理与安全研发顾问。\n",
+                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                "shared_skills": ["security-compliance-faq"],
+                "bound_kb_ids": ["kb-sec-products", "kb-biz-compliance"],
+            },
+            {
+                "preset_id": "preset-threat-hunter",
+                "source_kind": "builtin_preset",
+                "category": "威胁狩猎",
+                "suggested_slug": "threat-hunter",
+                "display_name": "威胁狩猎与横向移动溯源专员",
+                "description": "基于 ATT&CK 战术假设开展进程链、凭证滥用与东西向流量异常狩猎。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": "# 威胁狩猎与横向移动溯源专员 (AGENTS.md)\n\n- 以假设驱动方式串联终端进程树、登录审计与外联 NetFlow。\n",
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是高级威胁狩猎专家。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
+                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+        ]
+        existing_profiles = [
+            {
+                "preset_id": f"clone:{p['name']}",
+                "source_kind": "existing_profile",
+                "source_profile": p["name"],
+                "category": "已有智能体克隆",
+                "suggested_slug": f"{p['name']}-copy",
+                "display_name": p["display_name"],
+                "description": p["description"],
+                "tier": p["tier"],
+                "task_concurrency_limit": p["task_concurrency_limit"],
+                "model": p["model"],
+                "provider_id": p.get("provider_id") or "prov-internal-gateway",
+                "reasoning_effort": p.get("reasoning_effort") or "Medium",
+                "agents_md": p.get("agents_md") or "",
+                "soul_md": p.get("soul_md") or "",
+                "enabled_toolsets": list(p.get("enabled_toolsets") or []),
+                "shared_skills": list(p.get("shared_skills") or []),
+                "bound_kb_ids": list(p.get("bound_kb_ids") or []),
+            }
+            for p in self.profiles.values()
+        ]
+        native_profiles = [
+            {
+                "native_id": "hermes_default:default",
+                "slug": "default",
+                "source_scope": "hermes_home_default",
+                "display_label": "Hermes 内置默认 Profile (default)",
+                "description": "Hermes 运行时默认内置 Profile（安全导入声明式配置，自动剥离 .env 与会话缓存）",
+                "already_managed": "default" in self.profiles,
+                "in_place_adopt": False,
+                "detected_files": ["SOUL.md", "skills/"],
+                "local_skills": [],
+                "has_env_ignored": False,
+                "prefill": {
+                    "name": "default",
+                    "display_name": "Hermes 内置默认 Profile (default)",
+                    "description": "由原生 Hermes Profile [default] 纳管创建（独立记忆空间与只读安全基线）",
+                    "tier": "on_demand",
+                    "task_concurrency_limit": 4,
+                    "model": "qwen3-72b-secops",
+                    "provider_id": "prov-internal-gateway",
+                    "reasoning_effort": "Medium",
+                    "agents_md": "# Hermes 内置默认 Profile (AGENTS.md)\n\n- 严格遵循只读分析边界。\n",
+                    "soul_md": "# 角色定位 (SOUL.md)\n\n你是 Hermes 运行时内置默认智能体。\n",
+                    "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                    "shared_skills": [],
+                    "bound_kb_ids": [],
+                },
+            }
+        ]
+        return {
+            "builtin_presets": builtin_presets,
+            "existing_profiles": existing_profiles,
+            "native_profiles": native_profiles,
+        }
+
     def create_profile(self, payload: Dict[str, Any], user: CurrentUser) -> Dict[str, Any]:
         name = payload["name"].strip().lower().replace(" ", "-")
         if not name or name in self.profiles:
@@ -892,11 +1060,22 @@ class MockBridgeStore:
                 f"Profile 标识 [{name}] 为空或已存在",
             )
 
+        mode = str(payload.get("creation_mode") or "blank").strip().lower()
+        source_ref = str(payload.get("source_ref") or "").strip()
+        if mode == "preset" and source_ref:
+            summary = f"基于内置预设 [{source_ref}] 创建 Profile [{name}]（{payload.get('display_name', name)}）"
+        elif mode == "clone" and source_ref:
+            summary = f"克隆已有 Profile [{source_ref}] 创建 [{name}]（{payload.get('display_name', name)}）"
+        elif mode == "adopt_native" and source_ref:
+            summary = f"纳管原生 Profile [{source_ref}] 为 [{name}]（{payload.get('display_name', name)}）"
+        else:
+            summary = f"新建 Profile [{name}]（{payload.get('display_name', name)}）"
+
         self._record_snapshot_and_audit(
             operator=user.username,
             profile=name,
             endpoint="POST /api/v1/profiles",
-            summary=f"新建 Profile [{name}]（{payload.get('display_name', name)}）",
+            summary=summary,
         )
 
         default_tools = (
@@ -904,6 +1083,7 @@ class MockBridgeStore:
             if payload.get("use_default_tools", True)
             else []
         )
+        raw_tools = payload.get("enabled_toolsets")
         new_profile = {
             "name": name,
             "display_name": payload.get("display_name") or name,
@@ -918,7 +1098,7 @@ class MockBridgeStore:
             or f"# {payload.get('display_name') or name} (AGENTS.md)\n\n- 严格遵循最小权限只读原则。\n",
             "soul_md": payload.get("soul_md")
             or "# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体。\n",
-            "enabled_toolsets": list(payload.get("enabled_toolsets") or default_tools),
+            "enabled_toolsets": list(raw_tools) if raw_tools is not None else default_tools,
             "shared_skills": list(payload.get("shared_skills") or []),
             "synced_shared_skills": [],
             "last_skill_sync_at": None,

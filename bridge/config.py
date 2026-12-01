@@ -31,6 +31,7 @@ class BridgeSettings:
     hermes_bin: str = ""
     swarm_dispatch_interval_sec: float = 3.0
     swarm_default_timeout_sec: int = 900
+    hermes_native_home: Optional[Path] = None
 
 
 def _resolve_hermes_bin(raw_acp_cmd: str) -> str:
@@ -101,6 +102,13 @@ def load_bridge_settings() -> BridgeSettings:
         60, int(os.getenv("SWARM_DEFAULT_TIMEOUT_SEC", "900"))
     )
 
+    raw_native_home = os.getenv("HERMES_NATIVE_HOME", "").strip()
+    hermes_native_home = (
+        Path(raw_native_home).expanduser().resolve()
+        if raw_native_home
+        else (Path.home() / ".hermes").resolve()
+    )
+
     return BridgeSettings(
         host=host,
         port=port,
@@ -125,6 +133,7 @@ def load_bridge_settings() -> BridgeSettings:
         hermes_bin=hermes_bin,
         swarm_dispatch_interval_sec=swarm_dispatch_interval_sec,
         swarm_default_timeout_sec=swarm_default_timeout_sec,
+        hermes_native_home=hermes_native_home,
     )
 
 

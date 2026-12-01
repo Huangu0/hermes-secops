@@ -243,6 +243,143 @@ async def tc_b5_restart_and_delete_profile(client: httpx.AsyncClient) -> str:
     return f"restarted PID={rt['pid']} then cleanly deleted {slug}"
 
 
+async def tc_b6_profile_creation_sources_and_modes(client: httpx.AsyncClient) -> str:
+    # 1. RBAC guard: readonly & agent_admin cannot list creation sources
+    for role in ("readonly", "agent_admin"):
+        r_forbid = await client.get("/api/v1/profiles/sources", headers={"X-Dev-Role": role})
+        assert r_forbid.status_code == 403 and r_forbid.json()["code"] == "FORBIDDEN", (
+            role,
+            r_forbid.status_code,
+            r_forbid.text,
+        )
+
+    # 2. platform_admin fetches built-in presets, existing profiles, and discovered native profiles
+    r_src = await client.get("/api/v1/profiles/sources")
+    assert r_src.status_code == 200, r_src.text
+    src = r_src.json()
+    presets = src.get("builtin_presets") or []
+    existing = src.get("existing_profiles") or []
+    natives = src.get("native_profiles") or []
+    assert len(presets) == 6, len(presets)
+    assert len(existing) >= 3, len(existing)
+    phishing_preset = next(p for p in presets if p["preset_id"] == "preset-phishing-analyst")
+
+    # 3. Path traversal in adopt_native source_ref must be rejected with 400
+    r_bad_adopt = await client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "vrf-prof-badadopt",
+            "display_name": "vrf-非法纳管",
+            "creation_mode": "adopt_native",
+            "source_ref": "hermes_profile:../etc",
+        },
+    )
+    assert r_bad_adopt.status_code == 400 and r_bad_adopt.json()["code"] == "BAD_REQUEST", (
+        r_bad_adopt.status_code,
+        r_bad_adopt.text,
+    )
+
+    ts = int(time.time()) % 100000
+    created_slugs: List[str] = []
+    try:
+        # 4. Create from built-in preset (inherits toolsets/skills/KBs, zero MCP secrets, independent empty memories)
+        preset_slug = f"vrf-prof-pre-{ts}"
+        r_pre = await client.post(
+            "/api/v1/profiles",
+            json={
+                "name": preset_slug,
+                "display_name": "vrf-钓鱼研判派生",
+                "description": phishing_preset["description"],
+                "tier": phishing_preset["tier"],
+                "task_concurrency_limit": phishing_preset["task_concurrency_limit"],
+                "model": phishing_preset["model"],
+                "provider_id": phishing_preset["provider_id"],
+                "reasoning_effort": phishing_preset["reasoning_effort"],
+                "agents_md": phishing_preset["agents_md"],
+                "soul_md": phishing_preset["soul_md"],
+                "enabled_toolsets": phishing_preset["enabled_toolsets"],
+                "shared_skills": phishing_preset["shared_skills"],
+                "bound_kb_ids": phishing_preset["bound_kb_ids"],
+                "creation_mode": "preset",
+                "source_ref": "preset-phishing-analyst",
+            },
+        )
+        assert r_pre.status_code == 200, r_pre.text
+        created_slugs.append(preset_slug)
+        pre_prof = r_pre.json()["profile"]
+        assert pre_prof["mcp_servers"] == [], pre_prof["mcp_servers"]
+        assert pre_prof["bound_kb_ids"] == ["kb-soc-runbooks"], pre_prof["bound_kb_ids"]
+        assert pre_prof["shared_skills"] == ["ioc-enrichment-matrix"], pre_prof["shared_skills"]
+        pre_mem_resp = (await client.get(f"/api/v1/profiles/{preset_slug}/memories")).json()
+        assert pre_mem_resp["viking_uri"] == f"viking://user/{preset_slug}/memories/", pre_mem_resp
+        assert pre_mem_resp["items"] == [], pre_mem_resp
+
+        # 5. Create by cloning existing incident-triage (does not copy secrets/MCPs, independent empty memories)
+        clone_slug = f"vrf-prof-cln-{ts}"
+        r_cln = await client.post(
+            "/api/v1/profiles",
+            json={
+                "name": clone_slug,
+                "display_name": "vrf-克隆研判专员",
+                "description": "从 incident-triage 克隆创建",
+                "tier": "on_demand",
+                "task_concurrency_limit": 2,
+                "enabled_toolsets": ["openviking_search", "web_search"],
+                "shared_skills": ["siem-alert-triage-sop"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+                "creation_mode": "clone",
+                "source_ref": "incident-triage",
+            },
+        )
+        assert r_cln.status_code == 200, r_cln.text
+        created_slugs.append(clone_slug)
+        cln_prof = r_cln.json()["profile"]
+        assert cln_prof["mcp_servers"] == [], cln_prof["mcp_servers"]
+        cln_mem_resp = (await client.get(f"/api/v1/profiles/{clone_slug}/memories")).json()
+        assert cln_mem_resp["viking_uri"] == f"viking://user/{clone_slug}/memories/", cln_mem_resp
+        assert cln_mem_resp["items"] == [], cln_mem_resp
+
+        # 6. Adopt discovered native Hermes default profile if present on host
+        adopted_label = "skipped(no-native)"
+        default_native = next((n for n in natives if n["native_id"] == "hermes_default:default"), None)
+        if default_native:
+            adopt_slug = f"vrf-prof-adp-{ts}"
+            prefill = default_native["prefill"]
+            r_adp = await client.post(
+                "/api/v1/profiles",
+                json={
+                    "name": adopt_slug,
+                    "display_name": "vrf-纳管原生Default",
+                    "description": prefill["description"],
+                    "tier": "on_demand",
+                    "task_concurrency_limit": 2,
+                    "model": prefill["model"],
+                    "provider_id": prefill["provider_id"],
+                    "reasoning_effort": prefill["reasoning_effort"],
+                    "agents_md": prefill["agents_md"],
+                    "soul_md": prefill["soul_md"],
+                    "enabled_toolsets": prefill["enabled_toolsets"],
+                    "shared_skills": [],
+                    "bound_kb_ids": [],
+                    "creation_mode": "adopt_native",
+                    "source_ref": "hermes_default:default",
+                },
+            )
+            assert r_adp.status_code == 200, r_adp.text
+            created_slugs.append(adopt_slug)
+            adp_prof = r_adp.json()["profile"]
+            assert adp_prof["mcp_servers"] == [], adp_prof["mcp_servers"]
+            adp_mem_resp = (await client.get(f"/api/v1/profiles/{adopt_slug}/memories")).json()
+            assert adp_mem_resp["viking_uri"] == f"viking://user/{adopt_slug}/memories/", adp_mem_resp
+            assert adp_mem_resp["items"] == [], adp_mem_resp
+            adopted_label = adopt_slug
+    finally:
+        for s in created_slugs:
+            await client.delete(f"/api/v1/profiles/{s}")
+
+    return f"sources=6 presets/{len(natives)} native, verified preset={preset_slug}, clone={clone_slug}, adopt={adopted_label} (0 MCP secrets & isolated memories)"
+
+
 # ==================== Suite C: Conversations, Deep-Link & WS Streaming ====================
 
 
@@ -1618,7 +1755,14 @@ async def tc_j5_swarm_templates_and_dag_topology_e2e(client: httpx.AsyncClient) 
         mod_bodies[path] = r.text
 
     topo_js = mod_bodies["/src/components/swarms/SwarmTopologyCanvas.vue"]
-    for sym in ("dag-edge-flowing", "retry_of", "highlightPathOnly", "connectedNodeIds", "profileSummaryMeta"):
+    for sym in (
+        "dag-edge-flowing",
+        "retry_of",
+        "highlightPathOnly",
+        "connectedNodeIds",
+        "resolveNodeVisualState",
+        "linkHorizontal",
+    ):
         assert sym in topo_js, f"Compiled SwarmTopologyCanvas.vue missing symbol: {sym}"
 
     detail_js = mod_bodies["/src/components/swarms/SwarmDetailView.vue"]
@@ -1845,6 +1989,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-B3", "profile", "Profile 生命周期", "AGENTS.md / SOUL.md 在线编辑落盘", tc_b3_update_prompts),
         ("TC-B4", "profile", "Profile 生命周期", "高危工具授予触发高危管理审计", tc_b4_high_risk_tool_audit),
         ("TC-B5", "profile", "Profile 生命周期", "Profile 立即重启生效与删除清理", tc_b5_restart_and_delete_profile),
+        ("TC-B6", "profile", "Profile 生命周期", "内置预设派生、已有克隆与原生 Hermes Profile 纳管隔离校验", tc_b6_profile_creation_sources_and_modes),
         ("TC-C1", "chat", "对话与 WS 透传", "告警深链创建会话并预填上下文", tc_c1_deeplink_conversation),
         ("TC-C2", "chat", "对话与 WS 透传", "真实 Hermes ACP 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),

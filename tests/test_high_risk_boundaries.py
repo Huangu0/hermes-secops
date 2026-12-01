@@ -1955,8 +1955,14 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
     center_vue = (root / "src" / "components" / "swarms" / "SwarmCenterView.vue").read_text(encoding="utf-8")
     chat_vue = (root / "src" / "components" / "ChatWorkspace.vue").read_text(encoding="utf-8")
 
-    # Verify DAG Topology Canvas capabilities (4 stages, parent_of/blocks/retry_of edges, flow animation, path highlight, zoom, rich node meta)
+    # Verify D3 DAG Topology Canvas capabilities (d3.zoom, d3.drag, d3.linkHorizontal/linkVertical, 4 visual states: 待处理/运行中/已完成/重试中, parent_of/blocks/retry_of edges)
     for sym in (
+        "import * as d3 from 'd3'",
+        "d3.zoom",
+        "d3.drag",
+        "linkHorizontal",
+        "linkVertical",
+        "resolveNodeVisualState",
         "stageGroups",
         "logicalLinks",
         "parent_of",
@@ -1966,12 +1972,12 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
         "highlightPathOnly",
         "connectedNodeIds",
         "adjustZoom",
-        "resetZoom",
+        "fitToViewport",
         "profileSummaryMeta",
         "formatNodeDuration",
         "is_current_synthesizer",
     ):
-        assert sym in topo_vue, f"SwarmTopologyCanvas.vue missing required topology symbol: {sym}"
+        assert sym in topo_vue, f"SwarmTopologyCanvas.vue missing required D3 topology symbol: {sym}"
 
     # Verify SwarmDetailView integrates SwarmTopologyCanvas + right-hand 4-tab Node Detail Inspector
     for sym in (
@@ -1993,7 +1999,120 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
     assert "SwarmTemplateManagerModal" in center_vue and "listSwarmTemplates" in center_vue
     assert "listSwarmTemplates" in chat_vue and "isSlashCommandMode" in chat_vue and "slashFilteredTemplates" in chat_vue
 
-    return "verified Swarm template CRUD/guards, 4-stage SVG DAG topology canvas (parent_of/blocks/retry_of), & 4-tab node inspector contract"
+    return "verified Swarm template CRUD/guards, D3 SVG DAG topology canvas (zoom/drag/bezier/retrying state), & 4-tab node inspector contract"
+
+
+async def b21_profile_creation_sources_and_native_adoption_isolation() -> str:
+    from backend.errors import PlatformApiError
+
+    root = Path(__file__).resolve().parent.parent
+
+    with tempfile.TemporaryDirectory(prefix="vrf-prof-src-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        native_home = tmp_root / "hermes_native"
+        native_home.mkdir(parents=True, exist_ok=True)
+        # 1. Populate synthetic Hermes native default profile (~/.hermes) with secret .env, symlink skill, and valid local skills
+        (native_home / "SOUL.md").write_text("# Native Default Soul\nReadonly SOC helper.\n", encoding="utf-8")
+        (native_home / "AGENTS.md").write_text("# Native Default Agents\nCheck logs first.\n", encoding="utf-8")
+        (native_home / "config.yaml").write_text(
+            "model:\n  default: qwen3-72b-secops\nplatform_toolsets:\n  acp:\n    - search\n",
+            encoding="utf-8",
+        )
+        (native_home / ".env").write_text("OPENAI_API_KEY=sk-native-secret-do-not-copy\n", encoding="utf-8")
+        (native_home / "skills").mkdir(parents=True, exist_ok=True)
+        (native_home / "skills" / "triage-checklist.md").write_text("# Triage Checklist\nStep 1.\n", encoding="utf-8")
+        (native_home / "skills" / "custom-hunt").mkdir(parents=True, exist_ok=True)
+        (native_home / "skills" / "custom-hunt" / "SKILL.md").write_text("# Custom Hunt\nCheck lateral movement.\n", encoding="utf-8")
+        secret_outside = tmp_root / "outside-secret.md"
+        secret_outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
+        (native_home / "skills" / "evil-link.md").symlink_to(secret_outside)
+
+        # 2. Populate synthetic Hermes native named profile (~/.hermes/profiles/custom-soc)
+        ext_prof = native_home / "profiles" / "custom-soc"
+        ext_prof.mkdir(parents=True, exist_ok=True)
+        (ext_prof / "AGENTS.md").write_text("# Custom SOC Profile\n", encoding="utf-8")
+
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root / "bridge_data",
+            profiles_dir=tmp_root / "bridge_data" / "profiles",
+            openviking_dir=tmp_root / "bridge_data" / "openviking",
+            db_path=tmp_root / "bridge_data" / "bridge.db",
+            hermes_native_home=native_home,
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            # 3. Also create an unmanaged native directory directly inside BRIDGE_DATA_DIR/profiles/
+            unmanaged = st.profiles_dir / "vrf-raw-local"
+            unmanaged.mkdir(parents=True, exist_ok=True)
+            (unmanaged / "SOUL.md").write_text("# Unmanaged local soul\n", encoding="utf-8")
+            (unmanaged / ".env").write_text("OPENAI_API_KEY=sk-unmanaged-secret\n", encoding="utf-8")
+
+            sources = st.list_profile_creation_sources()
+            presets = sources["builtin_presets"]
+            existing = sources["existing_profiles"]
+            natives = sources["native_profiles"]
+
+            assert len(presets) == 6, len(presets)
+            assert any(p["preset_id"] == "preset-phishing-analyst" for p in presets), presets
+            assert len(existing) == 3 and all("api_key" not in e and "mcp_servers" not in e for e in existing), existing
+
+            native_by_id = {n["native_id"]: n for n in natives}
+            assert "bridge:vrf-raw-local" in native_by_id, native_by_id.keys()
+            assert "hermes_default:default" in native_by_id, native_by_id.keys()
+            assert "hermes_profile:custom-soc" in native_by_id, native_by_id.keys()
+
+            def_item = native_by_id["hermes_default:default"]
+            assert def_item["has_env_ignored"] is True
+            assert def_item["in_place_adopt"] is False
+            assert "triage-checklist" in def_item["local_skills"] and "custom-hunt" in def_item["local_skills"]
+            assert "evil-link" not in def_item["local_skills"], def_item["local_skills"]
+            assert "sk-native-secret" not in json.dumps(def_item, ensure_ascii=False)
+            assert native_by_id["bridge:vrf-raw-local"]["in_place_adopt"] is True
+
+            # 4. Path traversal, unknown prefix, bad default slug, and already-managed conflict guards
+            for bad_ref, exp_status in (
+                ("no-colon", 400),
+                ("bridge:../etc", 400),
+                ("hermes_profile:../../root", 400),
+                ("file:etc", 400),
+                ("hermes_default:not-default", 400),
+                ("bridge:incident-triage", 409),
+                ("hermes_profile:does-not-exist", 404),
+            ):
+                got_status = 0
+                try:
+                    st.resolve_native_profile_source(bad_ref)
+                except PlatformApiError as exc:
+                    got_status = exc.status_code
+                assert got_status == exp_status, (bad_ref, got_status, exp_status)
+
+            # 5. Safe local skill copy ignores symlinks and never copies .env secrets
+            scope, nslug, resolved_dir = st.resolve_native_profile_source("hermes_default:default")
+            assert scope == "hermes_home_default" and nslug == "default" and resolved_dir == native_home.resolve()
+            dst_slug = "vrf-adopted-def"
+            st.profile_dir(dst_slug).mkdir(parents=True, exist_ok=True)
+            copied = st.copy_native_local_skills_safely(resolved_dir, dst_slug)
+            assert "triage-checklist" in copied and "custom-hunt" in copied and "evil-link" not in copied, copied
+            assert not (st.profile_dir(dst_slug) / "skills" / "native-evil-link.md").exists()
+            assert not (st.profile_dir(dst_slug) / ".env").exists()
+
+    # 6. Verify frontend AgentsView.vue exposes 3 creation modes & profile creation sources wiring
+    agents_vue = (root / "src" / "components" / "AgentsView.vue").read_text(encoding="utf-8")
+    for sym in (
+        "listProfileCreationSources",
+        "creationMode",
+        "applyPresetSource",
+        "applyNativeSource",
+        "内置预设 / 现有派生",
+        "纳管原生 Profile",
+        "从零新建",
+        "creation_mode",
+        "source_ref",
+    ):
+        assert sym in agents_vue, f"AgentsView.vue missing profile creation symbol: {sym}"
+
+    return "verified 6 built-in presets, native Hermes profile discovery, path/409/404 confinement, zero-secret/symlink-safe skill copy, & AgentsView 3-mode contract"
 
 
 async def main(argv: Optional[List[str]] = None) -> int:
@@ -2022,6 +2141,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
         ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
         ("L4-B20", "Swarm 协作任务模板存储守卫与交互式 DAG 拓扑画布/四标签联动详情面板契约", b20_swarm_templates_and_dag_topology_inspector_contract),
+        ("L4-B21", "Profile 内置预设派生、原生目录发现与路径/零密钥/软链隔离边界", b21_profile_creation_sources_and_native_adoption_isolation),
     ]
 
     results: List[BoundaryResult] = []

@@ -94,6 +94,7 @@ class BridgeStorage:
         self.profiles_dir = bridge_settings.profiles_dir
         self.openviking_dir = bridge_settings.openviking_dir
         self.db_path = bridge_settings.db_path
+        self.hermes_native_home = bridge_settings.hermes_native_home or (Path.home() / ".hermes").resolve()
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -668,6 +669,462 @@ class BridgeStorage:
         if not cfg:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{name}] 不存在")
         return cfg
+
+    # ==================== Built-in Presets & Native Profile Discovery ====================
+
+    def builtin_profile_presets(self) -> List[Dict[str, Any]]:
+        """Curated built-in SecOps Profile blueprints (1 Agent = 1 Profile derivation)."""
+        return [
+            {
+                "preset_id": "preset-incident-triage",
+                "source_kind": "builtin_preset",
+                "category": "事件研判",
+                "suggested_slug": "incident-triage",
+                "display_name": "安全事件研判基线",
+                "description": "面向 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（只查不处置）。",
+                "tier": "resident",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": (
+                    "# 安全事件研判基线 (AGENTS.md)\n\n"
+                    "- 严格遵循只读分析边界：禁止执行封禁、隔离、重启等写操作。\n"
+                    "- 所有研判结论必须附带证据来源（SIEM 日志、OpenViking 知识库或 IOC 命中项）。\n"
+                    "- 如遇单次任务调用且提供 output_schema，必须输出严格 JSON。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是企业 SOC 一线/二线资深事件研判分析师，风格严谨克制、证据优先。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
+                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+            {
+                "preset_id": "preset-sec-product-ops",
+                "source_kind": "builtin_preset",
+                "category": "产品运维",
+                "suggested_slug": "sec-product-ops",
+                "display_name": "安全产品运维基线",
+                "description": "面向边界 WAF/EDR/防火墙规则排障、误报核查与最小粒度策略调优建议。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": (
+                    "# 安全产品运维基线 (AGENTS.md)\n\n"
+                    "- 优先检索 WAF/EDR 运维手册与历史误报记录。\n"
+                    "- 输出精准到 URI 与参数的最小粒度策略建议，不直接修改线上策略。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是熟悉边界 WAF、EDR 与防火墙策略调优的安全运维专家。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "read_file"],
+                "shared_skills": ["waf-false-positive-check"],
+                "bound_kb_ids": ["kb-sec-products"],
+            },
+            {
+                "preset_id": "preset-biz-compliance",
+                "source_kind": "builtin_preset",
+                "category": "安全合规",
+                "suggested_slug": "biz-consult",
+                "display_name": "业务安全合规基线",
+                "description": "面向研发与业务团队解答合规基线、对外 API 鉴权规范与数据分级分类问题。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": "deepseek-r1-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Low",
+                "agents_md": (
+                    "# 业务安全合规基线 (AGENTS.md)\n\n"
+                    "- 所有合规答复必须引用 OpenViking 知识库中的制度条款名称与章节。\n"
+                    "- 不涉及生产安全设备访问，保持最精简只读工具集。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是面向业务研发团队的安全架构师与合规顾问。\n",
+                "enabled_toolsets": ["openviking_search", "read_file"],
+                "shared_skills": ["security-compliance-faq"],
+                "bound_kb_ids": ["kb-biz-compliance"],
+            },
+            {
+                "preset_id": "preset-phishing-analyst",
+                "source_kind": "builtin_preset",
+                "category": "事件研判",
+                "suggested_slug": "phishing-analyst",
+                "display_name": "钓鱼邮件与社工研判专员",
+                "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": (
+                    "# 钓鱼邮件与社工研判专员 (AGENTS.md)\n\n"
+                    "- 按顺序核查发信域认证结果、跳转链 URL 声誉、附件哈希与相似历史案例。\n"
+                    "- 严禁主动点击或访问可疑外部链接，仅通过只读情报检索与知识库比对输出结论。\n"
+                    "- 输出需明确钓鱼置信度分级与建议通知范围。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是专注反钓鱼与社会工程攻击识别的安全分析师，善于快速拆解邮件头与诱导话术。\n",
+                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                "shared_skills": ["ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+            {
+                "preset_id": "preset-vuln-assessor",
+                "source_kind": "builtin_preset",
+                "category": "漏洞评估",
+                "suggested_slug": "vuln-assessor",
+                "display_name": "漏洞评估与补丁优先级顾问",
+                "description": "负责 CVE 影响面评估、利用链可达性分析、临时缓解策略与修复优先级排序。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "deepseek-r1-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": (
+                    "# 漏洞评估与补丁优先级顾问 (AGENTS.md)\n\n"
+                    "- 结合资产暴露面、认证要求与公开 PoC 活跃度给出修复优先级（P0-P3）。\n"
+                    "- 优先提供 WAF 虚拟补丁或最小变更缓解措施，明确列出升级回归风险。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是资深漏洞治理与安全研发顾问，结论务实、兼顾安全风险与业务可用性。\n",
+                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                "shared_skills": ["security-compliance-faq"],
+                "bound_kb_ids": ["kb-sec-products", "kb-biz-compliance"],
+            },
+            {
+                "preset_id": "preset-threat-hunter",
+                "source_kind": "builtin_preset",
+                "category": "威胁狩猎",
+                "suggested_slug": "threat-hunter",
+                "display_name": "威胁狩猎与横向移动溯源专员",
+                "description": "基于 ATT&CK 战术假设开展进程链、凭证滥用与东西向流量异常狩猎。",
+                "tier": "on_demand",
+                "task_concurrency_limit": 3,
+                "model": "qwen3-72b-secops",
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "High",
+                "agents_md": (
+                    "# 威胁狩猎与横向移动溯源专员 (AGENTS.md)\n\n"
+                    "- 以假设驱动方式串联终端进程树、登录审计与外联 NetFlow，输出完整时间线。\n"
+                    "- 严格保持只读查询，区分合法运维变更与疑似潜伏横向移动。\n"
+                ),
+                "soul_md": "# 角色定位 (SOUL.md)\n\n你是高级威胁狩猎专家，擅长从低频弱信号中还原隐蔽攻击路径。\n",
+                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
+                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
+                "bound_kb_ids": ["kb-soc-runbooks"],
+            },
+        ]
+
+    @staticmethod
+    def _is_native_hermes_profile_dir(pdir: Path) -> bool:
+        if not pdir.is_dir():
+            return False
+        markers = ("config.yaml", "AGENTS.md", "SOUL.md", "skills")
+        return any((pdir / m).exists() for m in markers)
+
+    @staticmethod
+    def _parse_native_config_yaml(cfg_path: Path) -> Dict[str, Any]:
+        """Parse non-secret declarative hints (model, platform_toolsets) from config.yaml safely."""
+        parsed: Dict[str, Any] = {"model": None, "enabled_toolsets": []}
+        if not cfg_path.is_file():
+            return parsed
+        try:
+            lines = cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            return parsed
+
+        section = ""
+        subsection = ""
+        raw_tool_tokens: List[str] = []
+        for raw in lines[:400]:
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            if indent == 0 and ":" in stripped:
+                section = stripped.split(":", 1)[0].strip()
+                subsection = ""
+                continue
+            if indent == 2 and ":" in stripped and not stripped.startswith("-"):
+                key, val = stripped.split(":", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                subsection = key
+                if section == "model" and key == "default" and val:
+                    parsed["model"] = val
+                continue
+            if section == "platform_toolsets" and subsection in ("acp", "cli") and stripped.startswith("- "):
+                token = stripped[2:].strip().strip('"').strip("'")
+                if token:
+                    raw_tool_tokens.append(token)
+
+        mapped: List[str] = []
+        token_map = {
+            "search": "web_search",
+            "web_search": "web_search",
+            "mcp-openviking_kb": "openviking_search",
+            "openviking_search": "openviking_search",
+            "terminal": "terminal",
+            "code_execution": "execute_code",
+            "execute_code": "execute_code",
+        }
+        for tok in raw_tool_tokens:
+            m = token_map.get(tok)
+            if m and m not in mapped:
+                mapped.append(m)
+        parsed["enabled_toolsets"] = mapped
+        return parsed
+
+    def _inspect_native_profile_dir(
+        self,
+        pdir: Path,
+        *,
+        native_id: str,
+        slug: str,
+        source_scope: str,
+        display_label: str,
+        already_managed: bool,
+    ) -> Dict[str, Any]:
+        detected_files: List[str] = []
+        for fname in ("config.yaml", "AGENTS.md", "SOUL.md"):
+            if (pdir / fname).is_file():
+                detected_files.append(fname)
+        local_skills: List[str] = []
+        skills_dir = pdir / "skills"
+        if skills_dir.is_dir():
+            detected_files.append("skills/")
+            for item in sorted(skills_dir.iterdir()):
+                if item.is_symlink():
+                    continue
+                if item.is_file() and item.suffix.lower() == ".md":
+                    local_skills.append(item.stem)
+                elif item.is_dir() and (item / "SKILL.md").is_file():
+                    local_skills.append(item.name)
+
+        agents_md = ""
+        if (pdir / "AGENTS.md").is_file():
+            agents_md = (pdir / "AGENTS.md").read_text(encoding="utf-8", errors="ignore")[:12000]
+        soul_md = ""
+        if (pdir / "SOUL.md").is_file():
+            soul_md = (pdir / "SOUL.md").read_text(encoding="utf-8", errors="ignore")[:12000]
+
+        yaml_hints = self._parse_native_config_yaml(pdir / "config.yaml")
+        default_tools = [t["id"] for t in self.list_toolsets_metadata() if t["is_default"]]
+        inferred_tools = yaml_hints["enabled_toolsets"] or default_tools
+        if "openviking_search" not in inferred_tools:
+            inferred_tools = ["openviking_search", *inferred_tools]
+
+        model_hint = yaml_hints["model"] or "qwen3-72b-secops"
+        scope_desc_map = {
+            "bridge_profiles_dir": "平台运行目录内未纳管的原生 Hermes Profile（原地纳管，保留声明式配置）",
+            "hermes_home_default": "Hermes 运行时默认内置 Profile（安全导入声明式配置，自动剥离 .env 与会话缓存）",
+            "hermes_home_profiles": "Hermes 原生 Profiles 目录已存在的 Profile（安全导入声明式配置，不拷贝密钥）",
+        }
+
+        return {
+            "native_id": native_id,
+            "slug": slug,
+            "source_scope": source_scope,
+            "display_label": display_label,
+            "description": scope_desc_map.get(source_scope, "Hermes 原生 Profile"),
+            "already_managed": already_managed,
+            "in_place_adopt": source_scope == "bridge_profiles_dir",
+            "detected_files": detected_files,
+            "local_skills": local_skills[:20],
+            "has_env_ignored": (pdir / ".env").exists(),
+            "prefill": {
+                "name": slug,
+                "display_name": display_label,
+                "description": f"由原生 Hermes Profile [{slug}] 纳管创建（独立记忆空间与只读安全基线）",
+                "tier": "on_demand",
+                "task_concurrency_limit": 4,
+                "model": model_hint,
+                "provider_id": "prov-internal-gateway",
+                "reasoning_effort": "Medium",
+                "agents_md": agents_md
+                or f"# {display_label} (AGENTS.md)\n\n- 由原生 Hermes Profile [{slug}] 纳管导入。\n- 严格遵循安全运营平台只读分析边界。\n",
+                "soul_md": soul_md
+                or "# 角色定位 (SOUL.md)\n\n你是从原生 Hermes Profile 纳管进入安全运营平台的智能体。\n",
+                "enabled_toolsets": inferred_tools,
+                "shared_skills": [],
+                "bound_kb_ids": [],
+            },
+        }
+
+    def list_profile_creation_sources(self) -> Dict[str, Any]:
+        """Return built-in presets, existing cloneable profiles, and discovered native Hermes profiles."""
+        managed = self.list_profile_configs()
+        managed_names = {c["name"] for c in managed}
+
+        existing_profiles = [
+            {
+                "preset_id": f"clone:{c['name']}",
+                "source_kind": "existing_profile",
+                "source_profile": c["name"],
+                "category": "已有智能体克隆",
+                "suggested_slug": f"{c['name']}-copy",
+                "display_name": c["display_name"],
+                "description": c["description"],
+                "tier": c["tier"],
+                "task_concurrency_limit": c["task_concurrency_limit"],
+                "model": c["model"],
+                "provider_id": c.get("provider_id") or "prov-internal-gateway",
+                "reasoning_effort": c.get("reasoning_effort") or "Medium",
+                "agents_md": c.get("agents_md") or "",
+                "soul_md": c.get("soul_md") or "",
+                "enabled_toolsets": list(c.get("enabled_toolsets") or []),
+                "shared_skills": list(c.get("shared_skills") or []),
+                "bound_kb_ids": list(c.get("bound_kb_ids") or []),
+            }
+            for c in managed
+        ]
+
+        native_profiles: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        # 1. Unmanaged native directories inside BRIDGE_DATA_DIR/profiles/
+        if self.profiles_dir.is_dir():
+            for child in sorted(self.profiles_dir.iterdir()):
+                if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
+                    continue
+                if not SLUG_RE.match(child.name.lower()):
+                    continue
+                if (child / "profile_meta.json").exists():
+                    continue
+                if self._is_native_hermes_profile_dir(child):
+                    slug = child.name.lower()
+                    nid = f"bridge:{slug}"
+                    seen_ids.add(nid)
+                    native_profiles.append(
+                        self._inspect_native_profile_dir(
+                            child,
+                            native_id=nid,
+                            slug=slug,
+                            source_scope="bridge_profiles_dir",
+                            display_label=f"本地未纳管 Profile ({slug})",
+                            already_managed=slug in managed_names,
+                        )
+                    )
+
+        # 2. Trusted Hermes native home (~/.hermes default & ~/.hermes/profiles/*)
+        native_home = self.hermes_native_home
+        if native_home and native_home.is_dir() and native_home.resolve() != self.profiles_dir.resolve():
+            if self._is_native_hermes_profile_dir(native_home):
+                nid = "hermes_default:default"
+                if nid not in seen_ids:
+                    seen_ids.add(nid)
+                    native_profiles.append(
+                        self._inspect_native_profile_dir(
+                            native_home,
+                            native_id=nid,
+                            slug="default",
+                            source_scope="hermes_home_default",
+                            display_label="Hermes 内置默认 Profile (default)",
+                            already_managed="default" in managed_names,
+                        )
+                    )
+            ext_profiles_dir = native_home / "profiles"
+            if ext_profiles_dir.is_dir() and not ext_profiles_dir.is_symlink():
+                for child in sorted(ext_profiles_dir.iterdir()):
+                    if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
+                        continue
+                    slug = child.name.lower()
+                    if not SLUG_RE.match(slug):
+                        continue
+                    if self._is_native_hermes_profile_dir(child):
+                        nid = f"hermes_profile:{slug}"
+                        if nid not in seen_ids:
+                            seen_ids.add(nid)
+                            native_profiles.append(
+                                self._inspect_native_profile_dir(
+                                    child,
+                                    native_id=nid,
+                                    slug=slug,
+                                    source_scope="hermes_home_profiles",
+                                    display_label=f"Hermes 原生 Profile ({slug})",
+                                    already_managed=slug in managed_names,
+                                )
+                            )
+
+        return {
+            "builtin_presets": self.builtin_profile_presets(),
+            "existing_profiles": existing_profiles,
+            "native_profiles": native_profiles,
+        }
+
+    def resolve_native_profile_source(self, native_id: str) -> Tuple[str, str, Path]:
+        """Resolve an allowlisted native_id to (source_scope, native_slug, resolved_dir) safely."""
+        raw = (native_id or "").strip()
+        if ":" not in raw:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法原生 Profile 来源标识 [{native_id}]")
+        prefix, raw_slug = raw.split(":", 1)
+        slug = validate_slug(raw_slug, "原生 Profile")
+
+        if prefix == "bridge":
+            base = self.profiles_dir.resolve()
+            candidate = (base / slug).resolve()
+            if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到待纳管的本地 Profile [{slug}]")
+            if (candidate / "profile_meta.json").exists():
+                raise_api_error(409, ErrorCode.CONFLICT, f"Profile [{slug}] 已被平台纳管，请勿重复纳管")
+            if not self._is_native_hermes_profile_dir(candidate):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
+            return "bridge_profiles_dir", slug, candidate
+
+        native_home = self.hermes_native_home.resolve()
+        if prefix == "hermes_default":
+            if slug != "default":
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "Hermes 默认 Profile 仅支持 default 标识")
+            if not self._is_native_hermes_profile_dir(native_home):
+                raise_api_error(404, ErrorCode.NOT_FOUND, "当前运行环境未检测到 Hermes 内置 default Profile")
+            return "hermes_home_default", "default", native_home
+
+        if prefix == "hermes_profile":
+            base = (native_home / "profiles").resolve()
+            candidate = (base / slug).resolve()
+            if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到原生 Hermes Profile [{slug}]")
+            if not self._is_native_hermes_profile_dir(candidate):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
+            return "hermes_home_profiles", slug, candidate
+
+        raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的原生 Profile 来源类型 [{prefix}]")
+
+    def copy_native_local_skills_safely(self, src_dir: Path, dst_slug: str) -> List[str]:
+        """Copy non-secret local markdown skills from an external native Hermes profile into dst_slug/skills/."""
+        src_skills = (src_dir / "skills").resolve()
+        if not src_skills.is_dir() or src_skills.is_symlink():
+            return []
+        dst_skills = (self.profile_dir(dst_slug) / "skills").resolve()
+        dst_skills.mkdir(parents=True, exist_ok=True)
+        imported: List[str] = []
+        max_bytes = 256 * 1024
+
+        for item in sorted(src_skills.iterdir()):
+            if item.is_symlink() or item.name.startswith("."):
+                continue
+            if item.is_file() and item.suffix.lower() == ".md":
+                if item.stat().st_size > max_bytes:
+                    continue
+                target_name = f"native-{item.name}"
+                (dst_skills / target_name).write_text(
+                    item.read_text(encoding="utf-8", errors="ignore"),
+                    encoding="utf-8",
+                )
+                imported.append(item.stem)
+            elif item.is_dir() and (item / "SKILL.md").is_file() and not (item / "SKILL.md").is_symlink():
+                skill_md = item / "SKILL.md"
+                if skill_md.stat().st_size > max_bytes:
+                    continue
+                safe_folder = re.sub(r"[^a-zA-Z0-9_-]", "-", item.name).strip("-")
+                if not safe_folder or safe_folder in ("requesting-code-review", "humanizer"):
+                    continue
+                target_dir = (dst_skills / safe_folder).resolve()
+                if not str(target_dir).startswith(str(dst_skills) + os.sep):
+                    continue
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / "SKILL.md").write_text(
+                    skill_md.read_text(encoding="utf-8", errors="ignore"),
+                    encoding="utf-8",
+                )
+                imported.append(safe_folder)
+        return imported
 
     def write_profile_env_secret(
         self, profile_name: str, env_updates: Dict[str, str]
