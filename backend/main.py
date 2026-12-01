@@ -73,8 +73,20 @@ class CreateProfileBody(BaseModel):
     enabled_toolsets: Optional[List[str]] = None
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
-    creation_mode: str = "blank"  # blank | preset | clone | adopt_native
+    creation_mode: str = "blank"  # adopt_native | derive | blank
     source_ref: Optional[str] = None
+
+
+class UpstreamSyncBody(BaseModel):
+    sync_agents_md: bool = False
+    sync_soul_md: bool = False
+    sync_tools: bool = False
+    mcp_ids: List[str] = []
+    skill_ids: List[str] = []
+
+
+class UpstreamActionBody(BaseModel):
+    action: str  # ignore_version | detach_lineage
 
 
 class UpdateProfileBody(BaseModel):
@@ -373,14 +385,14 @@ async def list_profiles(
     return {"items": mock_bridge.list_profiles()}
 
 
-@app.get("/api/v1/profiles/sources")
-async def list_profile_sources(
+@app.get("/api/v1/profiles/native")
+async def list_native_profiles(
     request: Request, user: CurrentUser = Depends(get_current_user)
 ):
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
-        return await proxy_rest(request, "/api/v1/profiles/sources", user)
-    return mock_bridge.list_profile_creation_sources()
+        return await proxy_rest(request, "/api/v1/profiles/native", user)
+    return mock_bridge.list_native_profiles()
 
 
 @app.post("/api/v1/profiles")
@@ -397,8 +409,46 @@ async def create_profile(
         "profile": profile,
         "creation_mode": body.creation_mode,
         "source_ref": body.source_ref,
-        "imported_native_skills": [],
+        "derive_channel": "mock",
+        "direct_reference": False,
+        "installed_skills": [],
     }
+
+
+@app.get("/api/v1/profiles/{name}/upstream-diff")
+async def get_profile_upstream_diff(
+    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-diff", user)
+    return {"diff": mock_bridge.get_profile_upstream_diff(name)}
+
+
+@app.post("/api/v1/profiles/{name}/upstream-sync")
+async def sync_profile_upstream(
+    request: Request,
+    name: str,
+    body: UpstreamSyncBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-sync", user)
+    return mock_bridge.sync_profile_upstream(name, body.model_dump(), user)
+
+
+@app.post("/api/v1/profiles/{name}/upstream-action")
+async def perform_profile_upstream_action(
+    request: Request,
+    name: str,
+    body: UpstreamActionBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user, name)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/profiles/{name}/upstream-action", user)
+    return mock_bridge.perform_profile_upstream_action(name, body.action, user)
 
 
 @app.get("/api/v1/profiles/{name}")
@@ -440,13 +490,16 @@ async def update_prompts(
 
 @app.delete("/api/v1/profiles/{name}")
 async def delete_profile(
-    request: Request, name: str, user: CurrentUser = Depends(get_current_user)
+    request: Request,
+    name: str,
+    delete_files: bool = Query(default=False),
+    user: CurrentUser = Depends(get_current_user),
 ):
     require_platform_admin(user)
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/profiles/{name}", user)
     mock_bridge.delete_profile(name, user)
-    return {"ok": True}
+    return {"ok": True, "action": "deleted" if delete_files else "deleted", "direct_reference": False}
 
 
 @app.post("/api/v1/profiles/{name}/restart")

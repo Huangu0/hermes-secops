@@ -2002,23 +2002,53 @@ async def b20_swarm_templates_and_dag_topology_inspector_contract() -> str:
     return "verified Swarm template CRUD/guards, D3 SVG DAG topology canvas (zoom/drag/bezier/retrying state), & 4-tab node inspector contract"
 
 
-async def b21_profile_creation_sources_and_native_adoption_isolation() -> str:
+async def b21_profile_distribution_native_sync_and_isolation() -> str:
+    import shutil
     from backend.errors import PlatformApiError
+    from bridge.hermes_dashboard_client import HermesDashboardClient
+    from bridge.profile_distribution import (
+        apply_upstream_sync,
+        build_baseline_revisions,
+        compute_upstream_diff,
+        list_catalog_distributions,
+        load_catalog_distribution,
+    )
 
     root = Path(__file__).resolve().parent.parent
+    catalog_root = root / "profiles_catalog"
 
-    with tempfile.TemporaryDirectory(prefix="vrf-prof-src-") as tmpdir:
+    # 1. Verify 6 real on-disk Distribution native profiles exist and old virtual preset method is gone
+    catalog_pkgs = list_catalog_distributions(catalog_root)
+    assert len(catalog_pkgs) == 6, [p["name"] for p in catalog_pkgs]
+    assert set(p["name"] for p in catalog_pkgs) == {
+        "incident-triage",
+        "sec-product-ops",
+        "biz-consult",
+        "phishing-analyst",
+        "vuln-assessor",
+        "threat-hunter",
+    }
+    assert not hasattr(storage_mod, "builtin_profile_presets"), "legacy virtual preset helper must be removed"
+
+    with tempfile.TemporaryDirectory(prefix="vrf-prof-dist-") as tmpdir:
         tmp_root = Path(tmpdir)
         native_home = tmp_root / "hermes_native"
         native_home.mkdir(parents=True, exist_ok=True)
-        # 1. Populate synthetic Hermes native default profile (~/.hermes) with secret .env, symlink skill, and valid local skills
+        # Copy catalog into temp dir so we can simulate upstream Distribution version bumps safely
+        tmp_catalog = tmp_root / "profiles_catalog"
+        shutil.copytree(catalog_root, tmp_catalog)
+
+        # 2. Populate synthetic Hermes native default profile (~/.hermes) with .env, symlink skill, and valid local skills
         (native_home / "SOUL.md").write_text("# Native Default Soul\nReadonly SOC helper.\n", encoding="utf-8")
         (native_home / "AGENTS.md").write_text("# Native Default Agents\nCheck logs first.\n", encoding="utf-8")
         (native_home / "config.yaml").write_text(
             "model:\n  default: qwen3-72b-secops\nplatform_toolsets:\n  acp:\n    - search\n",
             encoding="utf-8",
         )
-        (native_home / ".env").write_text("OPENAI_API_KEY=sk-native-secret-do-not-copy\n", encoding="utf-8")
+        (native_home / ".env").write_text(
+            "OPENAI_API_KEY=sk-shared-platform-key\nBRIDGE_SERVICE_TOKEN=forbid-token\nOPENVIKING_API_KEY=forbid-ov\n",
+            encoding="utf-8",
+        )
         (native_home / "skills").mkdir(parents=True, exist_ok=True)
         (native_home / "skills" / "triage-checklist.md").write_text("# Triage Checklist\nStep 1.\n", encoding="utf-8")
         (native_home / "skills" / "custom-hunt").mkdir(parents=True, exist_ok=True)
@@ -2027,7 +2057,7 @@ async def b21_profile_creation_sources_and_native_adoption_isolation() -> str:
         secret_outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
         (native_home / "skills" / "evil-link.md").symlink_to(secret_outside)
 
-        # 2. Populate synthetic Hermes native named profile (~/.hermes/profiles/custom-soc)
+        # Populate synthetic Hermes native named profile (~/.hermes/profiles/custom-soc)
         ext_prof = native_home / "profiles" / "custom-soc"
         ext_prof.mkdir(parents=True, exist_ok=True)
         (ext_prof / "AGENTS.md").write_text("# Custom SOC Profile\n", encoding="utf-8")
@@ -2039,80 +2069,237 @@ async def b21_profile_creation_sources_and_native_adoption_isolation() -> str:
             openviking_dir=tmp_root / "bridge_data" / "openviking",
             db_path=tmp_root / "bridge_data" / "bridge.db",
             hermes_native_home=native_home,
+            profiles_catalog_dir=tmp_catalog,
         )
         with patch.object(storage_mod, "bridge_settings", tmp_settings):
             st = BridgeStorage()
-            # 3. Also create an unmanaged native directory directly inside BRIDGE_DATA_DIR/profiles/
+            # Create an unmanaged native directory directly inside BRIDGE_DATA_DIR/profiles/
             unmanaged = st.profiles_dir / "vrf-raw-local"
             unmanaged.mkdir(parents=True, exist_ok=True)
             (unmanaged / "SOUL.md").write_text("# Unmanaged local soul\n", encoding="utf-8")
-            (unmanaged / ".env").write_text("OPENAI_API_KEY=sk-unmanaged-secret\n", encoding="utf-8")
 
-            sources = st.list_profile_creation_sources()
-            presets = sources["builtin_presets"]
-            existing = sources["existing_profiles"]
-            natives = sources["native_profiles"]
+            # 3. Verify list_native_profiles discovers all real on-disk catalog + host native + local dirs
+            native_payload = st.list_native_profiles()
+            items = native_payload["items"]
+            by_id = {i["source_id"]: i for i in items}
+            assert native_payload["summary"]["catalog_count"] == 6, native_payload["summary"]
+            assert "catalog:phishing-analyst" in by_id and by_id["catalog:phishing-analyst"]["already_managed"] is False
+            assert "catalog:incident-triage" in by_id and by_id["catalog:incident-triage"]["already_managed"] is True
+            assert "hermes_default:default" in by_id and by_id["hermes_default:default"]["direct_reference_on_adopt"] is True
+            assert "hermes_profile:custom-soc" in by_id
+            assert "bridge:vrf-raw-local" in by_id
+            def_item = by_id["hermes_default:default"]
+            assert "triage-checklist" in def_item["skills"] and "custom-hunt" in def_item["skills"]
+            assert "evil-link" not in def_item["skills"], def_item["skills"]
+            assert "sk-shared-platform-key" not in json.dumps(native_payload, ensure_ascii=False)
 
-            assert len(presets) == 6, len(presets)
-            assert any(p["preset_id"] == "preset-phishing-analyst" for p in presets), presets
-            assert len(existing) == 3 and all("api_key" not in e and "mcp_servers" not in e for e in existing), existing
-
-            native_by_id = {n["native_id"]: n for n in natives}
-            assert "bridge:vrf-raw-local" in native_by_id, native_by_id.keys()
-            assert "hermes_default:default" in native_by_id, native_by_id.keys()
-            assert "hermes_profile:custom-soc" in native_by_id, native_by_id.keys()
-
-            def_item = native_by_id["hermes_default:default"]
-            assert def_item["has_env_ignored"] is True
-            assert def_item["in_place_adopt"] is False
-            assert "triage-checklist" in def_item["local_skills"] and "custom-hunt" in def_item["local_skills"]
-            assert "evil-link" not in def_item["local_skills"], def_item["local_skills"]
-            assert "sk-native-secret" not in json.dumps(def_item, ensure_ascii=False)
-            assert native_by_id["bridge:vrf-raw-local"]["in_place_adopt"] is True
-
-            # 4. Path traversal, unknown prefix, bad default slug, and already-managed conflict guards
+            # 4. Path traversal, unknown prefix, bad default slug, and missing target guards
             for bad_ref, exp_status in (
                 ("no-colon", 400),
+                ("catalog:../etc", 400),
                 ("bridge:../etc", 400),
                 ("hermes_profile:../../root", 400),
                 ("file:etc", 400),
                 ("hermes_default:not-default", 400),
-                ("bridge:incident-triage", 409),
                 ("hermes_profile:does-not-exist", 404),
+                ("catalog:does-not-exist", 404),
             ):
                 got_status = 0
                 try:
-                    st.resolve_native_profile_source(bad_ref)
+                    st.resolve_native_or_catalog_source(bad_ref)
                 except PlatformApiError as exc:
                     got_status = exc.status_code
                 assert got_status == exp_status, (bad_ref, got_status, exp_status)
 
-            # 5. Safe local skill copy ignores symlinks and never copies .env secrets
-            scope, nslug, resolved_dir = st.resolve_native_profile_source("hermes_default:default")
-            assert scope == "hermes_home_default" and nslug == "default" and resolved_dir == native_home.resolve()
-            dst_slug = "vrf-adopted-def"
+            # Valid catalog source resolves cleanly and exposes real package & directory
+            resolved_cat = st.resolve_native_or_catalog_source("catalog:incident-triage")
+            assert resolved_cat["source_scope"] == "catalog_distribution"
+            assert resolved_cat["slug"] == "incident-triage"
+            assert resolved_cat["package"] is not None and resolved_cat["dir"].is_dir()
+
+            # 5. Direct-reference binding & safe unbind preserves host ~/.hermes files; default deletion blocked
+            st.set_native_binding("default", native_home, "hermes_home_default")
+            assert st.is_direct_reference_profile("default") is True
+            assert st.profile_dir("default") == native_home.resolve()
+            st.remove_native_binding("default")
+            assert st.is_direct_reference_profile("default") is False
+            assert (native_home / "AGENTS.md").exists() and (native_home / "SOUL.md").exists()
+
+            dash = HermesDashboardClient()
+            default_del_status = 0
+            try:
+                await dash.delete_profile("default")
+            except PlatformApiError as exc:
+                default_del_status = exc.status_code
+            assert default_del_status == 400, default_del_status
+
+            # 6. Shared platform .env key inheritance preserves OPENAI_API_KEY (0600) while stripping forbidden service tokens
+            seed_env = st.profile_dir("incident-triage") / ".env"
+            seed_env.write_text(
+                "OPENAI_API_KEY=sk-platform-shared-999\nOPENAI_BASE_URL=http://127.0.0.1:18999/v1\nBRIDGE_SERVICE_TOKEN=leak-bad\nOPENVIKING_API_KEY=leak-ov\nHERMES_DASHBOARD_SESSION_TOKEN=leak-dash\n",
+                encoding="utf-8",
+            )
+            dst_slug = "vrf-inherited-env"
             st.profile_dir(dst_slug).mkdir(parents=True, exist_ok=True)
-            copied = st.copy_native_local_skills_safely(resolved_dir, dst_slug)
-            assert "triage-checklist" in copied and "custom-hunt" in copied and "evil-link" not in copied, copied
-            assert not (st.profile_dir(dst_slug) / "skills" / "native-evil-link.md").exists()
-            assert not (st.profile_dir(dst_slug) / ".env").exists()
+            st.inherit_platform_provider_env(dst_slug, source_dir=st.profile_dir("incident-triage"))
+            dst_env = st.profile_dir(dst_slug) / ".env"
+            assert dst_env.exists()
+            mode = os.stat(dst_env).st_mode & 0o777
+            assert mode == 0o600, oct(mode)
+            env_text = dst_env.read_text(encoding="utf-8")
+            assert "OPENAI_API_KEY=sk-platform-shared-999" in env_text, env_text
+            assert "BRIDGE_SERVICE_TOKEN" not in env_text and "OPENVIKING_API_KEY" not in env_text and "HERMES_DASHBOARD_SESSION_TOKEN" not in env_text
 
-    # 6. Verify frontend AgentsView.vue exposes 3 creation modes & profile creation sources wiring
+            # 7. 3-way per-module Distribution diff & selective manual sync (Option 3)
+            pa_pkg_v1 = load_catalog_distribution(tmp_catalog, "phishing-analyst")
+            assert pa_pkg_v1 is not None
+            pa_cfg = {
+                "name": "phishing-analyst",
+                "display_name": pa_pkg_v1["display_name"],
+                "description": pa_pkg_v1["description"],
+                "tier": "on_demand",
+                "enabled": True,
+                "task_concurrency_limit": 2,
+                "model": pa_pkg_v1["model"],
+                "provider_id": pa_pkg_v1["provider_id"],
+                "reasoning_effort": pa_pkg_v1["reasoning_effort"],
+                "enabled_toolsets": list(pa_pkg_v1["enabled_toolsets"]),
+                "shared_skills": list(pa_pkg_v1["shared_skills"]),
+                "profile_skills": list(pa_pkg_v1["skills"].keys()),
+                "bound_kb_ids": list(pa_pkg_v1["bound_kb_ids"]),
+                "agents_md": pa_pkg_v1["agents_md"],
+                "soul_md": pa_pkg_v1["soul_md"],
+                "mcp_servers": [
+                    {
+                        "id": "mcp-local-custom",
+                        "name": "Local Custom SIEM",
+                        "category": "SIEM",
+                        "transport": "http",
+                        "target": "https://siem.internal/mcp",
+                        "status": "connected",
+                        "origin": "local",
+                        "secret_configured": False,
+                        "secret_masked": "",
+                        "tools": ["query_siem"],
+                    }
+                ],
+                "lineage_mode": "managed",
+                "upstream_ref": "phishing-analyst",
+                "upstream_source_id": "catalog:phishing-analyst",
+                "synced_revisions": build_baseline_revisions(pa_pkg_v1),
+            }
+            st._write_profile_files(pa_cfg)
+            st.install_package_skills(pa_pkg_v1, "phishing-analyst")
+            st.commit_snapshot(
+                operator="vrf-test",
+                profile="phishing-analyst",
+                endpoint="test/init",
+                summary="initial install v1.0.0",
+            )
+
+            # Locally customize SOUL.md (simulate operator edit)
+            pa_dir = st.profile_dir("phishing-analyst")
+            local_soul_custom = pa_pkg_v1["soul_md"] + "\n## Local Override\nAlways tag P0 phishing escalations.\n"
+            (pa_dir / "SOUL.md").write_text(local_soul_custom, encoding="utf-8")
+
+            # Bump repo catalog package to v1.1.0: update AGENTS.md, SOUL.md, add upstream MCP & add a new skill
+            pa_cat_dir = tmp_catalog / "phishing-analyst"
+            dist_yaml = (pa_cat_dir / "distribution.yaml").read_text(encoding="utf-8").replace("version: 1.0.0", "version: 1.1.0")
+            (pa_cat_dir / "distribution.yaml").write_text(dist_yaml, encoding="utf-8")
+            (pa_cat_dir / "AGENTS.md").write_text(pa_pkg_v1["agents_md"] + "\n## Upstream v1.1.0 Rule\nVerify DMARC alignment.\n", encoding="utf-8")
+            (pa_cat_dir / "SOUL.md").write_text(pa_pkg_v1["soul_md"] + "\n## Upstream Soul Tone v1.1.0\n", encoding="utf-8")
+            (pa_cat_dir / "mcp.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "mcp-upstream-ti",
+                            "name": "Upstream TI Feed",
+                            "category": "ThreatIntel",
+                            "transport": "http",
+                            "target": "https://ti.example.com/mcp",
+                            "tools": ["lookup_ioc"],
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            new_skill_dir = pa_cat_dir / "skills" / "dmarc-forensics"
+            new_skill_dir.mkdir(parents=True, exist_ok=True)
+            (new_skill_dir / "SKILL.md").write_text("# DMARC Forensics\nInspect SPF/DKIM/DMARC headers.\n", encoding="utf-8")
+
+            cur_cfg = st.get_profile_config("phishing-analyst")
+            pa_pkg_v2 = st.resolve_upstream_package(cur_cfg)
+            assert pa_pkg_v2 is not None and pa_pkg_v2["version"] == "1.1.0", pa_pkg_v2
+
+            diff = compute_upstream_diff(cur_cfg, pa_dir, pa_pkg_v2)
+            assert diff["has_updates"] is True
+            assert diff["prompts"]["agents_md"]["status"] == "upstream_updated"
+            assert diff["prompts"]["soul_md"]["status"] == "conflict_both_modified"
+            assert any(m["id"] == "mcp-upstream-ti" and m["status"] == "add" for m in diff["tools_mcp"]["mcps"])
+            assert len(diff["tools_mcp"]["protected_local_mcps"]) == 1
+            assert any(s["skill_id"] == "dmarc-forensics" and s["status"] == "add" for s in diff["skills"]["items"])
+
+            # Selective sync: ONLY sync new skill + new upstream MCP; do NOT touch prompts (protect local SOUL.md)
+            sync_res = apply_upstream_sync(
+                st,
+                "phishing-analyst",
+                pa_pkg_v2,
+                sync_agents_md=False,
+                sync_soul_md=False,
+                sync_tools=False,
+                mcp_ids=["mcp-upstream-ti"],
+                skill_ids=["dmarc-forensics"],
+                operator="vrf-test",
+            )
+            assert sync_res["pre_snapshot_id"] and sync_res["post_snapshot_id"]
+            assert (pa_dir / "SOUL.md").read_text(encoding="utf-8") == local_soul_custom
+            assert (pa_dir / "skills" / "dmarc-forensics" / "SKILL.md").exists()
+            mcps_after = st.get_profile_config("phishing-analyst")["mcp_servers"]
+            mcp_ids_after = {m["id"] for m in mcps_after}
+            assert "mcp-local-custom" in mcp_ids_after and "mcp-upstream-ti" in mcp_ids_after, mcp_ids_after
+            # Prompts module should still report pending upstream updates while skills & mcp are synced
+            rem = sync_res["remaining_diff"]
+            assert rem["prompts"]["agents_md"]["has_change"] is True
+            assert rem["prompts"]["soul_md"]["has_change"] is True
+            assert not any(s["has_change"] for s in rem["skills"]["items"])
+            assert not any(m["has_change"] for m in rem["tools_mcp"]["mcps"])
+
+    # 8. Verify frontend AgentsView.vue & ProfileUpstreamSyncDrawer.vue contracts
     agents_vue = (root / "src" / "components" / "AgentsView.vue").read_text(encoding="utf-8")
+    drawer_vue = (root / "src" / "components" / "ProfileUpstreamSyncDrawer.vue").read_text(encoding="utf-8")
     for sym in (
-        "listProfileCreationSources",
-        "creationMode",
-        "applyPresetSource",
-        "applyNativeSource",
-        "内置预设 / 现有派生",
-        "纳管原生 Profile",
-        "从零新建",
-        "creation_mode",
-        "source_ref",
+        "listNativeProfiles",
+        "ProfileUpstreamSyncDrawer",
+        "adopt_native",
+        "derive",
+        "纳入原生 Profile",
+        "从原生 Profile 派生",
+        "解绑原生 Profile",
+        "仅从平台解绑",
+        "upstreamSyncTargetName",
     ):
-        assert sym in agents_vue, f"AgentsView.vue missing profile creation symbol: {sym}"
+        assert sym in agents_vue, f"AgentsView.vue missing redesigned native profile symbol: {sym}"
+    for sym in (
+        "getProfileUpstreamDiff",
+        "syncProfileUpstream",
+        "performProfileUpstreamAction",
+        "ignore_version",
+        "detach_lineage",
+        "AGENTS.md",
+        "SOUL.md",
+        "diffData.prompts",
+        "diffData.tools_mcp",
+        "diffData.skills",
+        "protected_local_mcps",
+        "skill_id",
+    ):
+        assert sym in drawer_vue, f"ProfileUpstreamSyncDrawer.vue missing sync drawer symbol: {sym}"
+    assert "diffData.modules" not in drawer_vue and "diffData.value.modules" not in drawer_vue, (
+        "ProfileUpstreamSyncDrawer.vue must read top-level prompts/tools_mcp/skills"
+    )
 
-    return "verified 6 built-in presets, native Hermes profile discovery, path/409/404 confinement, zero-secret/symlink-safe skill copy, & AgentsView 3-mode contract"
+    return "verified 6 on-disk Distribution profiles, direct-ref safe unbind, 0600 shared .env inheritance, 3-way selective module sync & local MCP/SOUL preservation, & frontend contracts"
 
 
 async def main(argv: Optional[List[str]] = None) -> int:
@@ -2141,7 +2328,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B18", "Swarm 幂等去重、派发锁跳过、父任务延续预填与 503/409/404 守卫", b18_swarm_dispatch_lock_idempotency_and_validation_guards),
         ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
         ("L4-B20", "Swarm 协作任务模板存储守卫与交互式 DAG 拓扑画布/四标签联动详情面板契约", b20_swarm_templates_and_dag_topology_inspector_contract),
-        ("L4-B21", "Profile 内置预设派生、原生目录发现与路径/零密钥/软链隔离边界", b21_profile_creation_sources_and_native_adoption_isolation),
+        ("L4-B21", "真实落盘 Distribution Profile 发现、直接引用安全解绑、3-way 分模块同步与密钥安全继承", b21_profile_distribution_native_sync_and_isolation),
     ]
 
     results: List[BoundaryResult] = []

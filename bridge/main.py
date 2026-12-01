@@ -34,8 +34,14 @@ from bridge.config import (
     cleanup_openviking_key_file,
     sync_openviking_key_file,
 )
+from bridge.hermes_dashboard_client import hermes_dashboard_client
 from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
+from bridge.profile_distribution import (
+    apply_upstream_sync,
+    build_baseline_revisions,
+    compute_upstream_diff,
+)
 from bridge.storage import storage, validate_slug
 from bridge.swarm_service import swarm_service
 
@@ -69,6 +75,7 @@ async def lifespan(_app: FastAPI):
     finally:
         await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
+        await hermes_dashboard_client.close()
         await openviking_client.close()
         cleanup_openviking_key_file()
 
@@ -206,8 +213,20 @@ class CreateProfileBody(BaseModel):
     enabled_toolsets: Optional[List[str]] = None
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
-    creation_mode: str = "blank"  # blank | preset | clone | adopt_native
+    creation_mode: str = "blank"  # adopt_native | derive | blank
     source_ref: Optional[str] = None
+
+
+class UpstreamSyncBody(BaseModel):
+    sync_agents_md: bool = False
+    sync_soul_md: bool = False
+    sync_tools: bool = False
+    mcp_ids: List[str] = []
+    skill_ids: List[str] = []
+
+
+class UpstreamActionBody(BaseModel):
+    action: str  # ignore_version | detach_lineage
 
 
 class UpdateProfileBody(BaseModel):
@@ -835,11 +854,11 @@ async def list_profiles(_caller: CallerContext = Depends(verify_bridge_caller)):
     }
 
 
-@app.get("/api/v1/profiles/sources")
-async def list_profile_sources(
+@app.get("/api/v1/profiles/native")
+async def list_native_profiles(
     _caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    return storage.list_profile_creation_sources()
+    return storage.list_native_profiles()
 
 
 @app.post("/api/v1/profiles")
@@ -849,85 +868,205 @@ async def create_profile(
 ):
     slug = validate_slug(body.name, "Profile")
     if any(c["name"] == slug for c in storage.list_profile_configs()):
-        raise_api_error(400, ErrorCode.BAD_REQUEST, f"Profile [{slug}] 已存在")
+        raise_api_error(409, ErrorCode.CONFLICT, f"Profile [{slug}] 已存在")
 
     mode = (body.creation_mode or "blank").strip().lower()
-    if mode not in ("blank", "preset", "clone", "adopt_native"):
-        raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的创建模式 [{body.creation_mode}]")
+    if mode not in ("adopt_native", "derive", "blank"):
+        raise_api_error(
+            400,
+            ErrorCode.BAD_REQUEST,
+            f"不支持的创建模式 [{body.creation_mode}]，仅支持 adopt_native / derive / blank",
+        )
 
     source_ref = (body.source_ref or "").strip() or None
-    adopted_scope: Optional[str] = None
-    adopted_dir: Optional[Path] = None
-    imported_native_skills: List[str] = []
+    src_info: Optional[Dict[str, Any]] = None
+    derive_channel: Optional[str] = None
+    direct_reference = False
+    installed_skills: List[str] = []
+
+    lineage_mode = "standalone"
+    upstream_ref: Optional[str] = None
+    upstream_source_id: Optional[str] = None
+    derived_from: Optional[str] = None
+    synced_revisions: Dict[str, Any] = {}
+    initial_mcps: List[Dict[str, Any]] = []
 
     if mode == "adopt_native":
         if not source_ref:
-            raise_api_error(400, ErrorCode.BAD_REQUEST, "纳管原生 Profile 时必须指定 source_ref")
-        adopted_scope, native_slug, adopted_dir = storage.resolve_native_profile_source(source_ref)
-        if adopted_scope == "bridge_profiles_dir" and slug != native_slug:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "纳入原生 Profile 时必须指定 source_ref")
+        src_info = storage.resolve_native_or_catalog_source(source_ref)
+        if src_info["source_scope"] == "platform_profiles":
+            raise_api_error(409, ErrorCode.CONFLICT, f"Profile [{src_info['slug']}] 已被平台纳管")
+        if slug != src_info["slug"]:
             raise_api_error(
                 400,
                 ErrorCode.BAD_REQUEST,
-                f"原地纳管本地 Profile 时标识须保持为 [{native_slug}]",
+                f"纳入原生 Profile 时名称即唯一标识，必须保持为 [{src_info['slug']}]",
             )
-    elif mode == "clone" and source_ref:
-        # Validate source profile exists (never copy .env, MCP secrets, or memories)
-        src_slug = source_ref.split(":", 1)[1] if source_ref.startswith("clone:") else source_ref
-        storage.get_profile_config(src_slug)
-    elif mode == "preset" and source_ref:
-        valid_presets = {p["preset_id"] for p in storage.builtin_profile_presets()}
-        if source_ref not in valid_presets:
-            raise_api_error(404, ErrorCode.NOT_FOUND, f"内置预设 [{source_ref}] 不存在")
+        pkg = src_info["package"]
+        if src_info["direct_reference_on_adopt"]:
+            if src_info["source_scope"] in ("hermes_home_default", "hermes_home_profiles"):
+                storage.set_native_binding(
+                    slug, src_info["dir"], src_info["source_scope"], direct_reference=True
+                )
+                direct_reference = True
+            lineage_mode = "standalone"
+        else:
+            # Repo Distribution Catalog Profile: install into runtime profiles_dir keeping catalog read-only
+            lineage_mode = "managed"
+            upstream_ref = src_info["slug"]
+            upstream_source_id = src_info["source_id"]
+            synced_revisions = build_baseline_revisions(pkg)
+            initial_mcps = copy.deepcopy(pkg.get("mcp_servers") or [])
+
+    elif mode == "derive":
+        if not source_ref:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "从原生 Profile 派生时必须指定 source_ref")
+        src_info = storage.resolve_native_or_catalog_source(source_ref)
+        pkg = src_info["package"]
+        lineage_mode = "derived"
+        derived_from = src_info["slug"]
+        upstream_ref = src_info["slug"]
+        upstream_source_id = src_info["source_id"]
+        synced_revisions = build_baseline_revisions(pkg)
+        initial_mcps = copy.deepcopy(pkg.get("mcp_servers") or [])
+
+        if src_info["source_scope"] in ("hermes_home_default", "hermes_home_profiles"):
+            dash_res = await hermes_dashboard_client.create_or_clone_profile(
+                name=slug,
+                clone_from=src_info["slug"],
+                description=body.description or "",
+                soul=body.soul_md or "",
+            )
+            derive_channel = str(dash_res.get("channel") or "hermes_dashboard_api")
+            cloned_path = Path(dash_res["path"])
+            storage.set_native_binding(
+                slug, cloned_path, "hermes_home_profiles", direct_reference=True
+            )
+            direct_reference = True
+        else:
+            derive_channel = "distribution_derive"
+
+    src_pkg = src_info["package"] if src_info is not None else None
+    provided = body.model_fields_set
 
     default_tools = (
         [t["id"] for t in storage.list_toolsets_metadata() if t["is_default"]]
         if body.use_default_tools
         else []
     )
-    new_cfg = {
+    resolved_display_name = (
+        body.display_name
+        if ("display_name" in provided and body.display_name)
+        else ((src_pkg.get("display_name") if src_pkg else None) or slug)
+    )
+    resolved_description = (
+        body.description
+        if ("description" in provided and body.description)
+        else ((src_pkg.get("description") if src_pkg else None) or "安全运营专职智能体")
+    )
+    resolved_model = (
+        body.model
+        if "model" in provided
+        else ((src_pkg.get("model") if src_pkg else None) or body.model)
+    )
+    resolved_provider = (
+        body.provider_id
+        if "provider_id" in provided
+        else ((src_pkg.get("provider_id") if src_pkg else None) or body.provider_id)
+    )
+    resolved_reasoning = (
+        body.reasoning_effort
+        if "reasoning_effort" in provided
+        else ((src_pkg.get("reasoning_effort") if src_pkg else None) or body.reasoning_effort)
+    )
+    resolved_agents_md = (
+        body.agents_md
+        if ("agents_md" in provided and body.agents_md)
+        else (
+            (src_pkg.get("agents_md") if src_pkg else None)
+            or f"# {resolved_display_name} (AGENTS.md)\n\n- 严格遵循最小权限只读原则。\n"
+        )
+    )
+    resolved_soul_md = (
+        body.soul_md
+        if ("soul_md" in provided and body.soul_md)
+        else (
+            (src_pkg.get("soul_md") if src_pkg else None)
+            or "# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体。\n"
+        )
+    )
+    resolved_toolsets = (
+        list(body.enabled_toolsets)
+        if ("enabled_toolsets" in provided and body.enabled_toolsets is not None)
+        else (
+            list(src_pkg.get("enabled_toolsets") or default_tools)
+            if src_pkg is not None
+            else default_tools
+        )
+    )
+    resolved_shared_skills = (
+        list(body.shared_skills)
+        if "shared_skills" in provided
+        else (list(src_pkg.get("shared_skills") or []) if src_pkg is not None else [])
+    )
+    resolved_bound_kbs = (
+        list(body.bound_kb_ids)
+        if "bound_kb_ids" in provided
+        else (list(src_pkg.get("bound_kb_ids") or []) if src_pkg is not None else [])
+    )
+
+    new_cfg: Dict[str, Any] = {
         "name": slug,
-        "display_name": body.display_name or slug,
-        "description": body.description or "安全运营专职智能体",
+        "display_name": resolved_display_name,
+        "description": resolved_description,
         "enabled": True,
         "tier": body.tier if body.tier in ("resident", "on_demand") else "on_demand",
         "task_concurrency_limit": max(1, body.task_concurrency_limit),
-        "model": body.model,
-        "provider_id": body.provider_id,
-        "reasoning_effort": body.reasoning_effort,
-        "agents_md": body.agents_md
-        or f"# {body.display_name or slug} (AGENTS.md)\n\n- 严格遵循最小权限只读原则。\n",
-        "soul_md": body.soul_md or "# 角色定位 (SOUL.md)\n\n你是安全运营平台专职智能体。\n",
-        "enabled_toolsets": list(body.enabled_toolsets) if body.enabled_toolsets is not None else default_tools,
-        "shared_skills": list(body.shared_skills),
+        "model": resolved_model,
+        "provider_id": resolved_provider,
+        "reasoning_effort": resolved_reasoning,
+        "agents_md": resolved_agents_md,
+        "soul_md": resolved_soul_md,
+        "enabled_toolsets": resolved_toolsets,
+        "shared_skills": resolved_shared_skills,
         "synced_shared_skills": [],
         "last_skill_sync_at": None,
         "profile_skills": ["hermes-core-structured-output"],
-        "bound_kb_ids": list(body.bound_kb_ids),
-        # Strictly isolate secrets & MCP credentials: never copy MCP secrets or .env from source
-        "mcp_servers": [],
+        "bound_kb_ids": resolved_bound_kbs,
+        "mcp_servers": initial_mcps,
+        "lineage_mode": lineage_mode,
+        "upstream_ref": upstream_ref,
+        "upstream_source_id": upstream_source_id,
+        "derived_from": derived_from,
+        "synced_revisions": synced_revisions,
+        "ignored_upstream_version": None,
     }
     storage._write_profile_files(new_cfg)
 
-    if mode == "adopt_native" and adopted_dir is not None and adopted_scope != "bridge_profiles_dir":
-        imported_native_skills = storage.copy_native_local_skills_safely(adopted_dir, slug)
-        if imported_native_skills:
+    # Install distribution/mother skills for catalog adoption & derivation
+    if src_info is not None and not (mode == "adopt_native" and src_info["direct_reference_on_adopt"]):
+        installed_skills = storage.install_package_skills(src_info["package"], slug)
+        if installed_skills:
             cfg_now = storage.get_profile_config(slug)
-            merged_profile_skills = list(
-                dict.fromkeys([*(cfg_now.get("profile_skills") or []), *imported_native_skills])
+            cfg_now["profile_skills"] = list(
+                dict.fromkeys([*(cfg_now.get("profile_skills") or []), *installed_skills])
             )
-            cfg_now["profile_skills"] = merged_profile_skills
             storage._write_profile_files(cfg_now)
+
+    # Preserve shared platform model provider key (0600, stripping service root credentials)
+    storage.inherit_platform_provider_env(
+        slug, source_dir=src_info["dir"] if src_info is not None else None
+    )
 
     storage.mirror_shared_skills_to_profile(slug)
 
-    if mode == "preset" and source_ref:
-        summary = f"基于内置预设 [{source_ref}] 创建 Profile [{slug}]（{new_cfg['display_name']}）"
-    elif mode == "clone" and source_ref:
-        summary = f"克隆已有 Profile [{source_ref}] 创建 [{slug}]（{new_cfg['display_name']}）"
-    elif mode == "adopt_native" and source_ref:
-        summary = f"纳管原生 Profile [{source_ref}] 为 [{slug}]（{new_cfg['display_name']}）"
+    if mode == "adopt_native" and source_ref:
+        summary = f"纳入原生 Profile [{source_ref}] 为 [{slug}]（{new_cfg['display_name']}）"
+    elif mode == "derive" and source_ref:
+        summary = f"从原生 Profile [{source_ref}] 派生新智能体 [{slug}]（{new_cfg['display_name']}）"
     else:
-        summary = f"新建 Profile [{slug}]（{new_cfg['display_name']}）"
+        summary = f"空白新建 Profile [{slug}]（{new_cfg['display_name']}）"
 
     high_risk_ids = {
         t["id"] for t in storage.list_toolsets_metadata() if t.get("risk_level") == "high"
@@ -947,8 +1086,114 @@ async def create_profile(
         "profile": process_pool.hydrate_profile(storage.get_profile_config(slug)),
         "creation_mode": mode,
         "source_ref": source_ref,
-        "imported_native_skills": imported_native_skills,
+        "derive_channel": derive_channel,
+        "direct_reference": direct_reference,
+        "installed_skills": installed_skills,
     }
+
+
+@app.get("/api/v1/profiles/{name}/upstream-diff")
+async def get_profile_upstream_diff(
+    name: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cfg = storage.get_profile_config(name)
+    upstream_pkg = storage.resolve_upstream_package(cfg)
+    if not upstream_pkg or cfg.get("lineage_mode") not in ("managed", "derived"):
+        raise_api_error(
+            404,
+            ErrorCode.NOT_FOUND,
+            f"Profile [{cfg['name']}] 当前无关联上游母本或已断开血缘",
+        )
+    diff = compute_upstream_diff(cfg, storage.profile_dir(cfg["name"]), upstream_pkg)
+    return {"diff": diff}
+
+
+@app.post("/api/v1/profiles/{name}/upstream-sync")
+async def sync_profile_upstream(
+    name: str,
+    body: UpstreamSyncBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cfg = storage.get_profile_config(name)
+    upstream_pkg = storage.resolve_upstream_package(cfg)
+    if not upstream_pkg or cfg.get("lineage_mode") not in ("managed", "derived"):
+        raise_api_error(
+            404,
+            ErrorCode.NOT_FOUND,
+            f"Profile [{cfg['name']}] 当前无关联上游母本或已断开血缘",
+        )
+    if not (
+        body.sync_agents_md
+        or body.sync_soul_md
+        or body.sync_tools
+        or body.mcp_ids
+        or body.skill_ids
+    ):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "请至少勾选一项要同步的上游模块")
+
+    sync_res = apply_upstream_sync(
+        storage,
+        cfg["name"],
+        upstream_pkg,
+        sync_agents_md=body.sync_agents_md,
+        sync_soul_md=body.sync_soul_md,
+        sync_tools=body.sync_tools,
+        mcp_ids=body.mcp_ids,
+        skill_ids=body.skill_ids,
+        operator=caller.user_id,
+    )
+    process_pool.mark_pending_recycle(cfg["name"])
+    return {
+        "profile": process_pool.hydrate_profile(storage.get_profile_config(cfg["name"])),
+        "sync": sync_res,
+    }
+
+
+@app.post("/api/v1/profiles/{name}/upstream-action")
+async def perform_profile_upstream_action(
+    name: str,
+    body: UpstreamActionBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cfg = storage.get_profile_config(name)
+    action = (body.action or "").strip().lower()
+    if action == "ignore_version":
+        upstream_pkg = storage.resolve_upstream_package(cfg)
+        if not upstream_pkg:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{cfg['name']}] 无关联上游母本")
+        ver = str(upstream_pkg.get("version") or "")
+        cfg["ignored_upstream_version"] = ver
+        storage._write_profile_files(cfg)
+        storage.commit_snapshot(
+            operator=caller.user_id,
+            profile=cfg["name"],
+            endpoint=f"POST /api/v1/profiles/{cfg['name']}/upstream-action",
+            summary=f"忽略 Profile [{cfg['name']}] 当前上游版本 [{ver}] 更新提醒",
+        )
+        return {
+            "profile": process_pool.hydrate_profile(storage.get_profile_config(cfg["name"])),
+            "action": action,
+            "ignored_version": ver,
+        }
+    if action == "detach_lineage":
+        prev_ref = cfg.get("upstream_ref") or cfg.get("derived_from") or "-"
+        cfg["lineage_mode"] = "standalone"
+        cfg["upstream_ref"] = None
+        cfg["upstream_source_id"] = None
+        cfg["ignored_upstream_version"] = None
+        storage._write_profile_files(cfg)
+        storage.commit_snapshot(
+            operator=caller.user_id,
+            profile=cfg["name"],
+            endpoint=f"POST /api/v1/profiles/{cfg['name']}/upstream-action",
+            summary=f"Profile [{cfg['name']}] 已断开与上游母本 [{prev_ref}] 的血缘关联",
+        )
+        return {
+            "profile": process_pool.hydrate_profile(storage.get_profile_config(cfg["name"])),
+            "action": action,
+        }
+    raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的上游操作 [{body.action}]")
 
 
 @app.get("/api/v1/profiles/{name}")
@@ -1016,21 +1261,51 @@ async def update_prompts(
 
 @app.delete("/api/v1/profiles/{name}")
 async def delete_profile(
-    name: str, caller: CallerContext = Depends(verify_bridge_caller)
+    name: str,
+    delete_files: bool = Query(default=False),
+    caller: CallerContext = Depends(verify_bridge_caller),
 ):
     cfg = storage.get_profile_config(name)
-    await process_pool.stop_profile(cfg["name"])
+    slug = cfg["name"]
+    direct_ref = storage.is_direct_reference_profile(slug)
+    await process_pool.stop_profile(slug)
+
     import shutil
 
-    shutil.rmtree(storage.profile_dir(cfg["name"]), ignore_errors=True)
+    if direct_ref:
+        if delete_files:
+            if slug == "default":
+                raise_api_error(
+                    400,
+                    ErrorCode.BAD_REQUEST,
+                    "安全保护：禁止删除 Hermes 默认原生目录 (~/.hermes)，仅支持从平台解绑",
+                )
+            storage.remove_native_binding(slug)
+            await hermes_dashboard_client.delete_profile(slug)
+            shutil.rmtree(storage.profiles_dir / slug, ignore_errors=True)
+            action = "deleted"
+            summary = f"删除原生引用 Profile [{slug}] 及其底层目录"
+        else:
+            pdir = storage.profile_dir(slug)
+            meta_file = pdir / "profile_meta.json"
+            if meta_file.exists():
+                meta_file.unlink(missing_ok=True)
+            storage.remove_native_binding(slug)
+            action = "unbound"
+            summary = f"从平台解绑原生 Profile [{slug}]（原生目录文件已完整保留）"
+    else:
+        shutil.rmtree(storage.profile_dir(slug), ignore_errors=True)
+        action = "deleted"
+        summary = f"删除 Profile [{slug}]"
+
     storage.commit_snapshot(
         operator=caller.user_id,
-        profile=cfg["name"],
-        endpoint=f"DELETE /api/v1/profiles/{cfg['name']}",
-        summary=f"删除 Profile [{cfg['name']}]",
-        high_risk=True,
+        profile=slug,
+        endpoint=f"DELETE /api/v1/profiles/{slug}",
+        summary=summary,
+        high_risk=action == "deleted",
     )
-    return {"ok": True}
+    return {"ok": True, "action": action, "direct_reference": direct_ref}
 
 
 @app.post("/api/v1/profiles/{name}/restart")

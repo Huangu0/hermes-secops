@@ -1,0 +1,26 @@
+name: phishing-analyst
+version: 1.0.0
+category: 事件研判
+display_name: 钓鱼邮件与社工研判专员
+description: 专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。
+hermes_requires: ">=0.23.1"
+tier: on_demand
+task_concurrency_limit: 4
+model: qwen3-72b-secops
+provider_id: prov-internal-gateway
+reasoning_effort: High
+enabled_toolsets:
+  - openviking_search
+  - web_search
+  - read_file
+shared_skills:
+  - ioc-enrichment-matrix
+bound_kb_ids:
+  - kb-soc-runbooks
+distribution_owned:
+  - SOUL.md
+  - AGENTS.md
+  - config.yaml
+  - mcp.json
+  - skills
+  - distribution.yaml

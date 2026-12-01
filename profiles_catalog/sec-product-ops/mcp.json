@@ -1,0 +1,14 @@
+[
+  {
+    "id": "mcp-waf-policy-readonly",
+    "name": "waf-policy-readonly-mcp",
+    "category": "WAF",
+    "transport": "http",
+    "target": "http://127.0.0.1:19102/mcp",
+    "status": "connected",
+    "origin": "upstream",
+    "secret_configured": false,
+    "secret_masked": "",
+    "tools": ["inspect_waf_rule", "query_block_samples"]
+  }
+]

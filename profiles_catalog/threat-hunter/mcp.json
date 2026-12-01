@@ -1,0 +1,14 @@
+[
+  {
+    "id": "mcp-edr-hunt-readonly",
+    "name": "edr-hunt-readonly-mcp",
+    "category": "EDR",
+    "transport": "http",
+    "target": "http://127.0.0.1:19105/mcp",
+    "status": "connected",
+    "origin": "upstream",
+    "secret_configured": false,
+    "secret_masked": "",
+    "tools": ["query_process_tree", "search_lateral_logins"]
+  }
+]

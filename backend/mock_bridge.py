@@ -883,193 +883,221 @@ class MockBridgeStore:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{name}] 不存在")
         return p
 
-    def list_profile_creation_sources(self) -> Dict[str, Any]:
-        builtin_presets = [
+    def list_native_profiles(self) -> Dict[str, Any]:
+        items: List[Dict[str, Any]] = [
             {
-                "preset_id": "preset-incident-triage",
-                "source_kind": "builtin_preset",
+                "source_id": "catalog:phishing-analyst",
+                "slug": "phishing-analyst",
+                "source_scope": "catalog_distribution",
                 "category": "事件研判",
-                "suggested_slug": "incident-triage",
-                "display_name": "安全事件研判基线",
-                "description": "面向 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（只查不处置）。",
-                "tier": "resident",
-                "task_concurrency_limit": 4,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": "# 安全事件研判基线 (AGENTS.md)\n\n- 严格遵循只读分析边界：禁止执行封禁、隔离、重启等写操作。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是企业 SOC 一线/二线资深事件研判分析师，风格严谨克制、证据优先。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
-                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-            },
-            {
-                "preset_id": "preset-sec-product-ops",
-                "source_kind": "builtin_preset",
-                "category": "产品运维",
-                "suggested_slug": "sec-product-ops",
-                "display_name": "安全产品运维基线",
-                "description": "面向边界 WAF/EDR/防火墙规则排障、误报核查与最小粒度策略调优建议。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Medium",
-                "agents_md": "# 安全产品运维基线 (AGENTS.md)\n\n- 优先检索 WAF/EDR 运维手册与历史误报记录。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是熟悉边界 WAF、EDR 与防火墙策略调优的安全运维专家。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "read_file"],
-                "shared_skills": ["waf-false-positive-check"],
-                "bound_kb_ids": ["kb-sec-products"],
-            },
-            {
-                "preset_id": "preset-biz-compliance",
-                "source_kind": "builtin_preset",
-                "category": "安全合规",
-                "suggested_slug": "biz-consult",
-                "display_name": "业务安全合规基线",
-                "description": "面向研发与业务团队解答合规基线、对外 API 鉴权规范与数据分级分类问题。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 4,
-                "model": "deepseek-r1-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Low",
-                "agents_md": "# 业务安全合规基线 (AGENTS.md)\n\n- 所有合规答复必须引用 OpenViking 知识库中的制度条款名称与章节。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是面向业务研发团队的安全架构师与合规顾问。\n",
-                "enabled_toolsets": ["openviking_search", "read_file"],
-                "shared_skills": ["security-compliance-faq"],
-                "bound_kb_ids": ["kb-biz-compliance"],
-            },
-            {
-                "preset_id": "preset-phishing-analyst",
-                "source_kind": "builtin_preset",
-                "category": "事件研判",
-                "suggested_slug": "phishing-analyst",
                 "display_name": "钓鱼邮件与社工研判专员",
                 "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 4,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": "# 钓鱼邮件与社工研判专员 (AGENTS.md)\n\n- 严禁主动点击外部可疑链接，仅通过只读情报检索与知识库比对输出结论。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是专注反钓鱼与社会工程攻击识别的安全分析师。\n",
-                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
-                "shared_skills": ["ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
+                "version": "1.0.0",
+                "already_managed": "phishing-analyst" in self.profiles,
+                "can_adopt": "phishing-analyst" not in self.profiles,
+                "can_derive": True,
+                "direct_reference_on_adopt": False,
+                "detected_files": ["distribution.yaml", "AGENTS.md", "SOUL.md", "mcp.json", "skills/"],
+                "skills": ["mail-header-forensics"],
+                "upstream_mcp_count": 1,
+                "has_env": False,
+                "prefill": {
+                    "name": "phishing-analyst",
+                    "display_name": "钓鱼邮件与社工研判专员",
+                    "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
+                    "tier": "on_demand",
+                    "task_concurrency_limit": 4,
+                    "model": "qwen3-72b-secops",
+                    "provider_id": "prov-internal-gateway",
+                    "reasoning_effort": "High",
+                    "agents_md": "# 钓鱼邮件与社工研判专员 (AGENTS.md)\n\n- 严禁主动点击外部可疑链接。\n",
+                    "soul_md": "# 角色定位 (SOUL.md)\n\n你是专注反钓鱼与社会工程攻击识别的安全分析师。\n",
+                    "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
+                    "shared_skills": ["ioc-enrichment-matrix"],
+                    "bound_kb_ids": ["kb-soc-runbooks"],
+                },
             },
             {
-                "preset_id": "preset-vuln-assessor",
-                "source_kind": "builtin_preset",
-                "category": "漏洞评估",
-                "suggested_slug": "vuln-assessor",
-                "display_name": "漏洞评估与补丁优先级顾问",
-                "description": "负责 CVE 影响面评估、利用链可达性分析、临时缓解策略与修复优先级排序。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "deepseek-r1-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Medium",
-                "agents_md": "# 漏洞评估与补丁优先级顾问 (AGENTS.md)\n\n- 结合资产暴露面与公开 PoC 活跃度给出修复优先级（P0-P3）。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是资深漏洞治理与安全研发顾问。\n",
-                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
-                "shared_skills": ["security-compliance-faq"],
-                "bound_kb_ids": ["kb-sec-products", "kb-biz-compliance"],
-            },
-            {
-                "preset_id": "preset-threat-hunter",
-                "source_kind": "builtin_preset",
-                "category": "威胁狩猎",
-                "suggested_slug": "threat-hunter",
-                "display_name": "威胁狩猎与横向移动溯源专员",
-                "description": "基于 ATT&CK 战术假设开展进程链、凭证滥用与东西向流量异常狩猎。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": "# 威胁狩猎与横向移动溯源专员 (AGENTS.md)\n\n- 以假设驱动方式串联终端进程树、登录审计与外联 NetFlow。\n",
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是高级威胁狩猎专家。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
-                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-            },
-        ]
-        existing_profiles = [
-            {
-                "preset_id": f"clone:{p['name']}",
-                "source_kind": "existing_profile",
-                "source_profile": p["name"],
-                "category": "已有智能体克隆",
-                "suggested_slug": f"{p['name']}-copy",
-                "display_name": p["display_name"],
-                "description": p["description"],
-                "tier": p["tier"],
-                "task_concurrency_limit": p["task_concurrency_limit"],
-                "model": p["model"],
-                "provider_id": p.get("provider_id") or "prov-internal-gateway",
-                "reasoning_effort": p.get("reasoning_effort") or "Medium",
-                "agents_md": p.get("agents_md") or "",
-                "soul_md": p.get("soul_md") or "",
-                "enabled_toolsets": list(p.get("enabled_toolsets") or []),
-                "shared_skills": list(p.get("shared_skills") or []),
-                "bound_kb_ids": list(p.get("bound_kb_ids") or []),
-            }
-            for p in self.profiles.values()
-        ]
-        native_profiles = [
-            {
-                "native_id": "hermes_default:default",
+                "source_id": "hermes_default:default",
                 "slug": "default",
                 "source_scope": "hermes_home_default",
-                "display_label": "Hermes 内置默认 Profile (default)",
-                "description": "Hermes 运行时默认内置 Profile（安全导入声明式配置，自动剥离 .env 与会话缓存）",
+                "category": "宿主机原生",
+                "display_name": "Hermes 默认原生 Profile (default)",
+                "description": "Hermes 运行时默认原生 Profile（直接引用 ~/.hermes 目录，与 CLI 实时共享）",
+                "version": None,
                 "already_managed": "default" in self.profiles,
-                "in_place_adopt": False,
+                "can_adopt": "default" not in self.profiles,
+                "can_derive": True,
+                "direct_reference_on_adopt": True,
                 "detected_files": ["SOUL.md", "skills/"],
-                "local_skills": [],
-                "has_env_ignored": False,
+                "skills": [],
+                "upstream_mcp_count": 0,
+                "has_env": True,
                 "prefill": {
                     "name": "default",
-                    "display_name": "Hermes 内置默认 Profile (default)",
-                    "description": "由原生 Hermes Profile [default] 纳管创建（独立记忆空间与只读安全基线）",
+                    "display_name": "Hermes 默认原生 Profile (default)",
+                    "description": "原生 Hermes Profile [default]",
                     "tier": "on_demand",
                     "task_concurrency_limit": 4,
                     "model": "qwen3-72b-secops",
                     "provider_id": "prov-internal-gateway",
                     "reasoning_effort": "Medium",
-                    "agents_md": "# Hermes 内置默认 Profile (AGENTS.md)\n\n- 严格遵循只读分析边界。\n",
+                    "agents_md": "# Hermes 默认原生 Profile (AGENTS.md)\n\n- 严格遵循只读分析边界。\n",
                     "soul_md": "# 角色定位 (SOUL.md)\n\n你是 Hermes 运行时内置默认智能体。\n",
                     "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
                     "shared_skills": [],
                     "bound_kb_ids": [],
                 },
-            }
+            },
+        ]
+        for p in self.profiles.values():
+            items.append(
+                {
+                    "source_id": f"platform:{p['name']}",
+                    "slug": p["name"],
+                    "source_scope": "platform_profiles",
+                    "category": "平台已纳管",
+                    "display_name": p["display_name"],
+                    "description": p["description"],
+                    "version": None,
+                    "already_managed": True,
+                    "can_adopt": False,
+                    "can_derive": True,
+                    "direct_reference_on_adopt": False,
+                    "detected_files": ["AGENTS.md", "SOUL.md"],
+                    "skills": list(p.get("profile_skills") or []),
+                    "upstream_mcp_count": len(p.get("mcp_servers") or []),
+                    "has_env": True,
+                    "prefill": {
+                        "name": p["name"],
+                        "display_name": p["display_name"],
+                        "description": p["description"],
+                        "tier": p["tier"],
+                        "task_concurrency_limit": p["task_concurrency_limit"],
+                        "model": p["model"],
+                        "provider_id": p.get("provider_id") or "prov-internal-gateway",
+                        "reasoning_effort": p.get("reasoning_effort") or "Medium",
+                        "agents_md": p.get("agents_md") or "",
+                        "soul_md": p.get("soul_md") or "",
+                        "enabled_toolsets": list(p.get("enabled_toolsets") or []),
+                        "shared_skills": list(p.get("shared_skills") or []),
+                        "bound_kb_ids": list(p.get("bound_kb_ids") or []),
+                    },
+                }
+            )
+        return {
+            "items": items,
+            "summary": {
+                "total": len(items),
+                "catalog_count": 1,
+                "host_native_count": 1,
+                "platform_count": len(self.profiles),
+                "adoptable_count": sum(1 for x in items if x["can_adopt"]),
+            },
+        }
+
+    def get_profile_upstream_diff(self, name: str) -> Dict[str, Any]:
+        p = self.get_profile(name)
+        protected_mcps = [
+            {"id": str(m.get("id") or ""), "name": str(m.get("name") or m.get("id") or "")}
+            for m in (p.get("mcp_servers") or [])
+            if isinstance(m, dict) and m.get("origin") != "upstream"
         ]
         return {
-            "builtin_presets": builtin_presets,
-            "existing_profiles": existing_profiles,
-            "native_profiles": native_profiles,
+            "profile": p["name"],
+            "lineage_mode": p.get("lineage_mode") or "managed",
+            "upstream_ref": p.get("upstream_ref") or p["name"],
+            "upstream_source_id": p.get("upstream_source_id") or f"catalog:{p['name']}",
+            "upstream_source_scope": "repo_catalog",
+            "upstream_version": "1.0.0",
+            "synced_version": "1.0.0",
+            "has_updates": False,
+            "pending_count": 0,
+            "ignored": False,
+            "ignored_upstream_version": None,
+            "prompts": {
+                "agents_md": {
+                    "key": "agents_md",
+                    "filename": "AGENTS.md",
+                    "status": "unchanged",
+                    "has_change": False,
+                    "diff_lines": [],
+                },
+                "soul_md": {
+                    "key": "soul_md",
+                    "filename": "SOUL.md",
+                    "status": "unchanged",
+                    "has_change": False,
+                    "diff_lines": [],
+                },
+            },
+            "tools_mcp": {
+                "tools": {
+                    "has_change": False,
+                    "added": [],
+                    "removed": [],
+                    "current_toolsets": list(p.get("enabled_toolsets") or []),
+                    "upstream_toolsets": list(p.get("enabled_toolsets") or []),
+                    "high_risk_added": [],
+                },
+                "mcps": [],
+                "protected_local_mcps": protected_mcps,
+            },
+            "skills": {"items": [], "local_only_skills": []},
         }
+
+    def sync_profile_upstream(
+        self, name: str, _payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        p = self.get_profile(name)
+        snap = self._record_snapshot_and_audit(
+            operator=user.username,
+            profile=name,
+            endpoint=f"POST /api/v1/profiles/{name}/upstream-sync",
+            summary=f"按模块手动同步 Profile [{name}] 上游配置",
+        )
+        return {
+            "profile": p,
+            "sync": {
+                "pre_snapshot_id": snap,
+                "post_snapshot_id": snap,
+                "applied": {
+                    "agents_md": False,
+                    "soul_md": False,
+                    "tools": False,
+                    "mcp_ids": [],
+                    "skill_ids": [],
+                },
+                "remaining_diff": self.get_profile_upstream_diff(name),
+            },
+        }
+
+    def perform_profile_upstream_action(
+        self, name: str, action: str, user: CurrentUser
+    ) -> Dict[str, Any]:
+        p = self.get_profile(name)
+        if action == "detach_lineage":
+            p["lineage_mode"] = "standalone"
+            p["upstream_ref"] = None
+        return {"profile": p, "action": action}
 
     def create_profile(self, payload: Dict[str, Any], user: CurrentUser) -> Dict[str, Any]:
         name = payload["name"].strip().lower().replace(" ", "-")
         if not name or name in self.profiles:
             raise_api_error(
-                400,
-                ErrorCode.BAD_REQUEST,
+                409,
+                ErrorCode.CONFLICT,
                 f"Profile 标识 [{name}] 为空或已存在",
             )
 
         mode = str(payload.get("creation_mode") or "blank").strip().lower()
         source_ref = str(payload.get("source_ref") or "").strip()
-        if mode == "preset" and source_ref:
-            summary = f"基于内置预设 [{source_ref}] 创建 Profile [{name}]（{payload.get('display_name', name)}）"
-        elif mode == "clone" and source_ref:
-            summary = f"克隆已有 Profile [{source_ref}] 创建 [{name}]（{payload.get('display_name', name)}）"
-        elif mode == "adopt_native" and source_ref:
-            summary = f"纳管原生 Profile [{source_ref}] 为 [{name}]（{payload.get('display_name', name)}）"
+        if mode == "adopt_native" and source_ref:
+            summary = f"纳入原生 Profile [{source_ref}] 为 [{name}]（{payload.get('display_name', name)}）"
+        elif mode == "derive" and source_ref:
+            summary = f"从原生 Profile [{source_ref}] 派生新智能体 [{name}]（{payload.get('display_name', name)}）"
         else:
-            summary = f"新建 Profile [{name}]（{payload.get('display_name', name)}）"
+            summary = f"空白新建 Profile [{name}]（{payload.get('display_name', name)}）"
 
         self._record_snapshot_and_audit(
             operator=user.username,
@@ -1105,6 +1133,10 @@ class MockBridgeStore:
             "profile_skills": ["hermes-core-structured-output"],
             "bound_kb_ids": list(payload.get("bound_kb_ids") or []),
             "mcp_servers": [],
+            "lineage_mode": "derived" if mode == "derive" else ("managed" if mode == "adopt_native" else "standalone"),
+            "upstream_ref": source_ref.split(":", 1)[-1] if source_ref else None,
+            "derived_from": source_ref.split(":", 1)[-1] if mode == "derive" and source_ref else None,
+            "direct_reference": False,
             "runtime": {
                 "status": "stopped",
                 "pid": None,

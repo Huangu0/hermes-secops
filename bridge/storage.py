@@ -25,6 +25,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from backend.errors import ErrorCode, raise_api_error
 from bridge.config import bridge_settings
+from bridge.profile_distribution import (
+    build_baseline_revisions,
+    build_upstream_package_from_dir,
+    compute_upstream_diff,
+    list_catalog_distributions,
+    load_catalog_distribution,
+)
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
@@ -94,7 +101,10 @@ class BridgeStorage:
         self.profiles_dir = bridge_settings.profiles_dir
         self.openviking_dir = bridge_settings.openviking_dir
         self.db_path = bridge_settings.db_path
-        self.hermes_native_home = bridge_settings.hermes_native_home or (Path.home() / ".hermes").resolve()
+        self.hermes_native_home = (
+            bridge_settings.hermes_native_home or (Path.home() / ".hermes").resolve()
+        )
+        self.profiles_catalog_dir = bridge_settings.profiles_catalog_dir
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -104,6 +114,7 @@ class BridgeStorage:
         self._init_git_repo()
         self._init_db()
         self._seed_if_empty()
+        self._ensure_catalog_lineage_for_seeds()
         self._sync_deployment_provider_env()
         self._ensure_eager_mcp_config()
 
@@ -344,22 +355,87 @@ class BridgeStorage:
         )
         return new_sha
 
-    # ==================== Profile Filesystem Layout ====================
+    # ==================== Native Binding Registry & Profile Filesystem Layout ====================
+
+    def get_native_bindings(self) -> Dict[str, Dict[str, Any]]:
+        raw = self._get_kv("native_profile_bindings", {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _is_allowed_native_dir(self, candidate: Path) -> bool:
+        try:
+            resolved = candidate.resolve()
+        except Exception:
+            return False
+        native_home = self.hermes_native_home.resolve()
+        native_profiles = (native_home / "profiles").resolve()
+        managed_root = self.profiles_dir.resolve()
+        if resolved == native_home:
+            return True
+        if str(resolved).startswith(str(native_profiles) + os.sep):
+            return True
+        if str(resolved).startswith(str(managed_root) + os.sep):
+            return True
+        return False
+
+    def set_native_binding(
+        self,
+        slug: str,
+        native_dir: Path,
+        source_scope: str,
+        *,
+        direct_reference: bool = True,
+    ) -> Dict[str, Any]:
+        clean = validate_slug(slug, "Profile")
+        resolved = native_dir.resolve()
+        if not self._is_allowed_native_dir(resolved):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"原生目录不在允许的白名单根路径内 [{clean}]")
+        bindings = self.get_native_bindings()
+        entry = {
+            "name": clean,
+            "native_dir": str(resolved),
+            "source_scope": source_scope,
+            "direct_reference": bool(direct_reference),
+            "bound_at": _now_iso(),
+        }
+        bindings[clean] = entry
+        self._set_kv("native_profile_bindings", bindings)
+        return entry
+
+    def remove_native_binding(self, slug: str) -> Optional[Dict[str, Any]]:
+        clean = validate_slug(slug, "Profile")
+        bindings = self.get_native_bindings()
+        removed = bindings.pop(clean, None)
+        if removed is not None:
+            self._set_kv("native_profile_bindings", bindings)
+        return removed
+
+    def is_direct_reference_profile(self, slug: str) -> bool:
+        b = self.get_native_bindings().get(slug)
+        return bool(b and b.get("direct_reference"))
 
     def profile_dir(self, name: str) -> Path:
         slug = validate_slug(name, "Profile")
+        binding = self.get_native_bindings().get(slug)
+        if binding and binding.get("native_dir"):
+            candidate = Path(str(binding["native_dir"])).resolve()
+            if self._is_allowed_native_dir(candidate):
+                return candidate
         return self.profiles_dir / slug
 
     def _write_profile_files(self, p: Dict[str, Any]) -> None:
         slug = validate_slug(p["name"], "Profile")
-        pdir = self.profiles_dir / slug
+        pdir = self.profile_dir(slug)
         pdir.mkdir(parents=True, exist_ok=True)
         (pdir / "skills").mkdir(parents=True, exist_ok=True)
 
         (pdir / "AGENTS.md").write_text(p.get("agents_md") or "", encoding="utf-8")
         (pdir / "SOUL.md").write_text(p.get("soul_md") or "", encoding="utf-8")
 
-        meta = {k: v for k, v in p.items() if k not in ("agents_md", "soul_md", "mcp_servers", "runtime")}
+        meta = {
+            k: v
+            for k, v in p.items()
+            if k not in ("agents_md", "soul_md", "mcp_servers", "runtime", "upstream_status")
+        }
         (pdir / "profile_meta.json").write_text(
             json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -634,8 +710,124 @@ class BridgeStorage:
                 summary="升级 Profile config.yaml（同步 platform_toolsets.cli、dispatch_in_gateway=false 与 OpenViking trusted 隔离配置）",
             )
 
+    def _ensure_catalog_lineage_for_seeds(self) -> None:
+        """
+        Attach Distribution catalog lineage & initial baseline hashes to default seed profiles
+        without ever overwriting existing runtime files (Option 3 zero-surprise rule).
+        """
+        if not self.profiles_catalog_dir or not self.profiles_catalog_dir.is_dir():
+            return
+        for slug in ("incident-triage", "sec-product-ops", "biz-consult"):
+            pdir = self.profiles_dir / slug
+            meta_path = pdir / "profile_meta.json"
+            if not meta_path.is_file():
+                continue
+            pkg = load_catalog_distribution(self.profiles_catalog_dir, slug)
+            if not pkg:
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if meta.get("lineage_mode"):
+                continue
+            meta["lineage_mode"] = "managed"
+            meta["upstream_ref"] = slug
+            meta["upstream_source_id"] = pkg["source_id"]
+            meta["synced_revisions"] = build_baseline_revisions(pkg)
+            meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def resolve_upstream_package(self, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resolve upstream Distribution or native Profile package for a managed/derived profile."""
+        lineage_mode = str(cfg.get("lineage_mode") or "standalone")
+        if lineage_mode not in ("managed", "derived"):
+            return None
+        ref = str(cfg.get("upstream_ref") or cfg.get("derived_from") or "").strip()
+        src_id = str(cfg.get("upstream_source_id") or "").strip()
+        if not ref and not src_id:
+            return None
+
+        # 1. Explicit source_id prefix resolution
+        if src_id.startswith("catalog:"):
+            cslug = src_id.split(":", 1)[1]
+            pkg = load_catalog_distribution(self.profiles_catalog_dir, cslug)
+            if pkg:
+                return pkg
+        elif src_id == "hermes_default:default":
+            nh = self.hermes_native_home.resolve()
+            if self._is_native_hermes_profile_dir(nh):
+                return build_upstream_package_from_dir(
+                    nh,
+                    name="default",
+                    source_id="hermes_default:default",
+                    source_scope="hermes_home_default",
+                    cfg=self._read_profile_files("default"),
+                )
+        elif src_id.startswith("hermes_profile:"):
+            nslug = src_id.split(":", 1)[1]
+            if SLUG_RE.match(nslug):
+                pdir = (self.hermes_native_home / "profiles" / nslug).resolve()
+                if self._is_allowed_native_dir(pdir) and self._is_native_hermes_profile_dir(pdir):
+                    return build_upstream_package_from_dir(
+                        pdir,
+                        name=nslug,
+                        source_id=src_id,
+                        source_scope="hermes_home_profiles",
+                        cfg=self._read_profile_files(nslug),
+                    )
+
+        # 2. Fallback by upstream_ref slug: static Distribution catalog first, then live profile
+        if ref and SLUG_RE.match(ref):
+            pkg = load_catalog_distribution(self.profiles_catalog_dir, ref)
+            if pkg:
+                return pkg
+            if ref != cfg.get("name"):
+                live_cfg = self._read_profile_files(ref)
+                if live_cfg:
+                    return build_upstream_package_from_dir(
+                        self.profile_dir(ref),
+                        name=ref,
+                        source_id=f"platform:{ref}",
+                        source_scope="platform_profiles",
+                        cfg=live_cfg,
+                    )
+        return None
+
+    def compute_profile_upstream_status(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute lightweight upstream drift status attached to profile summaries."""
+        lineage_mode = str(cfg.get("lineage_mode") or "standalone")
+        direct_ref = self.is_direct_reference_profile(cfg["name"])
+        synced_ver = str((cfg.get("synced_revisions") or {}).get("version") or "")
+        ignored_ver = str(cfg.get("ignored_upstream_version") or "")
+        base_status = {
+            "lineage_mode": lineage_mode,
+            "upstream_ref": cfg.get("upstream_ref") or cfg.get("derived_from") or None,
+            "upstream_source_id": cfg.get("upstream_source_id") or None,
+            "derived_from": cfg.get("derived_from") or None,
+            "direct_reference": direct_ref,
+            "upstream_version": None,
+            "synced_version": synced_ver or None,
+            "has_updates": False,
+            "pending_count": 0,
+            "ignored": False,
+        }
+        if lineage_mode not in ("managed", "derived"):
+            return base_status
+
+        upstream_pkg = self.resolve_upstream_package(cfg)
+        if not upstream_pkg:
+            return base_status
+
+        diff = compute_upstream_diff(cfg, self.profile_dir(cfg["name"]), upstream_pkg)
+        base_status["upstream_version"] = diff["upstream_version"]
+        base_status["synced_version"] = diff["synced_version"]
+        base_status["has_updates"] = diff["has_updates"]
+        base_status["pending_count"] = diff["pending_count"]
+        base_status["ignored"] = bool(ignored_ver and ignored_ver == diff["upstream_version"])
+        return base_status
+
     def _read_profile_files(self, slug: str) -> Optional[Dict[str, Any]]:
-        pdir = self.profiles_dir / slug
+        pdir = self.profile_dir(slug)
         meta_path = pdir / "profile_meta.json"
         if not meta_path.exists():
             return None
@@ -647,17 +839,29 @@ class BridgeStorage:
         meta["agents_md"] = agents_md
         meta["soul_md"] = soul_md
         meta["mcp_servers"] = mcp_servers
+        meta["direct_reference"] = self.is_direct_reference_profile(slug)
+        meta.setdefault("lineage_mode", "standalone")
         return meta
 
     def list_profile_configs(self) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
-        if not self.profiles_dir.exists():
-            return items
-        for child in sorted(self.profiles_dir.iterdir()):
-            if child.is_dir() and not child.name.startswith("."):
-                cfg = self._read_profile_files(child.name)
-                if cfg:
-                    items.append(cfg)
+        seen: set[str] = set()
+        if self.profiles_dir.exists():
+            for child in sorted(self.profiles_dir.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    cfg = self._read_profile_files(child.name)
+                    if cfg:
+                        cfg["upstream_status"] = self.compute_profile_upstream_status(cfg)
+                        items.append(cfg)
+                        seen.add(cfg["name"])
+        for slug in sorted(self.get_native_bindings().keys()):
+            if slug in seen:
+                continue
+            cfg = self._read_profile_files(slug)
+            if cfg:
+                cfg["upstream_status"] = self.compute_profile_upstream_status(cfg)
+                items.append(cfg)
+                seen.add(cfg["name"])
         # Keep finalized 3 profiles in canonical order first
         order = {"incident-triage": 0, "sec-product-ops": 1, "biz-consult": 2}
         items.sort(key=lambda x: (order.get(x["name"], 99), x["name"]))
@@ -668,154 +872,25 @@ class BridgeStorage:
         cfg = self._read_profile_files(slug)
         if not cfg:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"Profile [{name}] 不存在")
+        cfg["upstream_status"] = self.compute_profile_upstream_status(cfg)
         return cfg
 
-    # ==================== Built-in Presets & Native Profile Discovery ====================
+    # ==================== Real On-Disk Native & Distribution Profile Discovery ====================
 
-    def builtin_profile_presets(self) -> List[Dict[str, Any]]:
-        """Curated built-in SecOps Profile blueprints (1 Agent = 1 Profile derivation)."""
-        return [
-            {
-                "preset_id": "preset-incident-triage",
-                "source_kind": "builtin_preset",
-                "category": "事件研判",
-                "suggested_slug": "incident-triage",
-                "display_name": "安全事件研判基线",
-                "description": "面向 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（只查不处置）。",
-                "tier": "resident",
-                "task_concurrency_limit": 4,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": (
-                    "# 安全事件研判基线 (AGENTS.md)\n\n"
-                    "- 严格遵循只读分析边界：禁止执行封禁、隔离、重启等写操作。\n"
-                    "- 所有研判结论必须附带证据来源（SIEM 日志、OpenViking 知识库或 IOC 命中项）。\n"
-                    "- 如遇单次任务调用且提供 output_schema，必须输出严格 JSON。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是企业 SOC 一线/二线资深事件研判分析师，风格严谨克制、证据优先。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
-                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-            },
-            {
-                "preset_id": "preset-sec-product-ops",
-                "source_kind": "builtin_preset",
-                "category": "产品运维",
-                "suggested_slug": "sec-product-ops",
-                "display_name": "安全产品运维基线",
-                "description": "面向边界 WAF/EDR/防火墙规则排障、误报核查与最小粒度策略调优建议。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Medium",
-                "agents_md": (
-                    "# 安全产品运维基线 (AGENTS.md)\n\n"
-                    "- 优先检索 WAF/EDR 运维手册与历史误报记录。\n"
-                    "- 输出精准到 URI 与参数的最小粒度策略建议，不直接修改线上策略。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是熟悉边界 WAF、EDR 与防火墙策略调优的安全运维专家。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "read_file"],
-                "shared_skills": ["waf-false-positive-check"],
-                "bound_kb_ids": ["kb-sec-products"],
-            },
-            {
-                "preset_id": "preset-biz-compliance",
-                "source_kind": "builtin_preset",
-                "category": "安全合规",
-                "suggested_slug": "biz-consult",
-                "display_name": "业务安全合规基线",
-                "description": "面向研发与业务团队解答合规基线、对外 API 鉴权规范与数据分级分类问题。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 4,
-                "model": "deepseek-r1-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Low",
-                "agents_md": (
-                    "# 业务安全合规基线 (AGENTS.md)\n\n"
-                    "- 所有合规答复必须引用 OpenViking 知识库中的制度条款名称与章节。\n"
-                    "- 不涉及生产安全设备访问，保持最精简只读工具集。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是面向业务研发团队的安全架构师与合规顾问。\n",
-                "enabled_toolsets": ["openviking_search", "read_file"],
-                "shared_skills": ["security-compliance-faq"],
-                "bound_kb_ids": ["kb-biz-compliance"],
-            },
-            {
-                "preset_id": "preset-phishing-analyst",
-                "source_kind": "builtin_preset",
-                "category": "事件研判",
-                "suggested_slug": "phishing-analyst",
-                "display_name": "钓鱼邮件与社工研判专员",
-                "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 4,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": (
-                    "# 钓鱼邮件与社工研判专员 (AGENTS.md)\n\n"
-                    "- 按顺序核查发信域认证结果、跳转链 URL 声誉、附件哈希与相似历史案例。\n"
-                    "- 严禁主动点击或访问可疑外部链接，仅通过只读情报检索与知识库比对输出结论。\n"
-                    "- 输出需明确钓鱼置信度分级与建议通知范围。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是专注反钓鱼与社会工程攻击识别的安全分析师，善于快速拆解邮件头与诱导话术。\n",
-                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
-                "shared_skills": ["ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-            },
-            {
-                "preset_id": "preset-vuln-assessor",
-                "source_kind": "builtin_preset",
-                "category": "漏洞评估",
-                "suggested_slug": "vuln-assessor",
-                "display_name": "漏洞评估与补丁优先级顾问",
-                "description": "负责 CVE 影响面评估、利用链可达性分析、临时缓解策略与修复优先级排序。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "deepseek-r1-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Medium",
-                "agents_md": (
-                    "# 漏洞评估与补丁优先级顾问 (AGENTS.md)\n\n"
-                    "- 结合资产暴露面、认证要求与公开 PoC 活跃度给出修复优先级（P0-P3）。\n"
-                    "- 优先提供 WAF 虚拟补丁或最小变更缓解措施，明确列出升级回归风险。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是资深漏洞治理与安全研发顾问，结论务实、兼顾安全风险与业务可用性。\n",
-                "enabled_toolsets": ["openviking_search", "web_search", "read_file"],
-                "shared_skills": ["security-compliance-faq"],
-                "bound_kb_ids": ["kb-sec-products", "kb-biz-compliance"],
-            },
-            {
-                "preset_id": "preset-threat-hunter",
-                "source_kind": "builtin_preset",
-                "category": "威胁狩猎",
-                "suggested_slug": "threat-hunter",
-                "display_name": "威胁狩猎与横向移动溯源专员",
-                "description": "基于 ATT&CK 战术假设开展进程链、凭证滥用与东西向流量异常狩猎。",
-                "tier": "on_demand",
-                "task_concurrency_limit": 3,
-                "model": "qwen3-72b-secops",
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "High",
-                "agents_md": (
-                    "# 威胁狩猎与横向移动溯源专员 (AGENTS.md)\n\n"
-                    "- 以假设驱动方式串联终端进程树、登录审计与外联 NetFlow，输出完整时间线。\n"
-                    "- 严格保持只读查询，区分合法运维变更与疑似潜伏横向移动。\n"
-                ),
-                "soul_md": "# 角色定位 (SOUL.md)\n\n你是高级威胁狩猎专家，擅长从低频弱信号中还原隐蔽攻击路径。\n",
-                "enabled_toolsets": ["openviking_search", "http_readonly_query", "web_search"],
-                "shared_skills": ["siem-alert-triage-sop", "ioc-enrichment-matrix"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-            },
-        ]
+    _FORBIDDEN_ENV_KEYS = frozenset(
+        {
+            "OPENVIKING_API_KEY",
+            "BRIDGE_SERVICE_TOKEN",
+            "PLATFORM_GATEWAY_SECRET",
+            "HERMES_DASHBOARD_SESSION_TOKEN",
+        }
+    )
 
     @staticmethod
     def _is_native_hermes_profile_dir(pdir: Path) -> bool:
         if not pdir.is_dir():
             return False
-        markers = ("config.yaml", "AGENTS.md", "SOUL.md", "skills")
+        markers = ("config.yaml", "AGENTS.md", "SOUL.md", "skills", "distribution.yaml")
         return any((pdir / m).exists() for m in markers)
 
     @staticmethod
@@ -875,14 +950,17 @@ class BridgeStorage:
         self,
         pdir: Path,
         *,
-        native_id: str,
+        source_id: str,
         slug: str,
         source_scope: str,
-        display_label: str,
+        display_name: str,
+        category: str,
         already_managed: bool,
+        direct_reference_on_adopt: bool,
+        existing_cfg: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         detected_files: List[str] = []
-        for fname in ("config.yaml", "AGENTS.md", "SOUL.md"):
+        for fname in ("distribution.yaml", "config.yaml", "AGENTS.md", "SOUL.md", "mcp.json"):
             if (pdir / fname).is_file():
                 detected_files.append(fname)
         local_skills: List[str] = []
@@ -890,133 +968,181 @@ class BridgeStorage:
         if skills_dir.is_dir():
             detected_files.append("skills/")
             for item in sorted(skills_dir.iterdir()):
-                if item.is_symlink():
+                if item.is_symlink() or item.name.startswith("."):
                     continue
                 if item.is_file() and item.suffix.lower() == ".md":
-                    local_skills.append(item.stem)
+                    if not item.name.startswith("shared-"):
+                        local_skills.append(item.stem)
                 elif item.is_dir() and (item / "SKILL.md").is_file():
-                    local_skills.append(item.name)
+                    if item.name not in ("requesting-code-review", "humanizer"):
+                        local_skills.append(item.name)
 
-        agents_md = ""
-        if (pdir / "AGENTS.md").is_file():
-            agents_md = (pdir / "AGENTS.md").read_text(encoding="utf-8", errors="ignore")[:12000]
-        soul_md = ""
-        if (pdir / "SOUL.md").is_file():
-            soul_md = (pdir / "SOUL.md").read_text(encoding="utf-8", errors="ignore")[:12000]
+        agents_md = (
+            (existing_cfg.get("agents_md") if existing_cfg else None)
+            or (
+                (pdir / "AGENTS.md").read_text(encoding="utf-8", errors="ignore")[:12000]
+                if (pdir / "AGENTS.md").is_file()
+                else ""
+            )
+        )
+        soul_md = (
+            (existing_cfg.get("soul_md") if existing_cfg else None)
+            or (
+                (pdir / "SOUL.md").read_text(encoding="utf-8", errors="ignore")[:12000]
+                if (pdir / "SOUL.md").is_file()
+                else ""
+            )
+        )
 
         yaml_hints = self._parse_native_config_yaml(pdir / "config.yaml")
         default_tools = [t["id"] for t in self.list_toolsets_metadata() if t["is_default"]]
-        inferred_tools = yaml_hints["enabled_toolsets"] or default_tools
+        inferred_tools = (
+            list(existing_cfg.get("enabled_toolsets") or [])
+            if existing_cfg
+            else (yaml_hints["enabled_toolsets"] or default_tools)
+        )
         if "openviking_search" not in inferred_tools:
             inferred_tools = ["openviking_search", *inferred_tools]
 
-        model_hint = yaml_hints["model"] or "qwen3-72b-secops"
+        model_hint = (
+            (existing_cfg.get("model") if existing_cfg else None)
+            or yaml_hints["model"]
+            or "qwen3-72b-secops"
+        )
         scope_desc_map = {
-            "bridge_profiles_dir": "平台运行目录内未纳管的原生 Hermes Profile（原地纳管，保留声明式配置）",
-            "hermes_home_default": "Hermes 运行时默认内置 Profile（安全导入声明式配置，自动剥离 .env 与会话缓存）",
-            "hermes_home_profiles": "Hermes 原生 Profiles 目录已存在的 Profile（安全导入声明式配置，不拷贝密钥）",
+            "bridge_profiles_dir": "平台运行目录内未纳管的原生 Hermes Profile（直接引用纳管）",
+            "hermes_home_default": "Hermes 运行时默认原生 Profile（直接引用 ~/.hermes 目录，与 CLI 实时共享）",
+            "hermes_home_profiles": "Hermes 原生 Profiles 目录已存在的 Profile（直接引用原生目录，与 CLI 实时共享）",
+            "platform_profiles": "平台已纳管运行中的智能体 Profile（支持作为母本派生新智能体）",
         }
+        mcp_count = len((existing_cfg or {}).get("mcp_servers") or [])
 
         return {
-            "native_id": native_id,
+            "source_id": source_id,
             "slug": slug,
             "source_scope": source_scope,
-            "display_label": display_label,
-            "description": scope_desc_map.get(source_scope, "Hermes 原生 Profile"),
+            "category": category,
+            "display_name": display_name,
+            "description": (
+                (existing_cfg.get("description") if existing_cfg else None)
+                or scope_desc_map.get(source_scope, "Hermes 原生 Profile")
+            ),
+            "version": None,
             "already_managed": already_managed,
-            "in_place_adopt": source_scope == "bridge_profiles_dir",
+            "can_adopt": not already_managed and source_scope != "platform_profiles",
+            "can_derive": True,
+            "direct_reference_on_adopt": direct_reference_on_adopt,
             "detected_files": detected_files,
-            "local_skills": local_skills[:20],
-            "has_env_ignored": (pdir / ".env").exists(),
+            "skills": local_skills[:20],
+            "upstream_mcp_count": mcp_count,
+            "has_env": (pdir / ".env").exists(),
             "prefill": {
                 "name": slug,
-                "display_name": display_label,
-                "description": f"由原生 Hermes Profile [{slug}] 纳管创建（独立记忆空间与只读安全基线）",
-                "tier": "on_demand",
-                "task_concurrency_limit": 4,
+                "display_name": display_name,
+                "description": (
+                    (existing_cfg.get("description") if existing_cfg else None)
+                    or f"原生 Hermes Profile [{slug}]"
+                ),
+                "tier": (existing_cfg.get("tier") if existing_cfg else None) or "on_demand",
+                "task_concurrency_limit": (
+                    (existing_cfg.get("task_concurrency_limit") if existing_cfg else None) or 4
+                ),
                 "model": model_hint,
-                "provider_id": "prov-internal-gateway",
-                "reasoning_effort": "Medium",
+                "provider_id": (
+                    (existing_cfg.get("provider_id") if existing_cfg else None)
+                    or "prov-internal-gateway"
+                ),
+                "reasoning_effort": (
+                    (existing_cfg.get("reasoning_effort") if existing_cfg else None) or "Medium"
+                ),
                 "agents_md": agents_md
-                or f"# {display_label} (AGENTS.md)\n\n- 由原生 Hermes Profile [{slug}] 纳管导入。\n- 严格遵循安全运营平台只读分析边界。\n",
+                or f"# {display_name} (AGENTS.md)\n\n- 原生 Hermes Profile [{slug}]。\n- 严格遵循安全运营平台只读分析边界。\n",
                 "soul_md": soul_md
-                or "# 角色定位 (SOUL.md)\n\n你是从原生 Hermes Profile 纳管进入安全运营平台的智能体。\n",
+                or "# 角色定位 (SOUL.md)\n\n你是安全运营平台纳管的原生 Hermes 智能体。\n",
                 "enabled_toolsets": inferred_tools,
-                "shared_skills": [],
-                "bound_kb_ids": [],
+                "shared_skills": list((existing_cfg or {}).get("shared_skills") or []),
+                "bound_kb_ids": list((existing_cfg or {}).get("bound_kb_ids") or []),
             },
         }
 
-    def list_profile_creation_sources(self) -> Dict[str, Any]:
-        """Return built-in presets, existing cloneable profiles, and discovered native Hermes profiles."""
+    def list_native_profiles(self) -> Dict[str, Any]:
+        """
+        Unified real on-disk native Hermes Profile catalog:
+        1) Repo Distribution Profiles (profiles_catalog/*)
+        2) Host Native Hermes Profiles (~/.hermes default & ~/.hermes/profiles/*)
+        3) Unmanaged directories inside BRIDGE_DATA_DIR/profiles/*
+        4) Already-managed platform Profiles (for derivation mother selection)
+        """
         managed = self.list_profile_configs()
-        managed_names = {c["name"] for c in managed}
-
-        existing_profiles = [
-            {
-                "preset_id": f"clone:{c['name']}",
-                "source_kind": "existing_profile",
-                "source_profile": c["name"],
-                "category": "已有智能体克隆",
-                "suggested_slug": f"{c['name']}-copy",
-                "display_name": c["display_name"],
-                "description": c["description"],
-                "tier": c["tier"],
-                "task_concurrency_limit": c["task_concurrency_limit"],
-                "model": c["model"],
-                "provider_id": c.get("provider_id") or "prov-internal-gateway",
-                "reasoning_effort": c.get("reasoning_effort") or "Medium",
-                "agents_md": c.get("agents_md") or "",
-                "soul_md": c.get("soul_md") or "",
-                "enabled_toolsets": list(c.get("enabled_toolsets") or []),
-                "shared_skills": list(c.get("shared_skills") or []),
-                "bound_kb_ids": list(c.get("bound_kb_ids") or []),
-            }
-            for c in managed
-        ]
-
-        native_profiles: List[Dict[str, Any]] = []
+        managed_map = {c["name"]: c for c in managed}
+        items: List[Dict[str, Any]] = []
         seen_ids: set[str] = set()
+        seen_slugs: set[str] = set()
 
-        # 1. Unmanaged native directories inside BRIDGE_DATA_DIR/profiles/
-        if self.profiles_dir.is_dir():
-            for child in sorted(self.profiles_dir.iterdir()):
-                if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
-                    continue
-                if not SLUG_RE.match(child.name.lower()):
-                    continue
-                if (child / "profile_meta.json").exists():
-                    continue
-                if self._is_native_hermes_profile_dir(child):
-                    slug = child.name.lower()
-                    nid = f"bridge:{slug}"
-                    seen_ids.add(nid)
-                    native_profiles.append(
-                        self._inspect_native_profile_dir(
-                            child,
-                            native_id=nid,
-                            slug=slug,
-                            source_scope="bridge_profiles_dir",
-                            display_label=f"本地未纳管 Profile ({slug})",
-                            already_managed=slug in managed_names,
-                        )
-                    )
+        # 1. Repo Distribution Native Profiles (real on-disk files in profiles_catalog/)
+        for pkg in list_catalog_distributions(self.profiles_catalog_dir):
+            slug = pkg["name"]
+            sid = pkg["source_id"]
+            seen_ids.add(sid)
+            seen_slugs.add(slug)
+            already_managed = slug in managed_map
+            detected_files = ["distribution.yaml", "AGENTS.md", "SOUL.md", "mcp.json"]
+            if pkg.get("skills"):
+                detected_files.append("skills/")
+            items.append(
+                {
+                    "source_id": sid,
+                    "slug": slug,
+                    "source_scope": "catalog_distribution",
+                    "category": pkg.get("category") or "仓库标准模板",
+                    "display_name": pkg.get("display_name") or slug,
+                    "description": pkg.get("description") or "",
+                    "version": pkg.get("version") or "1.0.0",
+                    "already_managed": already_managed,
+                    "can_adopt": not already_managed,
+                    "can_derive": True,
+                    "direct_reference_on_adopt": False,
+                    "detected_files": detected_files,
+                    "skills": sorted(list((pkg.get("skills") or {}).keys())),
+                    "upstream_mcp_count": len(pkg.get("mcp_servers") or []),
+                    "has_env": False,
+                    "prefill": {
+                        "name": slug,
+                        "display_name": pkg.get("display_name") or slug,
+                        "description": pkg.get("description") or "",
+                        "tier": pkg.get("tier") or "on_demand",
+                        "task_concurrency_limit": int(pkg.get("task_concurrency_limit") or 4),
+                        "model": pkg.get("model") or "qwen3-72b-secops",
+                        "provider_id": pkg.get("provider_id") or "prov-internal-gateway",
+                        "reasoning_effort": pkg.get("reasoning_effort") or "Medium",
+                        "agents_md": pkg.get("agents_md") or "",
+                        "soul_md": pkg.get("soul_md") or "",
+                        "enabled_toolsets": list(pkg.get("enabled_toolsets") or []),
+                        "shared_skills": list(pkg.get("shared_skills") or []),
+                        "bound_kb_ids": list(pkg.get("bound_kb_ids") or []),
+                    },
+                }
+            )
 
-        # 2. Trusted Hermes native home (~/.hermes default & ~/.hermes/profiles/*)
+        # 2. Host Native Hermes Home (~/.hermes default & ~/.hermes/profiles/*)
         native_home = self.hermes_native_home
         if native_home and native_home.is_dir() and native_home.resolve() != self.profiles_dir.resolve():
             if self._is_native_hermes_profile_dir(native_home):
-                nid = "hermes_default:default"
-                if nid not in seen_ids:
-                    seen_ids.add(nid)
-                    native_profiles.append(
+                sid = "hermes_default:default"
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    seen_slugs.add("default")
+                    items.append(
                         self._inspect_native_profile_dir(
                             native_home,
-                            native_id=nid,
+                            source_id=sid,
                             slug="default",
                             source_scope="hermes_home_default",
-                            display_label="Hermes 内置默认 Profile (default)",
-                            already_managed="default" in managed_names,
+                            display_name="Hermes 默认原生 Profile (default)",
+                            category="宿主机原生",
+                            already_managed="default" in managed_map,
+                            direct_reference_on_adopt=True,
+                            existing_cfg=managed_map.get("default"),
                         )
                     )
             ext_profiles_dir = native_home / "profiles"
@@ -1028,44 +1154,108 @@ class BridgeStorage:
                     if not SLUG_RE.match(slug):
                         continue
                     if self._is_native_hermes_profile_dir(child):
-                        nid = f"hermes_profile:{slug}"
-                        if nid not in seen_ids:
-                            seen_ids.add(nid)
-                            native_profiles.append(
+                        sid = f"hermes_profile:{slug}"
+                        if sid not in seen_ids:
+                            seen_ids.add(sid)
+                            seen_slugs.add(slug)
+                            items.append(
                                 self._inspect_native_profile_dir(
                                     child,
-                                    native_id=nid,
+                                    source_id=sid,
                                     slug=slug,
                                     source_scope="hermes_home_profiles",
-                                    display_label=f"Hermes 原生 Profile ({slug})",
-                                    already_managed=slug in managed_names,
+                                    display_name=f"Hermes 原生 Profile ({slug})",
+                                    category="宿主机原生",
+                                    already_managed=slug in managed_map,
+                                    direct_reference_on_adopt=True,
+                                    existing_cfg=managed_map.get(slug),
                                 )
                             )
 
-        return {
-            "builtin_presets": self.builtin_profile_presets(),
-            "existing_profiles": existing_profiles,
-            "native_profiles": native_profiles,
-        }
+        # 3. Unmanaged native directories inside BRIDGE_DATA_DIR/profiles/
+        if self.profiles_dir.is_dir():
+            for child in sorted(self.profiles_dir.iterdir()):
+                if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
+                    continue
+                slug = child.name.lower()
+                if not SLUG_RE.match(slug):
+                    continue
+                if (child / "profile_meta.json").exists():
+                    continue
+                if self._is_native_hermes_profile_dir(child):
+                    sid = f"bridge:{slug}"
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        seen_slugs.add(slug)
+                        items.append(
+                            self._inspect_native_profile_dir(
+                                child,
+                                source_id=sid,
+                                slug=slug,
+                                source_scope="bridge_profiles_dir",
+                                display_name=f"本地未纳管原生 Profile ({slug})",
+                                category="本地目录",
+                                already_managed=slug in managed_map,
+                                direct_reference_on_adopt=True,
+                            )
+                        )
 
-    def resolve_native_profile_source(self, native_id: str) -> Tuple[str, str, Path]:
-        """Resolve an allowlisted native_id to (source_scope, native_slug, resolved_dir) safely."""
-        raw = (native_id or "").strip()
+        # 4. Already-managed platform profiles not already listed above (usable as derive mothers)
+        for cfg in managed:
+            slug = cfg["name"]
+            if slug in seen_slugs:
+                continue
+            sid = f"platform:{slug}"
+            seen_ids.add(sid)
+            seen_slugs.add(slug)
+            items.append(
+                self._inspect_native_profile_dir(
+                    self.profile_dir(slug),
+                    source_id=sid,
+                    slug=slug,
+                    source_scope="platform_profiles",
+                    display_name=cfg.get("display_name") or slug,
+                    category="平台已纳管",
+                    already_managed=True,
+                    direct_reference_on_adopt=False,
+                    existing_cfg=cfg,
+                )
+            )
+
+        summary = {
+            "total": len(items),
+            "catalog_count": sum(1 for x in items if x["source_scope"] == "catalog_distribution"),
+            "host_native_count": sum(
+                1
+                for x in items
+                if x["source_scope"]
+                in ("hermes_home_default", "hermes_home_profiles", "bridge_profiles_dir")
+            ),
+            "platform_count": sum(1 for x in items if x["source_scope"] == "platform_profiles"),
+            "adoptable_count": sum(1 for x in items if x["can_adopt"]),
+        }
+        return {"items": items, "summary": summary}
+
+    def resolve_native_or_catalog_source(self, source_ref: str) -> Dict[str, Any]:
+        """Resolve an allowlisted source_ref (`catalog:*`, `hermes_default:default`, `hermes_profile:*`, `bridge:*`, `platform:*`)."""
+        raw = (source_ref or "").strip()
         if ":" not in raw:
-            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法原生 Profile 来源标识 [{native_id}]")
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法原生 Profile 来源标识 [{source_ref}]")
         prefix, raw_slug = raw.split(":", 1)
         slug = validate_slug(raw_slug, "原生 Profile")
 
-        if prefix == "bridge":
-            base = self.profiles_dir.resolve()
-            candidate = (base / slug).resolve()
-            if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
-                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到待纳管的本地 Profile [{slug}]")
-            if (candidate / "profile_meta.json").exists():
-                raise_api_error(409, ErrorCode.CONFLICT, f"Profile [{slug}] 已被平台纳管，请勿重复纳管")
-            if not self._is_native_hermes_profile_dir(candidate):
-                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
-            return "bridge_profiles_dir", slug, candidate
+        if prefix == "catalog":
+            pkg = load_catalog_distribution(self.profiles_catalog_dir, slug)
+            if not pkg:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"仓库内置原生 Profile [{slug}] 不存在")
+            return {
+                "source_id": f"catalog:{slug}",
+                "source_scope": "catalog_distribution",
+                "slug": slug,
+                "dir": Path(pkg["catalog_path"]),
+                "package": pkg,
+                "direct_reference_on_adopt": False,
+            }
 
         native_home = self.hermes_native_home.resolve()
         if prefix == "hermes_default":
@@ -1073,7 +1263,21 @@ class BridgeStorage:
                 raise_api_error(400, ErrorCode.BAD_REQUEST, "Hermes 默认 Profile 仅支持 default 标识")
             if not self._is_native_hermes_profile_dir(native_home):
                 raise_api_error(404, ErrorCode.NOT_FOUND, "当前运行环境未检测到 Hermes 内置 default Profile")
-            return "hermes_home_default", "default", native_home
+            pkg = build_upstream_package_from_dir(
+                native_home,
+                name="default",
+                source_id="hermes_default:default",
+                source_scope="hermes_home_default",
+                cfg=self._read_profile_files("default"),
+            )
+            return {
+                "source_id": "hermes_default:default",
+                "source_scope": "hermes_home_default",
+                "slug": "default",
+                "dir": native_home,
+                "package": pkg,
+                "direct_reference_on_adopt": True,
+            }
 
         if prefix == "hermes_profile":
             base = (native_home / "profiles").resolve()
@@ -1082,49 +1286,140 @@ class BridgeStorage:
                 raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到原生 Hermes Profile [{slug}]")
             if not self._is_native_hermes_profile_dir(candidate):
                 raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
-            return "hermes_home_profiles", slug, candidate
+            pkg = build_upstream_package_from_dir(
+                candidate,
+                name=slug,
+                source_id=f"hermes_profile:{slug}",
+                source_scope="hermes_home_profiles",
+                cfg=self._read_profile_files(slug),
+            )
+            return {
+                "source_id": f"hermes_profile:{slug}",
+                "source_scope": "hermes_home_profiles",
+                "slug": slug,
+                "dir": candidate,
+                "package": pkg,
+                "direct_reference_on_adopt": True,
+            }
+
+        if prefix == "bridge":
+            base = self.profiles_dir.resolve()
+            candidate = (base / slug).resolve()
+            if not str(candidate).startswith(str(base) + os.sep) or not candidate.is_dir():
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到本地 Profile 目录 [{slug}]")
+            if not self._is_native_hermes_profile_dir(candidate):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"目录 [{slug}] 不包含有效的 Hermes Profile 文件")
+            pkg = build_upstream_package_from_dir(
+                candidate,
+                name=slug,
+                source_id=f"bridge:{slug}",
+                source_scope="bridge_profiles_dir",
+                cfg=self._read_profile_files(slug),
+            )
+            return {
+                "source_id": f"bridge:{slug}",
+                "source_scope": "bridge_profiles_dir",
+                "slug": slug,
+                "dir": candidate,
+                "package": pkg,
+                "direct_reference_on_adopt": True,
+            }
+
+        if prefix == "platform":
+            cfg = self.get_profile_config(slug)
+            pdir = self.profile_dir(slug)
+            pkg = build_upstream_package_from_dir(
+                pdir,
+                name=slug,
+                source_id=f"platform:{slug}",
+                source_scope="platform_profiles",
+                cfg=cfg,
+            )
+            return {
+                "source_id": f"platform:{slug}",
+                "source_scope": "platform_profiles",
+                "slug": slug,
+                "dir": pdir,
+                "package": pkg,
+                "direct_reference_on_adopt": False,
+            }
 
         raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的原生 Profile 来源类型 [{prefix}]")
 
-    def copy_native_local_skills_safely(self, src_dir: Path, dst_slug: str) -> List[str]:
-        """Copy non-secret local markdown skills from an external native Hermes profile into dst_slug/skills/."""
-        src_skills = (src_dir / "skills").resolve()
-        if not src_skills.is_dir() or src_skills.is_symlink():
+    def install_package_skills(self, pkg: Dict[str, Any], dst_slug: str) -> List[str]:
+        """Install upstream Distribution or mother skills into dst_slug/skills/<skill_id>/SKILL.md safely."""
+        skills_map = pkg.get("skills") or {}
+        if not skills_map:
             return []
         dst_skills = (self.profile_dir(dst_slug) / "skills").resolve()
         dst_skills.mkdir(parents=True, exist_ok=True)
-        imported: List[str] = []
-        max_bytes = 256 * 1024
-
-        for item in sorted(src_skills.iterdir()):
-            if item.is_symlink() or item.name.startswith("."):
+        installed: List[str] = []
+        for skill_id, content in sorted(skills_map.items()):
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "-", str(skill_id)).strip("-")
+            if not safe_id or safe_id in ("requesting-code-review", "humanizer"):
                 continue
-            if item.is_file() and item.suffix.lower() == ".md":
-                if item.stat().st_size > max_bytes:
-                    continue
-                target_name = f"native-{item.name}"
-                (dst_skills / target_name).write_text(
-                    item.read_text(encoding="utf-8", errors="ignore"),
-                    encoding="utf-8",
-                )
-                imported.append(item.stem)
-            elif item.is_dir() and (item / "SKILL.md").is_file() and not (item / "SKILL.md").is_symlink():
-                skill_md = item / "SKILL.md"
-                if skill_md.stat().st_size > max_bytes:
-                    continue
-                safe_folder = re.sub(r"[^a-zA-Z0-9_-]", "-", item.name).strip("-")
-                if not safe_folder or safe_folder in ("requesting-code-review", "humanizer"):
-                    continue
-                target_dir = (dst_skills / safe_folder).resolve()
-                if not str(target_dir).startswith(str(dst_skills) + os.sep):
-                    continue
-                target_dir.mkdir(parents=True, exist_ok=True)
-                (target_dir / "SKILL.md").write_text(
-                    skill_md.read_text(encoding="utf-8", errors="ignore"),
-                    encoding="utf-8",
-                )
-                imported.append(safe_folder)
-        return imported
+            target_dir = (dst_skills / safe_id).resolve()
+            if not str(target_dir).startswith(str(dst_skills) + os.sep):
+                continue
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "SKILL.md").write_text(str(content or ""), encoding="utf-8")
+            installed.append(safe_id)
+        return installed
+
+    def inherit_platform_provider_env(
+        self, dst_slug: str, source_dir: Optional[Path] = None
+    ) -> None:
+        """
+        Preserve shared platform LLM provider key for adopted/derived/new Profiles while
+        enforcing 0600 permissions and stripping platform service root tokens.
+        """
+        dst_env = self.read_profile_env(dst_slug)
+        merged: Dict[str, str] = {
+            k: v for k, v in dst_env.items() if k not in self._FORBIDDEN_ENV_KEYS
+        }
+
+        def _load_env_file(path: Path) -> Dict[str, str]:
+            out: Dict[str, str] = {}
+            if not path.is_file():
+                return out
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if "=" in stripped and not stripped.startswith("#"):
+                    k, v = stripped.split("=", 1)
+                    k = k.strip()
+                    if k and k not in self._FORBIDDEN_ENV_KEYS:
+                        out[k] = v.strip()
+            return out
+
+        # 1. Inherit non-service keys from source_dir/.env if missing in destination
+        if source_dir is not None and (source_dir / ".env").is_file():
+            for k, v in _load_env_file(source_dir / ".env").items():
+                if k not in merged and v:
+                    merged[k] = v
+
+        # 2. Fallback to active platform default profile (.env) so all platform agents share the same model key
+        if not merged.get("OPENAI_API_KEY"):
+            for seed_name in ("incident-triage", "sec-product-ops", "biz-consult"):
+                seed_env = _load_env_file(self.profiles_dir / seed_name / ".env")
+                if seed_env.get("OPENAI_API_KEY"):
+                    for k, v in seed_env.items():
+                        if k not in merged and v:
+                            merged[k] = v
+                    break
+
+        # 3. Fallback to process env LLM config if still empty
+        if not merged.get("OPENAI_API_KEY") and os.getenv("OPENAI_API_KEY"):
+            merged["OPENAI_API_KEY"] = os.getenv("OPENAI_API_KEY", "")
+        if not merged.get("OPENAI_BASE_URL") and os.getenv("OPENAI_BASE_URL"):
+            merged["OPENAI_BASE_URL"] = os.getenv("OPENAI_BASE_URL", "")
+
+        if merged:
+            pdir = self.profile_dir(dst_slug)
+            pdir.mkdir(parents=True, exist_ok=True)
+            env_path = pdir / ".env"
+            body = "\n".join(f"{k}={v}" for k, v in merged.items()) + "\n"
+            env_path.write_text(body, encoding="utf-8")
+            os.chmod(env_path, 0o600)
 
     def write_profile_env_secret(
         self, profile_name: str, env_updates: Dict[str, str]

@@ -243,29 +243,29 @@ async def tc_b5_restart_and_delete_profile(client: httpx.AsyncClient) -> str:
     return f"restarted PID={rt['pid']} then cleanly deleted {slug}"
 
 
-async def tc_b6_profile_creation_sources_and_modes(client: httpx.AsyncClient) -> str:
-    # 1. RBAC guard: readonly & agent_admin cannot list creation sources
+async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.AsyncClient) -> str:
+    # 1. RBAC guard: readonly & agent_admin cannot list native profiles
     for role in ("readonly", "agent_admin"):
-        r_forbid = await client.get("/api/v1/profiles/sources", headers={"X-Dev-Role": role})
+        r_forbid = await client.get("/api/v1/profiles/native", headers={"X-Dev-Role": role})
         assert r_forbid.status_code == 403 and r_forbid.json()["code"] == "FORBIDDEN", (
             role,
             r_forbid.status_code,
             r_forbid.text,
         )
 
-    # 2. platform_admin fetches built-in presets, existing profiles, and discovered native profiles
-    r_src = await client.get("/api/v1/profiles/sources")
-    assert r_src.status_code == 200, r_src.text
-    src = r_src.json()
-    presets = src.get("builtin_presets") or []
-    existing = src.get("existing_profiles") or []
-    natives = src.get("native_profiles") or []
-    assert len(presets) == 6, len(presets)
-    assert len(existing) >= 3, len(existing)
-    phishing_preset = next(p for p in presets if p["preset_id"] == "preset-phishing-analyst")
+    # 2. platform_admin fetches real on-disk native profiles (6 catalog Distribution + host native)
+    r_nat = await client.get("/api/v1/profiles/native")
+    assert r_nat.status_code == 200, r_nat.text
+    nat_payload = r_nat.json()
+    items = nat_payload.get("items") or []
+    summary = nat_payload.get("summary") or {}
+    assert summary.get("catalog_count", 0) >= 6, nat_payload
+    by_id = {i["source_id"]: i for i in items}
+    assert "catalog:phishing-analyst" in by_id, by_id.keys()
+    phishing_item = by_id["catalog:phishing-analyst"]
 
-    # 3. Path traversal in adopt_native source_ref must be rejected with 400
-    r_bad_adopt = await client.post(
+    # 3. Path traversal & adopt_native slug mismatch must be rejected with 400
+    r_bad_path = await client.post(
         "/api/v1/profiles",
         json={
             "name": "vrf-prof-badadopt",
@@ -274,110 +274,133 @@ async def tc_b6_profile_creation_sources_and_modes(client: httpx.AsyncClient) ->
             "source_ref": "hermes_profile:../etc",
         },
     )
-    assert r_bad_adopt.status_code == 400 and r_bad_adopt.json()["code"] == "BAD_REQUEST", (
-        r_bad_adopt.status_code,
-        r_bad_adopt.text,
+    assert r_bad_path.status_code == 400 and r_bad_path.json()["code"] == "BAD_REQUEST", (
+        r_bad_path.status_code,
+        r_bad_path.text,
+    )
+    r_bad_mismatch = await client.post(
+        "/api/v1/profiles",
+        json={
+            "name": "vrf-prof-renamed",
+            "display_name": "vrf-改名纳管应被拒绝",
+            "creation_mode": "adopt_native",
+            "source_ref": "catalog:phishing-analyst",
+        },
+    )
+    assert r_bad_mismatch.status_code == 400 and r_bad_mismatch.json()["code"] == "BAD_REQUEST", (
+        r_bad_mismatch.status_code,
+        r_bad_mismatch.text,
     )
 
     ts = int(time.time()) % 100000
-    created_slugs: List[str] = []
+    created_slugs: List[tuple[str, bool]] = []
+    adopted_default_label = "skipped(no-host-default)"
+    derived_host_label = "skipped(no-host-default)"
     try:
-        # 4. Create from built-in preset (inherits toolsets/skills/KBs, zero MCP secrets, independent empty memories)
-        preset_slug = f"vrf-prof-pre-{ts}"
-        r_pre = await client.post(
+        # 4. Derive from real on-disk catalog Distribution profile (catalog:phishing-analyst)
+        drv_slug = f"vrf-prof-drv-{ts}"
+        r_drv = await client.post(
             "/api/v1/profiles",
             json={
-                "name": preset_slug,
+                "name": drv_slug,
                 "display_name": "vrf-钓鱼研判派生",
-                "description": phishing_preset["description"],
-                "tier": phishing_preset["tier"],
-                "task_concurrency_limit": phishing_preset["task_concurrency_limit"],
-                "model": phishing_preset["model"],
-                "provider_id": phishing_preset["provider_id"],
-                "reasoning_effort": phishing_preset["reasoning_effort"],
-                "agents_md": phishing_preset["agents_md"],
-                "soul_md": phishing_preset["soul_md"],
-                "enabled_toolsets": phishing_preset["enabled_toolsets"],
-                "shared_skills": phishing_preset["shared_skills"],
-                "bound_kb_ids": phishing_preset["bound_kb_ids"],
-                "creation_mode": "preset",
-                "source_ref": "preset-phishing-analyst",
-            },
-        )
-        assert r_pre.status_code == 200, r_pre.text
-        created_slugs.append(preset_slug)
-        pre_prof = r_pre.json()["profile"]
-        assert pre_prof["mcp_servers"] == [], pre_prof["mcp_servers"]
-        assert pre_prof["bound_kb_ids"] == ["kb-soc-runbooks"], pre_prof["bound_kb_ids"]
-        assert pre_prof["shared_skills"] == ["ioc-enrichment-matrix"], pre_prof["shared_skills"]
-        pre_mem_resp = (await client.get(f"/api/v1/profiles/{preset_slug}/memories")).json()
-        assert pre_mem_resp["viking_uri"] == f"viking://user/{preset_slug}/memories/", pre_mem_resp
-        assert pre_mem_resp["items"] == [], pre_mem_resp
-
-        # 5. Create by cloning existing incident-triage (does not copy secrets/MCPs, independent empty memories)
-        clone_slug = f"vrf-prof-cln-{ts}"
-        r_cln = await client.post(
-            "/api/v1/profiles",
-            json={
-                "name": clone_slug,
-                "display_name": "vrf-克隆研判专员",
-                "description": "从 incident-triage 克隆创建",
+                "description": phishing_item["prefill"]["description"],
                 "tier": "on_demand",
                 "task_concurrency_limit": 2,
-                "enabled_toolsets": ["openviking_search", "web_search"],
-                "shared_skills": ["siem-alert-triage-sop"],
-                "bound_kb_ids": ["kb-soc-runbooks"],
-                "creation_mode": "clone",
-                "source_ref": "incident-triage",
+                "creation_mode": "derive",
+                "source_ref": "catalog:phishing-analyst",
             },
         )
-        assert r_cln.status_code == 200, r_cln.text
-        created_slugs.append(clone_slug)
-        cln_prof = r_cln.json()["profile"]
-        assert cln_prof["mcp_servers"] == [], cln_prof["mcp_servers"]
-        cln_mem_resp = (await client.get(f"/api/v1/profiles/{clone_slug}/memories")).json()
-        assert cln_mem_resp["viking_uri"] == f"viking://user/{clone_slug}/memories/", cln_mem_resp
-        assert cln_mem_resp["items"] == [], cln_mem_resp
+        assert r_drv.status_code == 200, r_drv.text
+        created_slugs.append((drv_slug, True))
+        drv_prof = r_drv.json()["profile"]
+        assert drv_prof["lineage_mode"] == "derived", drv_prof
+        assert drv_prof["derived_from"] == "phishing-analyst", drv_prof
+        assert drv_prof["bound_kb_ids"] == ["kb-soc-runbooks"], drv_prof["bound_kb_ids"]
+        # Independent empty OpenViking memory namespace
+        drv_mem = (await client.get(f"/api/v1/profiles/{drv_slug}/memories")).json()
+        assert drv_mem["viking_uri"] == f"viking://user/{drv_slug}/memories/", drv_mem
+        assert drv_mem["items"] == [], drv_mem
+        # Shared .env inherited with 0600 permissions and zero service tokens
+        drv_env = BRIDGE_DATA_DIR / "profiles" / drv_slug / ".env"
+        if drv_env.exists():
+            assert (os.stat(drv_env).st_mode & 0o777) == 0o600
+            env_txt = drv_env.read_text(encoding="utf-8")
+            assert "BRIDGE_SERVICE_TOKEN" not in env_txt and "OPENVIKING_API_KEY" not in env_txt
 
-        # 6. Adopt discovered native Hermes default profile if present on host
-        adopted_label = "skipped(no-native)"
-        default_native = next((n for n in natives if n["native_id"] == "hermes_default:default"), None)
-        if default_native:
-            adopt_slug = f"vrf-prof-adp-{ts}"
-            prefill = default_native["prefill"]
+        # 5. Check per-module upstream diff API & detach_lineage action on derived profile
+        r_diff = await client.get(f"/api/v1/profiles/{drv_slug}/upstream-diff")
+        assert r_diff.status_code == 200, r_diff.text
+        diff_data = r_diff.json().get("diff") or {}
+        assert {"prompts", "tools_mcp", "skills"}.issubset(diff_data.keys()), diff_data.keys()
+        assert diff_data["lineage_mode"] == "derived", diff_data
+
+        r_detach = await client.post(
+            f"/api/v1/profiles/{drv_slug}/upstream-action",
+            json={"action": "detach_lineage"},
+        )
+        assert r_detach.status_code == 200, r_detach.text
+        assert r_detach.json()["profile"]["lineage_mode"] == "standalone", r_detach.json()
+
+        # 6. Direct-reference adopt of host native ~/.hermes default + safe unbind (never delete ~/.hermes)
+        default_item = by_id.get("hermes_default:default")
+        if default_item and not default_item.get("already_managed"):
             r_adp = await client.post(
                 "/api/v1/profiles",
                 json={
-                    "name": adopt_slug,
-                    "display_name": "vrf-纳管原生Default",
-                    "description": prefill["description"],
+                    "name": "default",
+                    "display_name": "Hermes 原生 Default",
                     "tier": "on_demand",
                     "task_concurrency_limit": 2,
-                    "model": prefill["model"],
-                    "provider_id": prefill["provider_id"],
-                    "reasoning_effort": prefill["reasoning_effort"],
-                    "agents_md": prefill["agents_md"],
-                    "soul_md": prefill["soul_md"],
-                    "enabled_toolsets": prefill["enabled_toolsets"],
-                    "shared_skills": [],
-                    "bound_kb_ids": [],
                     "creation_mode": "adopt_native",
                     "source_ref": "hermes_default:default",
                 },
             )
             assert r_adp.status_code == 200, r_adp.text
-            created_slugs.append(adopt_slug)
             adp_prof = r_adp.json()["profile"]
-            assert adp_prof["mcp_servers"] == [], adp_prof["mcp_servers"]
-            adp_mem_resp = (await client.get(f"/api/v1/profiles/{adopt_slug}/memories")).json()
-            assert adp_mem_resp["viking_uri"] == f"viking://user/{adopt_slug}/memories/", adp_mem_resp
-            assert adp_mem_resp["items"] == [], adp_mem_resp
-            adopted_label = adopt_slug
-    finally:
-        for s in created_slugs:
-            await client.delete(f"/api/v1/profiles/{s}")
+            assert adp_prof["direct_reference"] is True and adp_prof["name"] == "default", adp_prof
+            try:
+                # Trying to delete default files must be rejected with 400
+                r_del_forbid = await client.delete("/api/v1/profiles/default?delete_files=true")
+                assert r_del_forbid.status_code == 400 and r_del_forbid.json()["code"] == "BAD_REQUEST", (
+                    r_del_forbid.status_code,
+                    r_del_forbid.text,
+                )
+            finally:
+                # Safe unbind must succeed without removing host ~/.hermes
+                r_unbind = await client.delete("/api/v1/profiles/default")
+                assert r_unbind.status_code == 200 and r_unbind.json().get("action") == "unbound", r_unbind.text
+            hermes_home = Path(os.getenv("HERMES_NATIVE_HOME", str(Path.home() / ".hermes"))).expanduser()
+            assert hermes_home.is_dir(), f"host {hermes_home} must stay intact after unbind"
+            adopted_default_label = "default(direct_ref+safe_unbind)"
 
-    return f"sources=6 presets/{len(natives)} native, verified preset={preset_slug}, clone={clone_slug}, adopt={adopted_label} (0 MCP secrets & isolated memories)"
+            # 7. Derive from host native default via Hermes Dashboard API (or CLI fallback)
+            hd_slug = f"vrf-prof-hd-{ts}"
+            r_hd = await client.post(
+                "/api/v1/profiles",
+                json={
+                    "name": hd_slug,
+                    "display_name": "vrf-原生Default派生",
+                    "tier": "on_demand",
+                    "task_concurrency_limit": 2,
+                    "creation_mode": "derive",
+                    "source_ref": "hermes_default:default",
+                },
+            )
+            assert r_hd.status_code == 200, r_hd.text
+            created_slugs.append((hd_slug, True))
+            hd_prof = r_hd.json()["profile"]
+            assert hd_prof["lineage_mode"] == "derived" and hd_prof["derived_from"] == "default", hd_prof
+            derived_host_label = hd_slug
+    finally:
+        for s, del_files in created_slugs:
+            q = "?delete_files=true" if del_files else ""
+            await client.delete(f"/api/v1/profiles/{s}{q}")
+
+    return (
+        f"native={summary.get('catalog_count', 0)} catalog/{len(items)} total, "
+        f"derived={drv_slug}(diff+detach_ok), host_adopt={adopted_default_label}, host_derive={derived_host_label}"
+    )
 
 
 # ==================== Suite C: Conversations, Deep-Link & WS Streaming ====================
@@ -1989,7 +2012,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-B3", "profile", "Profile 生命周期", "AGENTS.md / SOUL.md 在线编辑落盘", tc_b3_update_prompts),
         ("TC-B4", "profile", "Profile 生命周期", "高危工具授予触发高危管理审计", tc_b4_high_risk_tool_audit),
         ("TC-B5", "profile", "Profile 生命周期", "Profile 立即重启生效与删除清理", tc_b5_restart_and_delete_profile),
-        ("TC-B6", "profile", "Profile 生命周期", "内置预设派生、已有克隆与原生 Hermes Profile 纳管隔离校验", tc_b6_profile_creation_sources_and_modes),
+        ("TC-B6", "profile", "Profile 生命周期", "真实原生/Distribution Profile 纳管解绑、派生与分模块上游比对接口校验", tc_b6_profile_native_distribution_and_upstream_sync),
         ("TC-C1", "chat", "对话与 WS 透传", "告警深链创建会话并预填上下文", tc_c1_deeplink_conversation),
         ("TC-C2", "chat", "对话与 WS 透传", "真实 Hermes ACP 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),

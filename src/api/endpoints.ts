@@ -10,17 +10,20 @@ import type {
   McpServerItem,
   MessageItem,
   MgmtAuditItem,
+  NativeProfilesPayload,
   OpenVikingHealthInfo,
   OpenVikingMemoryItem,
   PermissionLogItem,
   PlatformMePayload,
   ProfileCreationMode,
-  ProfileCreationSourcesPayload,
   ProfileItem,
+  ProfileUpstreamDiffPayload,
   ProviderItem,
   RecallHitItem,
   RuntimeProcessItem,
   SharedSkillItem,
+  UpstreamSyncRequest,
+  UpstreamSyncResult,
   SwarmCreatePayload,
   SwarmDetail,
   SwarmListItem,
@@ -70,8 +73,8 @@ export const platformApi = {
 
   // 2. Profiles (1 Agent = 1 Profile)
   listProfiles: () => apiRequest<{ items: ProfileItem[] }>('/api/v1/profiles'),
-  listProfileCreationSources: () =>
-    apiRequest<ProfileCreationSourcesPayload>('/api/v1/profiles/sources'),
+  listNativeProfiles: () =>
+    apiRequest<NativeProfilesPayload>('/api/v1/profiles/native'),
   createProfile: (payload: {
     name: string;
     display_name: string;
@@ -94,11 +97,30 @@ export const platformApi = {
       profile: ProfileItem;
       creation_mode?: ProfileCreationMode;
       source_ref?: string | null;
-      imported_native_skills?: string[];
+      derive_channel?: string | null;
+      direct_reference?: boolean;
+      installed_skills?: string[];
     }>('/api/v1/profiles', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getProfileUpstreamDiff: (name: string) =>
+    apiRequest<{ diff: ProfileUpstreamDiffPayload }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}/upstream-diff`
+    ),
+  syncProfileUpstream: (name: string, payload: UpstreamSyncRequest) =>
+    apiRequest<{ profile: ProfileItem; sync: UpstreamSyncResult }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}/upstream-sync`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  performProfileUpstreamAction: (
+    name: string,
+    action: 'ignore_version' | 'detach_lineage'
+  ) =>
+    apiRequest<{ profile: ProfileItem; action: string; ignored_version?: string }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}/upstream-action`,
+      { method: 'POST', body: JSON.stringify({ action }) }
+    ),
   updateProfile: (
     name: string,
     payload: Partial<
@@ -124,10 +146,11 @@ export const platformApi = {
       `/api/v1/profiles/${encodeURIComponent(name)}`,
       { method: 'PATCH', body: JSON.stringify(payload) }
     ),
-  deleteProfile: (name: string) =>
-    apiRequest<{ ok: boolean }>(`/api/v1/profiles/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-    }),
+  deleteProfile: (name: string, deleteFiles = false) =>
+    apiRequest<{ ok: boolean; action?: 'unbound' | 'deleted'; direct_reference?: boolean }>(
+      `/api/v1/profiles/${encodeURIComponent(name)}?delete_files=${deleteFiles ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
   restartProfile: (name: string) =>
     apiRequest<{ profile: ProfileItem }>(
       `/api/v1/profiles/${encodeURIComponent(name)}/restart`,

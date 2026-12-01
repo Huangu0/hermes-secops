@@ -70,13 +70,17 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
     (
         "profile",
         [
+            "profiles_catalog/",
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/process_pool.py",
             "bridge/storage.py",
             "bridge/config.py",
+            "bridge/hermes_dashboard_client.py",
+            "bridge/profile_distribution.py",
             "src/components/AgentsView.vue",
+            "src/components/ProfileUpstreamSyncDrawer.vue",
             "src/components/ModelsConfig.vue",
         ],
         ["L0", "L1", "L3", "L4"],
@@ -473,6 +477,7 @@ def cmd_cleanup() -> int:
 
     removed: Dict[str, int] = {
         "profiles": 0,
+        "native_bindings": 0,
         "conversations": 0,
         "tasks": 0,
         "swarms": 0,
@@ -487,6 +492,15 @@ def cmd_cleanup() -> int:
     if profiles_dir.exists():
         for d in profiles_dir.iterdir():
             if d.is_dir() and d.name.startswith("vrf-"):
+                shutil.rmtree(d, ignore_errors=True)
+                removed["profiles"] += 1
+
+    # 1a. Remove leftover vrf- derived profiles under ~/.hermes/profiles/ (never touch default or non-vrf)
+    hermes_native_home = Path(os.getenv("HERMES_NATIVE_HOME", str(Path.home() / ".hermes"))).expanduser()
+    hermes_native_profiles = hermes_native_home / "profiles"
+    if hermes_native_profiles.exists():
+        for d in hermes_native_profiles.iterdir():
+            if d.is_dir() and d.name.startswith("vrf-") and d.name != "default":
                 shutil.rmtree(d, ignore_errors=True)
                 removed["profiles"] += 1
 
@@ -562,6 +576,24 @@ def cmd_cleanup() -> int:
                             cur.execute(
                                 "UPDATE kv_state SET value = ? WHERE key = 'swarm_templates'",
                                 (json.dumps(kept_tpls, ensure_ascii=False),),
+                            )
+                except Exception:
+                    pass
+
+            # Scrub any vrf- native_profile_bindings entries from kv_state
+            bind_row = cur.execute("SELECT value FROM kv_state WHERE key = 'native_profile_bindings'").fetchone()
+            if bind_row:
+                try:
+                    bindings = json.loads(bind_row[0])
+                    if isinstance(bindings, dict):
+                        kept_bindings = {
+                            k: v for k, v in bindings.items() if not str(k).startswith("vrf-")
+                        }
+                        if len(kept_bindings) != len(bindings):
+                            removed["native_bindings"] += len(bindings) - len(kept_bindings)
+                            cur.execute(
+                                "UPDATE kv_state SET value = ? WHERE key = 'native_profile_bindings'",
+                                (json.dumps(kept_bindings, ensure_ascii=False),),
                             )
                 except Exception:
                     pass

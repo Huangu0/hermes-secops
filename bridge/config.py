@@ -32,6 +32,10 @@ class BridgeSettings:
     swarm_dispatch_interval_sec: float = 3.0
     swarm_default_timeout_sec: int = 900
     hermes_native_home: Optional[Path] = None
+    profiles_catalog_dir: Optional[Path] = None
+    hermes_dashboard_url: str = ""
+    hermes_dashboard_token: str = ""
+    hermes_dashboard_autostart: bool = True
 
 
 def _resolve_hermes_bin(raw_acp_cmd: str) -> str:
@@ -108,6 +112,20 @@ def load_bridge_settings() -> BridgeSettings:
         if raw_native_home
         else (Path.home() / ".hermes").resolve()
     )
+    raw_catalog_dir = os.getenv("PROFILES_CATALOG_DIR", "").strip()
+    profiles_catalog_dir = (
+        Path(raw_catalog_dir).expanduser().resolve()
+        if raw_catalog_dir
+        else (Path(__file__).resolve().parent.parent / "profiles_catalog").resolve()
+    )
+    hermes_dashboard_url = os.getenv("HERMES_DASHBOARD_URL", "").strip().rstrip("/")
+    hermes_dashboard_token = os.getenv("HERMES_DASHBOARD_SESSION_TOKEN", "").strip()
+    hermes_dashboard_autostart = os.getenv("HERMES_DASHBOARD_AUTOSTART", "true").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
     return BridgeSettings(
         host=host,
@@ -134,6 +152,10 @@ def load_bridge_settings() -> BridgeSettings:
         swarm_dispatch_interval_sec=swarm_dispatch_interval_sec,
         swarm_default_timeout_sec=swarm_default_timeout_sec,
         hermes_native_home=hermes_native_home,
+        profiles_catalog_dir=profiles_catalog_dir,
+        hermes_dashboard_url=hermes_dashboard_url,
+        hermes_dashboard_token=hermes_dashboard_token,
+        hermes_dashboard_autostart=hermes_dashboard_autostart,
     )
 
 

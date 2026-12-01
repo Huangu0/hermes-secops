@@ -4,10 +4,10 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
-  Copy,
   Database,
   FolderSearch,
-  Layers,
+  GitBranch,
+  GitCompare,
   Play,
   Plus,
   RefreshCw,
@@ -16,16 +16,17 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-vue-next';
 import { platformApi } from '../api/endpoints';
+import ProfileUpstreamSyncDrawer from './ProfileUpstreamSyncDrawer.vue';
 import type {
   KnowledgeBaseItem,
-  NativeDiscoveredProfileItem,
+  NativeProfileItem,
+  NativeProfilesPayload,
   ProfileCreationMode,
-  ProfileCreationSourcesPayload,
   ProfileItem,
-  ProfilePresetSourceItem,
   ProviderItem,
   SharedSkillItem,
   ToolsetMetadataItem,
@@ -44,20 +45,31 @@ const sharedSkills = ref<SharedSkillItem[]>([]);
 const knowledgeBases = ref<KnowledgeBaseItem[]>([]);
 const providers = ref<ProviderItem[]>([]);
 
-// Create Profile Drawer (strictly 1 Agent = 1 Profile, NO lightweight agents)
+// Create Profile Drawer (strictly 1 Agent = 1 Real Native Hermes Profile)
 const showCreateDrawer = ref(false);
-const createDrawerTab = ref<'preset' | 'adopt_native' | 'blank'>('preset');
-const presetSourceGroup = ref<'builtin' | 'existing'>('builtin');
+const createDrawerTab = ref<ProfileCreationMode>('adopt_native');
+const nativeScopeFilter = ref<'all' | 'catalog' | 'host'>('all');
 const loadingSources = ref(false);
 const sourcesError = ref<string | null>(null);
-const profileSources = ref<ProfileCreationSourcesPayload>({
-  builtin_presets: [],
-  existing_profiles: [],
-  native_profiles: [],
+const nativeCatalog = ref<NativeProfilesPayload>({
+  items: [],
+  summary: {
+    total: 0,
+    catalog_count: 0,
+    host_native_count: 0,
+    platform_count: 0,
+    adoptable_count: 0,
+  },
 });
-const selectedPresetSource = ref<ProfilePresetSourceItem | null>(null);
-const selectedNativeSource = ref<NativeDiscoveredProfileItem | null>(null);
+const selectedNativeItem = ref<NativeProfileItem | null>(null);
 const creatingProfile = ref(false);
+
+// Upstream Diff & Manual Module Sync Drawer (Option 3 Distribution + Opt-In Derived)
+const upstreamSyncTargetName = ref<string | null>(null);
+
+// Safe Unbind / Delete dialog for Direct-Reference Native Profiles
+const removeTarget = ref<ProfileItem | null>(null);
+const removingProfile = ref(false);
 
 const DEFAULT_AGENTS_MD =
   '# 职责规范 (AGENTS.md)\n\n- 严格遵循最小权限只读原则，禁止执行阻断或隔离处置动作。\n';
@@ -108,6 +120,10 @@ const editingProfile = computed(
   () => profiles.value.find((p) => p.name === editingProfileName.value) || null
 );
 
+const upstreamSyncTarget = computed(
+  () => profiles.value.find((p) => p.name === upstreamSyncTargetName.value) || null
+);
+
 const allModels = computed(() =>
   providers.value.flatMap((p) =>
     p.models
@@ -141,41 +157,49 @@ const createSlugConflict = computed(() => {
 });
 
 const createSlugLocked = computed(
-  () =>
-    createDrawerTab.value === 'adopt_native' &&
-    Boolean(selectedNativeSource.value?.in_place_adopt)
+  () => createDrawerTab.value === 'adopt_native' && Boolean(selectedNativeItem.value)
 );
 
-const activePresetList = computed(() =>
-  presetSourceGroup.value === 'builtin'
-    ? profileSources.value.builtin_presets
-    : profileSources.value.existing_profiles
-);
+const visibleNativeItems = computed(() => {
+  const items = nativeCatalog.value.items.filter((item) => {
+    if (createDrawerTab.value === 'adopt_native') {
+      return item.source_scope !== 'platform_profiles';
+    }
+    return item.can_derive;
+  });
+  if (nativeScopeFilter.value === 'catalog') {
+    return items.filter((i) => i.source_scope === 'catalog_distribution');
+  }
+  if (nativeScopeFilter.value === 'host') {
+    return items.filter(
+      (i) =>
+        i.source_scope === 'hermes_home_default' ||
+        i.source_scope === 'hermes_home_profiles' ||
+        i.source_scope === 'bridge_profiles_dir'
+    );
+  }
+  return items;
+});
 
-const unmanagedNativeCount = computed(
-  () => profileSources.value.native_profiles.filter((n) => !n.already_managed).length
-);
+const adoptableNativeCount = computed(() => nativeCatalog.value.summary.adoptable_count);
 
 const activeSourceLabel = computed(() => {
-  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
-    return selectedPresetSource.value.source_kind === 'existing_profile'
-      ? `克隆已有智能体：${selectedPresetSource.value.display_name} (${selectedPresetSource.value.source_profile})`
-      : `内置预设蓝图：${selectedPresetSource.value.display_name}`;
+  if (!selectedNativeItem.value) return '';
+  if (createDrawerTab.value === 'adopt_native') {
+    return selectedNativeItem.value.direct_reference_on_adopt
+      ? `直接引用原生目录：${selectedNativeItem.value.display_name} (${selectedNativeItem.value.slug})`
+      : `仓库 Distribution 原生 Profile：${selectedNativeItem.value.display_name} (v${selectedNativeItem.value.version || '1.0.0'})`;
   }
-  if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
-    return `原生 Hermes Profile：${selectedNativeSource.value.display_label}`;
+  if (createDrawerTab.value === 'derive') {
+    return `从原生母本派生：${selectedNativeItem.value.display_name} (${selectedNativeItem.value.slug})`;
   }
   return '';
 });
 
 const createSubmitLabel = computed(() => {
   if (creatingProfile.value) return '正在创建...';
-  if (createDrawerTab.value === 'adopt_native') return '纳管并创建 Profile';
-  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
-    return selectedPresetSource.value.source_kind === 'existing_profile'
-      ? '克隆创建 Profile'
-      : '基于预设创建 Profile';
-  }
+  if (createDrawerTab.value === 'adopt_native') return '纳入原生 Profile';
+  if (createDrawerTab.value === 'derive') return '从母本派生新 Profile';
   return '创建空白 Profile';
 });
 
@@ -250,8 +274,7 @@ function buildNonConflictingSlug(baseSlug: string): string {
 }
 
 function resetCreateFormToBlank() {
-  selectedPresetSource.value = null;
-  selectedNativeSource.value = null;
+  selectedNativeItem.value = null;
   createForm.value = {
     name: '',
     display_name: '',
@@ -270,56 +293,25 @@ function resetCreateFormToBlank() {
   };
 }
 
-function applyPresetSource(src: ProfilePresetSourceItem) {
-  selectedPresetSource.value = src;
-  selectedNativeSource.value = null;
-  const availableModelIds = new Set(allModels.value.map((m) => m.id));
-  const resolvedModel =
-    availableModelIds.size === 0 || availableModelIds.has(src.model)
-      ? src.model
-      : allModels.value[0].id;
-  const existingSkillNames = new Set(sharedSkills.value.map((s) => s.name));
-  const existingKbIds = new Set(knowledgeBases.value.map((k) => k.id));
-
-  createForm.value = {
-    name: buildNonConflictingSlug(src.suggested_slug),
-    display_name:
-      src.source_kind === 'existing_profile'
-        ? `${src.display_name}（派生）`
-        : src.display_name,
-    description: src.description,
-    tier: src.tier,
-    task_concurrency_limit: src.task_concurrency_limit,
-    model: resolvedModel,
-    provider_id: src.provider_id || 'prov-internal-gateway',
-    reasoning_effort: src.reasoning_effort,
-    use_default_tools: false,
-    enabled_toolsets: [...src.enabled_toolsets],
-    shared_skills: src.shared_skills.filter(
-      (s) => existingSkillNames.size === 0 || existingSkillNames.has(s)
-    ),
-    agents_md: src.agents_md,
-    soul_md: src.soul_md,
-    bound_kb_ids: src.bound_kb_ids.filter(
-      (k) => existingKbIds.size === 0 || existingKbIds.has(k)
-    ),
-  };
-}
-
-function applyNativeSource(item: NativeDiscoveredProfileItem) {
-  if (item.already_managed) return;
-  selectedNativeSource.value = item;
-  selectedPresetSource.value = null;
+function applyNativeItem(item: NativeProfileItem, mode: ProfileCreationMode = createDrawerTab.value) {
+  if (mode === 'adopt_native' && !item.can_adopt) return;
+  selectedNativeItem.value = item;
   const pf = item.prefill;
   const availableModelIds = new Set(allModels.value.map((m) => m.id));
   const resolvedModel =
     availableModelIds.size === 0 || availableModelIds.has(pf.model)
       ? pf.model
       : allModels.value[0].id;
+  const existingSkillNames = new Set(sharedSkills.value.map((s) => s.name));
+  const existingKbIds = new Set(knowledgeBases.value.map((k) => k.id));
 
   createForm.value = {
-    name: item.in_place_adopt ? item.slug : buildNonConflictingSlug(pf.name || item.slug),
-    display_name: pf.display_name,
+    name:
+      mode === 'adopt_native'
+        ? item.slug
+        : buildNonConflictingSlug(`${item.slug}-custom`),
+    display_name:
+      mode === 'derive' ? `${pf.display_name}（派生）` : pf.display_name,
     description: pf.description,
     tier: pf.tier,
     task_concurrency_limit: pf.task_concurrency_limit,
@@ -328,20 +320,26 @@ function applyNativeSource(item: NativeDiscoveredProfileItem) {
     reasoning_effort: pf.reasoning_effort,
     use_default_tools: false,
     enabled_toolsets: [...pf.enabled_toolsets],
-    shared_skills: [...pf.shared_skills],
+    shared_skills: pf.shared_skills.filter(
+      (s) => existingSkillNames.size === 0 || existingSkillNames.has(s)
+    ),
     agents_md: pf.agents_md,
     soul_md: pf.soul_md,
-    bound_kb_ids: [...pf.bound_kb_ids],
+    bound_kb_ids: pf.bound_kb_ids.filter(
+      (k) => existingKbIds.size === 0 || existingKbIds.has(k)
+    ),
   };
 }
 
+function switchToDeriveFrom(item: NativeProfileItem) {
+  createDrawerTab.value = 'derive';
+  applyNativeItem(item, 'derive');
+}
+
 function resetToSelectedSource() {
-  if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
-    applyPresetSource(selectedPresetSource.value);
-    emit('toast', '已恢复当前来源的默认预填配置', 'info');
-  } else if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
-    applyNativeSource(selectedNativeSource.value);
-    emit('toast', '已恢复原生 Profile 解析出的默认配置', 'info');
+  if (selectedNativeItem.value) {
+    applyNativeItem(selectedNativeItem.value, createDrawerTab.value);
+    emit('toast', '已恢复当前原生 Profile 的默认预填配置', 'info');
   }
 }
 
@@ -350,35 +348,39 @@ function applyDefaultCreateTools() {
   emit('toast', `已恢复 ${createForm.value.enabled_toolsets.length} 项平台默认只读工具`, 'info');
 }
 
-async function loadProfileCreationSources() {
+async function loadNativeProfiles() {
   loadingSources.value = true;
   sourcesError.value = null;
   try {
-    profileSources.value = await platformApi.listProfileCreationSources();
+    nativeCatalog.value = await platformApi.listNativeProfiles();
   } catch (err) {
     sourcesError.value =
-      err instanceof Error ? err.message : '加载内置预设与原生 Profile 来源失败';
+      err instanceof Error ? err.message : '加载原生 Hermes Profile 列表失败';
   } finally {
     loadingSources.value = false;
   }
 }
 
-async function openCreateDrawer(initialTab: 'preset' | 'adopt_native' | 'blank' = 'preset') {
+async function openCreateDrawer(initialTab: ProfileCreationMode = 'adopt_native') {
   createDrawerTab.value = initialTab;
-  presetSourceGroup.value = 'builtin';
+  nativeScopeFilter.value = 'all';
   resetCreateFormToBlank();
   showCreateDrawer.value = true;
-  await loadProfileCreationSources();
+  await loadNativeProfiles();
 }
 
-function switchCreateTab(tab: 'preset' | 'adopt_native' | 'blank') {
+function switchCreateTab(tab: ProfileCreationMode) {
   createDrawerTab.value = tab;
   if (tab === 'blank') {
     resetCreateFormToBlank();
-  } else if (tab === 'preset') {
-    selectedNativeSource.value = null;
-  } else if (tab === 'adopt_native') {
-    selectedPresetSource.value = null;
+    return;
+  }
+  if (selectedNativeItem.value) {
+    if (tab === 'adopt_native' && !selectedNativeItem.value.can_adopt) {
+      resetCreateFormToBlank();
+    } else {
+      applyNativeItem(selectedNativeItem.value, tab);
+    }
   }
 }
 
@@ -392,8 +394,17 @@ function jumpToManagedProfile(slug: string) {
 async function handleCreateProfile() {
   const slug = createForm.value.name.trim().toLowerCase();
   const displayName = createForm.value.display_name.trim();
-  if (createDrawerTab.value === 'adopt_native' && !selectedNativeSource.value) {
-    emit('toast', '请先在上方选择一个未纳管的原生 Hermes Profile', 'warn');
+  if (
+    (createDrawerTab.value === 'adopt_native' || createDrawerTab.value === 'derive') &&
+    !selectedNativeItem.value
+  ) {
+    emit(
+      'toast',
+      createDrawerTab.value === 'adopt_native'
+        ? '请先在上方选择一个未纳管的原生 Profile'
+        : '请先在上方选择一个原生 Profile 作为派生母本',
+      'warn'
+    );
     return;
   }
   if (!slug || !displayName) {
@@ -409,16 +420,11 @@ async function handleCreateProfile() {
     return;
   }
 
-  let creationMode: ProfileCreationMode = 'blank';
-  let sourceRef: string | undefined;
-  if (createDrawerTab.value === 'adopt_native' && selectedNativeSource.value) {
-    creationMode = 'adopt_native';
-    sourceRef = selectedNativeSource.value.native_id;
-  } else if (createDrawerTab.value === 'preset' && selectedPresetSource.value) {
-    creationMode =
-      selectedPresetSource.value.source_kind === 'existing_profile' ? 'clone' : 'preset';
-    sourceRef = selectedPresetSource.value.preset_id;
-  }
+  const creationMode: ProfileCreationMode = createDrawerTab.value;
+  const sourceRef =
+    creationMode !== 'blank' && selectedNativeItem.value
+      ? selectedNativeItem.value.source_id
+      : undefined;
 
   creatingProfile.value = true;
   try {
@@ -437,18 +443,55 @@ async function handleCreateProfile() {
     resetCreateFormToBlank();
     const modeHint =
       creationMode === 'adopt_native'
-        ? '已纳管原生 Profile'
-        : creationMode === 'clone'
-          ? '已克隆创建 Profile'
-          : creationMode === 'preset'
-            ? '已基于内置预设创建 Profile'
-            : '已新建 Profile';
+        ? res.direct_reference
+          ? '已直接引用纳入原生 Profile'
+          : '已纳入仓库 Distribution 原生 Profile'
+        : creationMode === 'derive'
+          ? '已从原生母本派生新 Profile'
+          : '已空白新建 Profile';
     emit('toast', `${modeHint} [${res.profile.name}] 并生成 Git 快照`, 'success');
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '创建失败', 'warn');
   } finally {
     creatingProfile.value = false;
   }
+}
+
+function handleProfileUpdatedFromSync(updated: ProfileItem) {
+  profiles.value = profiles.value.map((p) => (p.name === updated.name ? updated : p));
+  if (editingProfileName.value === updated.name) {
+    openConfigDrawer(updated);
+  }
+}
+
+function scopeBadgeLabel(scope: NativeProfileItem['source_scope']): string {
+  switch (scope) {
+    case 'catalog_distribution':
+      return '仓库内置';
+    case 'hermes_home_default':
+      return 'Hermes 默认';
+    case 'hermes_home_profiles':
+      return '宿主机原生';
+    case 'bridge_profiles_dir':
+      return '本地目录';
+    default:
+      return '平台已纳管';
+  }
+}
+
+function lineageMetaText(p: ProfileItem): string {
+  const st = p.upstream_status;
+  if (p.direct_reference || st?.direct_reference) {
+    return st?.derived_from ? `原生直连 · 派生自 ${st.derived_from}` : '原生目录直连';
+  }
+  if (st?.lineage_mode === 'managed') {
+    const ver = st.synced_version || st.upstream_version || '1.0.0';
+    return `仓库托管 · v${ver}`;
+  }
+  if (st?.lineage_mode === 'derived' && st.derived_from) {
+    return `派生自 ${st.derived_from}`;
+  }
+  return '独立 Profile';
 }
 
 async function handleSaveConfig() {
@@ -539,13 +582,29 @@ async function handleToggleEnabled(p: ProfileItem) {
   }
 }
 
-async function handleDeleteProfile(p: ProfileItem) {
+function requestRemoveProfile(p: ProfileItem) {
+  if (p.direct_reference || p.upstream_status?.direct_reference) {
+    removeTarget.value = p;
+  } else {
+    executeRemoveProfile(p, false);
+  }
+}
+
+async function executeRemoveProfile(p: ProfileItem, deleteFiles: boolean) {
+  removingProfile.value = true;
   try {
-    await platformApi.deleteProfile(p.name);
+    const res = await platformApi.deleteProfile(p.name, deleteFiles);
     profiles.value = profiles.value.filter((x) => x.name !== p.name);
-    emit('toast', `已删除 Profile [${p.name}]（已自动备份快照）`, 'warn');
+    removeTarget.value = null;
+    if (res.action === 'unbound') {
+      emit('toast', `已从平台解绑原生 Profile [${p.name}]（底层原生目录已完整保留）`, 'info');
+    } else {
+      emit('toast', `已删除 Profile [${p.name}]（已自动备份快照）`, 'warn');
+    }
   } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '删除失败', 'warn');
+    emit('toast', err instanceof Error ? err.message : '移除失败', 'warn');
+  } finally {
+    removingProfile.value = false;
   }
 }
 
@@ -580,10 +639,10 @@ onMounted(() => {
         <button
           type="button"
           class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          @click="openCreateDrawer('preset')"
+          @click="openCreateDrawer('adopt_native')"
         >
           <Plus class="w-4 h-4" />
-          新建 / 纳管 Profile 智能体
+          纳入 / 派生 Profile 智能体
         </button>
       </div>
     </div>
@@ -629,8 +688,8 @@ onMounted(() => {
                     {{ p.tier === 'resident' ? '常驻档' : '按需档' }}
                   </span>
                 </div>
-                <div class="text-[11.5px] font-mono text-slate-400">
-                  profile: {{ p.name }}
+                <div class="text-[11.5px] font-mono text-slate-400 truncate">
+                  profile: {{ p.name }} · {{ lineageMetaText(p) }}
                 </div>
               </div>
             </div>
@@ -691,6 +750,27 @@ onMounted(() => {
             <div>绑定知识库：{{ p.bound_kb_ids.length }} 个</div>
           </div>
 
+          <!-- Quiet Upstream Distribution Update Notice (Managed Profiles Only) -->
+          <div
+            v-if="
+              p.upstream_status?.lineage_mode === 'managed' &&
+              p.upstream_status?.has_updates &&
+              !p.upstream_status?.ignored
+            "
+            class="px-3 py-2 rounded-md bg-amber-50/80 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/50 text-[12px] text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2"
+          >
+            <span class="truncate font-mono tabular-nums">
+              上游可同步 {{ p.upstream_status.synced_version || '-' }} → {{ p.upstream_status.upstream_version }} · {{ p.upstream_status.pending_count }} 项差异
+            </span>
+            <button
+              type="button"
+              class="font-medium underline shrink-0 whitespace-nowrap"
+              @click="upstreamSyncTargetName = p.name"
+            >
+              查看差异
+            </button>
+          </div>
+
           <!-- Pending Restart Alert -->
           <div
             v-if="p.runtime.pending_config_change"
@@ -749,10 +829,11 @@ onMounted(() => {
               <button
                 type="button"
                 class="h-8 px-2 rounded text-[12px] text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30"
-                title="删除 Profile"
-                @click="handleDeleteProfile(p)"
+                :title="p.direct_reference ? '解绑原生 Profile' : '删除 Profile'"
+                @click="requestRemoveProfile(p)"
               >
-                <Trash2 class="w-3.5 h-3.5" />
+                <Unlink v-if="p.direct_reference" class="w-3.5 h-3.5" />
+                <Trash2 v-else class="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
@@ -774,9 +855,9 @@ onMounted(() => {
           class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-3 shrink-0"
         >
           <div>
-            <h2 class="text-[15px] font-semibold">创建或纳管 Hermes Profile 智能体</h2>
+            <h2 class="text-[15px] font-semibold">纳入或派生原生 Hermes Profile</h2>
             <p class="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
-              严格遵循 1 智能体 = 1 独立 Profile；继承工具、技能与知识库，绝不复制密钥且启用独立记忆空间
+              内置预设统一以真实落盘原生 Profile 管理；支持直接纳入（名称唯一）与基于 Hermes Dashboard 派生新实例
             </p>
           </div>
           <button
@@ -800,21 +881,6 @@ onMounted(() => {
             <button
               type="button"
               role="tab"
-              :aria-selected="createDrawerTab === 'preset'"
-              :class="[
-                'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
-                createDrawerTab === 'preset'
-                  ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
-              ]"
-              @click="switchCreateTab('preset')"
-            >
-              <Layers class="w-3.5 h-3.5 shrink-0" />
-              <span>内置预设 / 现有派生</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
               :aria-selected="createDrawerTab === 'adopt_native'"
               :class="[
                 'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
@@ -825,13 +891,28 @@ onMounted(() => {
               @click="switchCreateTab('adopt_native')"
             >
               <FolderSearch class="w-3.5 h-3.5 shrink-0" />
-              <span>纳管原生 Profile</span>
+              <span>纳入原生 Profile</span>
               <span
-                v-if="unmanagedNativeCount > 0"
+                v-if="adoptableNativeCount > 0"
                 class="font-mono tabular-nums text-[11px] opacity-80"
               >
-                ({{ unmanagedNativeCount }})
+                ({{ adoptableNativeCount }})
               </span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="createDrawerTab === 'derive'"
+              :class="[
+                'h-8 px-2.5 rounded-md text-[12.5px] font-medium transition-colors whitespace-nowrap inline-flex items-center justify-center gap-1.5',
+                createDrawerTab === 'derive'
+                  ? 'bg-white dark:bg-[#181b22] text-[#1476ff] dark:text-[#6ea8ff] shadow-2xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+              ]"
+              @click="switchCreateTab('derive')"
+            >
+              <GitBranch class="w-3.5 h-3.5 shrink-0" />
+              <span>从原生 Profile 派生</span>
             </button>
             <button
               type="button"
@@ -846,120 +927,58 @@ onMounted(() => {
               @click="switchCreateTab('blank')"
             >
               <Plus class="w-3.5 h-3.5 shrink-0" />
-              <span>从零新建</span>
+              <span>空白新建</span>
             </button>
           </div>
         </div>
 
         <div class="flex-1 overflow-y-auto p-5 space-y-5 text-[13px]">
-          <!-- Mode A: Built-in Presets & Existing Profile Cloning -->
-          <section v-if="createDrawerTab === 'preset'" class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
+          <!-- Unified Real On-Disk Native Profile Selector (Adopt & Derive) -->
+          <section v-if="createDrawerTab !== 'blank'" class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-1 p-0.5 rounded-md bg-slate-100 dark:bg-[#202532]">
                 <button
                   type="button"
                   :class="[
                     'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap',
-                    presetSourceGroup === 'builtin'
+                    nativeScopeFilter === 'all'
                       ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
                   ]"
-                  @click="presetSourceGroup = 'builtin'"
+                  @click="nativeScopeFilter = 'all'"
                 >
-                  内置安全预设 ({{ profileSources.builtin_presets.length }})
+                  全部真实原生 ({{ nativeCatalog.summary.total }})
                 </button>
                 <button
                   type="button"
                   :class="[
-                    'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap inline-flex items-center gap-1',
-                    presetSourceGroup === 'existing'
+                    'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap',
+                    nativeScopeFilter === 'catalog'
                       ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
                   ]"
-                  @click="presetSourceGroup = 'existing'"
+                  @click="nativeScopeFilter = 'catalog'"
                 >
-                  <Copy class="w-3 h-3" />
-                  <span>克隆已有智能体 ({{ profileSources.existing_profiles.length }})</span>
+                  仓库内置 Distribution ({{ nativeCatalog.summary.catalog_count }})
+                </button>
+                <button
+                  type="button"
+                  :class="[
+                    'px-2.5 py-1 rounded text-[12px] font-medium transition-colors whitespace-nowrap',
+                    nativeScopeFilter === 'host'
+                      ? 'bg-white dark:bg-[#181b22] text-slate-900 dark:text-slate-100 shadow-2xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+                  ]"
+                  @click="nativeScopeFilter = 'host'"
+                >
+                  宿主机原生 ({{ nativeCatalog.summary.host_native_count }})
                 </button>
               </div>
               <button
                 type="button"
                 class="text-[12px] text-slate-500 hover:text-[#1476ff] inline-flex items-center gap-1 whitespace-nowrap"
                 :disabled="loadingSources"
-                @click="loadProfileCreationSources"
-              >
-                <RefreshCw class="w-3 h-3" :class="loadingSources ? 'animate-spin' : ''" />
-                刷新来源
-              </button>
-            </div>
-
-            <div
-              v-if="sourcesError"
-              class="p-3 rounded-lg border border-rose-200 dark:border-rose-900/50 bg-rose-50/70 dark:bg-rose-950/20 text-[12px] text-rose-700 dark:text-rose-300 flex items-center justify-between gap-2"
-            >
-              <span>{{ sourcesError }}</span>
-              <button
-                type="button"
-                class="underline font-medium shrink-0"
-                @click="loadProfileCreationSources"
-              >
-                重试
-              </button>
-            </div>
-
-            <div v-else-if="loadingSources" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div
-                v-for="n in 4"
-                :key="n"
-                class="h-24 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50 dark:bg-[#14171d] animate-pulse"
-              />
-            </div>
-
-            <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <button
-                v-for="src in activePresetList"
-                :key="src.preset_id"
-                type="button"
-                :class="[
-                  'text-left p-3 rounded-lg border transition-colors flex flex-col justify-between gap-1.5',
-                  selectedPresetSource?.preset_id === src.preset_id
-                    ? 'border-[#1476ff] bg-[#1476ff]/6 dark:bg-[#3b8bff]/12'
-                    : 'border-slate-200 dark:border-[#2a2f3c] hover:border-slate-300 dark:hover:border-[#3d465c] bg-white dark:bg-[#14171d]',
-                ]"
-                @click="applyPresetSource(src)"
-              >
-                <div>
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-semibold text-[13px] text-slate-900 dark:text-slate-100 truncate">
-                      {{ src.display_name }}
-                    </span>
-                    <CheckCircle2
-                      v-if="selectedPresetSource?.preset_id === src.preset_id"
-                      class="w-4 h-4 text-[#1476ff] shrink-0"
-                    />
-                  </div>
-                  <p class="text-[11.5px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5 leading-relaxed">
-                    {{ src.description }}
-                  </p>
-                </div>
-                <div class="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                  {{ src.category }} · {{ src.tier === 'resident' ? '常驻档' : '按需档' }} · {{ src.enabled_toolsets.length }} 工具 · {{ src.shared_skills.length }} 技能 · {{ src.bound_kb_ids.length }} 知识库
-                </div>
-              </button>
-            </div>
-          </section>
-
-          <!-- Mode B: Adopt Native Hermes Profile -->
-          <section v-else-if="createDrawerTab === 'adopt_native'" class="space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div class="text-[12px] text-slate-500 dark:text-slate-400">
-                仅扫描服务端白名单目录（受控 profiles 目录与 Hermes 原生主目录），安全导入声明式配置
-              </div>
-              <button
-                type="button"
-                class="text-[12px] text-slate-500 hover:text-[#1476ff] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                :disabled="loadingSources"
-                @click="loadProfileCreationSources"
+                @click="loadNativeProfiles"
               >
                 <RefreshCw class="w-3 h-3" :class="loadingSources ? 'animate-spin' : ''" />
                 刷新扫描
@@ -974,110 +993,110 @@ onMounted(() => {
               <button
                 type="button"
                 class="underline font-medium shrink-0"
-                @click="loadProfileCreationSources"
+                @click="loadNativeProfiles"
               >
                 重试
               </button>
             </div>
 
-            <div v-else-if="loadingSources" class="space-y-2">
+            <div v-else-if="loadingSources" class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div
-                v-for="n in 2"
+                v-for="n in 4"
                 :key="n"
-                class="h-20 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50 dark:bg-[#14171d] animate-pulse"
+                class="h-24 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-slate-50 dark:bg-[#14171d] animate-pulse"
               />
             </div>
 
-            <div
-              v-else-if="profileSources.native_profiles.length === 0"
-              class="p-5 rounded-lg border border-dashed border-slate-300 dark:border-[#323846] text-center space-y-2"
-            >
-              <div class="text-[13px] font-medium text-slate-700 dark:text-slate-200">
-                未发现待纳管的原生 Hermes Profile
-              </div>
-              <p class="text-[12px] text-slate-500 dark:text-slate-400">
-                当运行环境存在 Hermes 默认 Profile（~/.hermes）或在 profiles/ 目录放入未注册的原生 Profile 后，点击「刷新扫描」即可发现并纳管。
-              </p>
-              <button
-                type="button"
-                class="mt-1 h-8 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] text-[12px] hover:bg-slate-50 dark:hover:bg-[#222733]"
-                @click="switchCreateTab('preset')"
-              >
-                改用内置安全预设派生
-              </button>
-            </div>
-
-            <div v-else class="space-y-2">
+            <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div
-                v-for="item in profileSources.native_profiles"
-                :key="item.native_id"
+                v-for="item in visibleNativeItems"
+                :key="item.source_id"
                 :class="[
-                  'p-3 rounded-lg border transition-colors flex items-start justify-between gap-3',
-                  item.already_managed
-                    ? 'border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171d]/60 opacity-80'
-                    : selectedNativeSource?.native_id === item.native_id
+                  'text-left p-3 rounded-lg border transition-colors flex flex-col justify-between gap-2',
+                  createDrawerTab === 'adopt_native' && !item.can_adopt
+                    ? 'border-slate-200 dark:border-[#2a2f3c] bg-slate-50/70 dark:bg-[#14171d]/60 opacity-85'
+                    : selectedNativeItem?.source_id === item.source_id
                       ? 'border-[#1476ff] bg-[#1476ff]/6 dark:bg-[#3b8bff]/12 cursor-pointer'
                       : 'border-slate-200 dark:border-[#2a2f3c] hover:border-slate-300 dark:hover:border-[#3d465c] bg-white dark:bg-[#14171d] cursor-pointer',
                 ]"
-                @click="!item.already_managed && applyNativeSource(item)"
+                @click="
+                  (createDrawerTab === 'derive' || item.can_adopt) && applyNativeItem(item)
+                "
               >
-                <div class="min-w-0 space-y-1">
-                  <div class="flex items-center gap-2">
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between gap-2">
                     <span class="font-semibold text-[13px] text-slate-900 dark:text-slate-100 truncate">
-                      {{ item.display_label }}
+                      {{ item.display_name }}
                     </span>
-                    <span class="text-[11px] font-mono text-slate-400">
-                      {{ item.slug }}
-                    </span>
+                    <CheckCircle2
+                      v-if="selectedNativeItem?.source_id === item.source_id"
+                      class="w-4 h-4 text-[#1476ff] shrink-0"
+                    />
                   </div>
-                  <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
+                  <div class="text-[11px] font-mono text-slate-400 truncate">
+                    {{ item.slug }} · {{ scopeBadgeLabel(item.source_scope) }}
+                    <span v-if="item.version"> · v{{ item.version }}</span>
+                  </div>
+                  <p class="text-[11.5px] text-slate-500 dark:text-slate-400 line-clamp-2 leading-relaxed">
                     {{ item.description }}
                   </p>
-                  <div class="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                    检测到：{{ item.detected_files.join(' / ') || '基础目录' }}
-                    <span v-if="item.local_skills.length"> · {{ item.local_skills.length }} 项本地技能</span>
-                    <span v-if="item.has_env_ignored"> · 已自动忽略源 .env 密钥</span>
-                  </div>
                 </div>
-                <div class="shrink-0 flex items-center gap-2">
-                  <button
-                    v-if="item.already_managed"
-                    type="button"
-                    class="h-7 px-2.5 rounded border border-slate-300 dark:border-[#343b4d] text-[11.5px] text-slate-600 dark:text-slate-300 hover:text-[#1476ff]"
-                    @click.stop="jumpToManagedProfile(item.slug)"
+
+                <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-[#232836]">
+                  <span class="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
+                    {{ item.skills.length }} 技能 · {{ item.upstream_mcp_count }} MCP
+                  </span>
+                  <div
+                    v-if="createDrawerTab === 'adopt_native' && item.already_managed"
+                    class="flex items-center gap-2 shrink-0"
                   >
-                    已纳管 · 去配置
-                  </button>
-                  <CheckCircle2
-                    v-else-if="selectedNativeSource?.native_id === item.native_id"
-                    class="w-4 h-4 text-[#1476ff]"
-                  />
+                    <button
+                      type="button"
+                      class="text-[11.5px] text-slate-500 hover:text-[#1476ff] whitespace-nowrap"
+                      @click.stop="jumpToManagedProfile(item.slug)"
+                    >
+                      去配置
+                    </button>
+                    <button
+                      type="button"
+                      class="text-[11.5px] font-medium text-[#1476ff] hover:underline whitespace-nowrap"
+                      @click.stop="switchToDeriveFrom(item)"
+                    >
+                      基于此派生
+                    </button>
+                  </div>
                   <span
                     v-else
-                    class="text-[12px] font-medium text-[#1476ff] dark:text-[#6ea8ff]"
+                    class="text-[11.5px] font-medium text-[#1476ff] dark:text-[#6ea8ff] shrink-0"
                   >
-                    选用
+                    {{ createDrawerTab === 'derive' ? '选为母本' : '纳入' }}
                   </span>
                 </div>
               </div>
             </div>
           </section>
 
-          <!-- Active Source & Isolation Banner -->
+          <!-- Active Source Banner -->
           <div
             v-if="activeSourceLabel"
             class="px-3.5 py-2.5 rounded-lg border border-slate-200 dark:border-[#2a2f3c] bg-[#f8fafd] dark:bg-[#14171d] flex flex-wrap items-center justify-between gap-2 text-[12px]"
           >
             <div class="text-slate-700 dark:text-slate-200">
               <span class="font-medium">{{ activeSourceLabel }}</span>
-              <span class="text-slate-500 dark:text-slate-400"> · 已自动预填下方配置，可自由微调后创建</span>
+              <span class="text-slate-500 dark:text-slate-400">
+                {{
+                  createDrawerTab === 'adopt_native'
+                    ? ' · 名称锁定为原生唯一标识，后续支持按模块手动比对上游更新'
+                    : ' · 将继承共享平台模型 Key、独立 OpenViking 记忆空间与弱血缘母本追溯'
+                }}
+              </span>
             </div>
             <button
               type="button"
               class="text-[12px] text-[#1476ff] hover:underline whitespace-nowrap shrink-0"
               @click="resetToSelectedSource"
             >
-              重置为来源默认
+              重置预填
             </button>
           </div>
 
@@ -1102,7 +1121,7 @@ onMounted(() => {
                   ]"
                 />
                 <p v-if="createSlugLocked" class="text-[11px] text-slate-500 mt-1">
-                  原地纳管受控目录内的原生 Profile 时标识与目录名保持一致。
+                  纳入原生 Profile 时，原生名称即为平台唯一标识，不可更改。
                 </p>
                 <p v-else-if="createSlugConflict" class="text-[11px] text-rose-500 mt-1">
                   标识 [{{ createForm.name }}] 已存在，请修改为新的唯一标识。
@@ -1317,7 +1336,7 @@ onMounted(() => {
           class="px-5 py-3.5 border-t border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-3 shrink-0"
         >
           <span class="text-[11.5px] text-slate-500 dark:text-slate-400 truncate">
-            安全保障：不拷贝源 .env / MCP 密钥 · 自动分配独立长期记忆空间
+            同平台共享模型 Key（0600 隔离） · 独立 OpenViking 长期记忆空间
           </span>
           <div class="flex items-center gap-2 shrink-0">
             <button
@@ -1351,23 +1370,52 @@ onMounted(() => {
         class="w-full max-w-2xl bg-white dark:bg-[#181b22] h-full flex flex-col border-l border-slate-200 dark:border-[#2a2f3c] shadow-2xl"
       >
         <div
-          class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between"
+          class="px-5 py-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-2"
         >
-          <div>
-            <h2 class="text-[15px] font-semibold">
+          <div class="min-w-0">
+            <h2 class="text-[15px] font-semibold truncate">
               配置能力 · {{ editingProfile.display_name }} ({{ editingProfile.name }})
             </h2>
             <p class="text-[12px] text-slate-500">
               变更自动走 Git 快照 + mgmt_audit；保存 ≠ 立即生效，需会话排空或立即重启 ACP 进程
             </p>
           </div>
-          <button
-            type="button"
-            class="w-8 h-8 rounded hover:bg-slate-100 dark:hover:bg-[#232836] flex items-center justify-center"
-            @click="editingProfileName = null"
-          >
-            <X class="w-4 h-4" />
-          </button>
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              v-if="
+                editingProfile.upstream_status?.lineage_mode === 'managed' ||
+                editingProfile.upstream_status?.lineage_mode === 'derived'
+              "
+              type="button"
+              class="h-8 px-2.5 rounded-md border border-slate-300 dark:border-[#343b4d] text-[12px] text-slate-700 dark:text-slate-200 hover:border-[#1476ff] hover:text-[#1476ff] inline-flex items-center gap-1.5 whitespace-nowrap"
+              @click="upstreamSyncTargetName = editingProfile.name"
+            >
+              <GitCompare class="w-3.5 h-3.5" />
+              <span>
+                {{
+                  editingProfile.upstream_status?.lineage_mode === 'derived'
+                    ? '与母本对比更新'
+                    : '与上游对比更新'
+                }}
+              </span>
+              <span
+                v-if="
+                  editingProfile.upstream_status?.lineage_mode === 'managed' &&
+                  editingProfile.upstream_status?.pending_count > 0
+                "
+                class="font-mono tabular-nums text-[11px] text-amber-600 dark:text-amber-400"
+              >
+                ({{ editingProfile.upstream_status.pending_count }})
+              </span>
+            </button>
+            <button
+              type="button"
+              class="w-8 h-8 rounded hover:bg-slate-100 dark:hover:bg-[#232836] flex items-center justify-center"
+              @click="editingProfileName = null"
+            >
+              <X class="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         <!-- Effective Banner -->
@@ -1723,5 +1771,66 @@ onMounted(() => {
         </div>
       </div>
     </div>
+    <!-- Safe Direct-Reference Native Profile Unbind Dialog -->
+    <div
+      v-if="removeTarget"
+      class="fixed inset-0 z-50 bg-slate-950/55 flex items-center justify-center p-4"
+      @click.self="removeTarget = null"
+    >
+      <div
+        class="w-full max-w-md rounded-xl bg-white dark:bg-[#1d212c] border border-slate-200 dark:border-[#343b4d] p-5 space-y-4 shadow-2xl"
+      >
+        <div class="flex items-start gap-3">
+          <Unlink class="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+          <div>
+            <h3 class="text-[15px] font-semibold">解绑原生引用 Profile？</h3>
+            <p class="text-[13px] text-slate-600 dark:text-slate-300 mt-1.5 leading-5">
+              <strong>{{ removeTarget.display_name }}</strong>
+              （<code class="font-mono">{{ removeTarget.name }}</code>）直接引用了宿主机 Hermes 原生目录。默认仅从平台解绑，完整保留底层原生文件。
+            </p>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <button
+            v-if="removeTarget.name !== 'default'"
+            type="button"
+            class="text-[12px] text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-50"
+            :disabled="removingProfile"
+            @click="executeRemoveProfile(removeTarget, true)"
+          >
+            同时删除底层原生目录
+          </button>
+          <span v-else class="text-[11.5px] text-slate-400">
+            default 原生目录受保护，仅支持解绑
+          </span>
+          <div class="flex items-center gap-2 ml-auto">
+            <button
+              type="button"
+              class="h-9 px-3.5 rounded-md border border-slate-300 dark:border-[#3b4254] text-[13px]"
+              :disabled="removingProfile"
+              @click="removeTarget = null"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium disabled:opacity-50"
+              :disabled="removingProfile"
+              @click="executeRemoveProfile(removeTarget, false)"
+            >
+              {{ removingProfile ? '处理中...' : '仅从平台解绑' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Distribution Per-Module Upstream Diff & Manual Sync Drawer -->
+    <ProfileUpstreamSyncDrawer
+      :profile="upstreamSyncTarget"
+      @close="upstreamSyncTargetName = null"
+      @updated="handleProfileUpdatedFromSync"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
   </div>
 </template>

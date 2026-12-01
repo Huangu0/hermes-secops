@@ -63,6 +63,22 @@ export interface McpServerItem {
   secret_configured: boolean;
   secret_masked: string;
   tools: string[];
+  origin?: 'upstream' | 'local';
+}
+
+export type ProfileLineageMode = 'managed' | 'derived' | 'standalone';
+
+export interface ProfileUpstreamStatus {
+  lineage_mode: ProfileLineageMode;
+  upstream_ref: string | null;
+  upstream_source_id: string | null;
+  derived_from: string | null;
+  direct_reference: boolean;
+  upstream_version: string | null;
+  synced_version: string | null;
+  has_updates: boolean;
+  pending_count: number;
+  ignored: boolean;
 }
 
 export interface ProfileItem {
@@ -85,41 +101,37 @@ export interface ProfileItem {
   bound_kb_ids: string[];
   mcp_servers: McpServerItem[];
   runtime: RuntimeStatusInfo;
+  lineage_mode?: ProfileLineageMode;
+  upstream_ref?: string | null;
+  upstream_source_id?: string | null;
+  derived_from?: string | null;
+  direct_reference?: boolean;
+  upstream_status?: ProfileUpstreamStatus;
 }
 
-export type ProfileCreationMode = 'blank' | 'preset' | 'clone' | 'adopt_native';
+export type ProfileCreationMode = 'adopt_native' | 'derive' | 'blank';
 
-export interface ProfilePresetSourceItem {
-  preset_id: string;
-  source_kind: 'builtin_preset' | 'existing_profile';
-  source_profile?: string;
+export interface NativeProfileItem {
+  source_id: string;
+  slug: string;
+  source_scope:
+    | 'catalog_distribution'
+    | 'hermes_home_default'
+    | 'hermes_home_profiles'
+    | 'bridge_profiles_dir'
+    | 'platform_profiles';
   category: string;
-  suggested_slug: string;
   display_name: string;
   description: string;
-  tier: 'resident' | 'on_demand';
-  task_concurrency_limit: number;
-  model: string;
-  provider_id: string;
-  reasoning_effort: ProfileItem['reasoning_effort'];
-  agents_md: string;
-  soul_md: string;
-  enabled_toolsets: string[];
-  shared_skills: string[];
-  bound_kb_ids: string[];
-}
-
-export interface NativeDiscoveredProfileItem {
-  native_id: string;
-  slug: string;
-  source_scope: 'bridge_profiles_dir' | 'hermes_home_default' | 'hermes_home_profiles';
-  display_label: string;
-  description: string;
+  version: string | null;
   already_managed: boolean;
-  in_place_adopt: boolean;
+  can_adopt: boolean;
+  can_derive: boolean;
+  direct_reference_on_adopt: boolean;
   detected_files: string[];
-  local_skills: string[];
-  has_env_ignored: boolean;
+  skills: string[];
+  upstream_mcp_count: number;
+  has_env: boolean;
   prefill: {
     name: string;
     display_name: string;
@@ -137,10 +149,111 @@ export interface NativeDiscoveredProfileItem {
   };
 }
 
-export interface ProfileCreationSourcesPayload {
-  builtin_presets: ProfilePresetSourceItem[];
-  existing_profiles: ProfilePresetSourceItem[];
-  native_profiles: NativeDiscoveredProfileItem[];
+export interface NativeProfilesPayload {
+  items: NativeProfileItem[];
+  summary: {
+    total: number;
+    catalog_count: number;
+    host_native_count: number;
+    platform_count: number;
+    adoptable_count: number;
+  };
+}
+
+export interface UpstreamDiffLine {
+  type: 'hunk' | 'add' | 'remove' | 'context';
+  text: string;
+}
+
+export interface UpstreamTextDiffModule {
+  key: 'agents_md' | 'soul_md';
+  filename: string;
+  status: 'unchanged' | 'upstream_updated' | 'local_only_modified' | 'conflict_both_modified';
+  has_change: boolean;
+  local_content?: string;
+  upstream_content?: string;
+  local_hash?: string;
+  upstream_hash?: string;
+  base_hash?: string;
+  diff_lines: UpstreamDiffLine[];
+}
+
+export interface UpstreamToolsDiff {
+  has_change: boolean;
+  added: string[];
+  removed: string[];
+  current_toolsets: string[];
+  upstream_toolsets: string[];
+  high_risk_added: string[];
+}
+
+export interface UpstreamMcpDiffItem {
+  id: string;
+  name: string;
+  category: string;
+  transport: string;
+  target: string;
+  tools: string[];
+  status: 'add' | 'update' | 'remove' | 'local_only_modified' | 'unchanged';
+  has_change: boolean;
+}
+
+export interface UpstreamSkillDiffItem {
+  skill_id: string;
+  status: 'add' | 'update' | 'conflict' | 'local_only_modified' | 'unchanged';
+  has_change: boolean;
+  local_content?: string;
+  upstream_content?: string;
+  upstream_hash?: string;
+  diff_lines: UpstreamDiffLine[];
+}
+
+export interface ProfileUpstreamDiffPayload {
+  profile: string;
+  lineage_mode: ProfileLineageMode;
+  upstream_ref: string;
+  upstream_source_id: string;
+  upstream_source_scope?: string;
+  upstream_version: string;
+  synced_version: string;
+  has_updates: boolean;
+  pending_count: number;
+  ignored?: boolean;
+  ignored_upstream_version?: string | null;
+  prompts: {
+    agents_md: UpstreamTextDiffModule;
+    soul_md: UpstreamTextDiffModule;
+  };
+  tools_mcp: {
+    tools: UpstreamToolsDiff;
+    mcps: UpstreamMcpDiffItem[];
+    protected_local_mcps: Array<{ id: string; name: string }>;
+  };
+  skills: {
+    items: UpstreamSkillDiffItem[];
+    local_only_skills: string[];
+  };
+}
+
+export interface UpstreamSyncRequest {
+  sync_agents_md: boolean;
+  sync_soul_md: boolean;
+  sync_tools: boolean;
+  mcp_ids: string[];
+  skill_ids: string[];
+}
+
+export interface UpstreamSyncResult {
+  pre_snapshot_id: string;
+  post_snapshot_id: string;
+  applied: {
+    agents_md: boolean;
+    soul_md: boolean;
+    tools: boolean;
+    mcp_ids: string[];
+    skill_ids: string[];
+  };
+  remaining_diff?: ProfileUpstreamDiffPayload;
 }
 
 export interface WorkbenchAgentItem {

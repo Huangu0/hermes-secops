@@ -34,6 +34,7 @@ RUN /opt/hermes/.venv/bin/hermes --version && \
 COPY backend/__init__.py ./backend/__init__.py
 COPY backend/errors.py ./backend/errors.py
 COPY bridge ./bridge
+COPY profiles_catalog ./profiles_catalog
 COPY docker/agent-runtime/entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && mkdir -p /data/bridge
 

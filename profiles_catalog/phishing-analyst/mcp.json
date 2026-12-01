@@ -1,0 +1,14 @@
+[
+  {
+    "id": "mcp-mail-gateway-readonly",
+    "name": "mail-gateway-readonly-mcp",
+    "category": "ThreatIntel",
+    "transport": "http",
+    "target": "http://127.0.0.1:19103/mcp",
+    "status": "connected",
+    "origin": "upstream",
+    "secret_configured": false,
+    "secret_masked": "",
+    "tools": ["parse_eml_headers", "lookup_domain_reputation"]
+  }
+]

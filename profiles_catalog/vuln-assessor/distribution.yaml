@@ -1,0 +1,27 @@
+name: vuln-assessor
+version: 1.0.0
+category: 漏洞评估
+display_name: 漏洞评估与补丁优先级顾问
+description: 负责 CVE 影响面评估、利用链可达性分析、临时缓解策略与修复优先级排序。
+hermes_requires: ">=0.23.1"
+tier: on_demand
+task_concurrency_limit: 3
+model: deepseek-r1-secops
+provider_id: prov-internal-gateway
+reasoning_effort: Medium
+enabled_toolsets:
+  - openviking_search
+  - web_search
+  - read_file
+shared_skills:
+  - security-compliance-faq
+bound_kb_ids:
+  - kb-sec-products
+  - kb-biz-compliance
+distribution_owned:
+  - SOUL.md
+  - AGENTS.md
+  - config.yaml
+  - mcp.json
+  - skills
+  - distribution.yaml
