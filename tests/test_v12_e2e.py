@@ -1031,10 +1031,18 @@ async def tc_f1_kb_streaming_upload_recall(client: httpx.AsyncClient) -> str:
     assert len(kbs) >= 3
     kb_id = next((k["id"] for k in kbs if k["id"] == "kb-soc-runbooks"), kbs[0]["id"])
 
-    payload_bytes = b"# QA Zero-Day Playbook\nCheck PowerShell parent process and C2 beacons.\n" * 20
+    payload_text = "# QA Zero-Day Playbook\nCheck PowerShell parent process and C2 beacons.\n" * 20
+    # 1. Reject non-.md format (only Markdown .md supported)
+    bad = await client.post(
+        f"/api/v1/knowledge-bases/{kb_id}/documents",
+        json={"filename": "vrf-invalid.pdf", "content": "not markdown"},
+    )
+    assert bad.status_code == 400, (bad.status_code, bad.text)
+
+    # 2. Create Markdown doc via JSON copy-paste endpoint (auto-appends .md)
     up = await client.post(
         f"/api/v1/knowledge-bases/{kb_id}/documents",
-        files={"file": ("vrf-zeroday-playbook.md", payload_bytes, "text/markdown")},
+        json={"filename": "vrf-zeroday-playbook", "content": payload_text},
     )
     assert up.status_code == 200, (up.status_code, up.text)
     doc = up.json()["document"]
@@ -1068,7 +1076,7 @@ async def tc_f1_kb_streaming_upload_recall(client: httpx.AsyncClient) -> str:
     assert denied.status_code == 403, (denied.status_code, denied.text)
 
     await client.delete(f"/api/v1/knowledge-bases/{kb_id}/documents/{doc['id']}")
-    return f"uploaded {doc['id']}, L0->L1->L2 progressive read & 403 isolation ok, cleaned"
+    return f"pasted md {doc['id']} (rejected non-.md), L0->L1->L2 progressive read & 403 isolation ok, cleaned"
 
 
 async def tc_f2_agent_memories(client: httpx.AsyncClient) -> str:
@@ -1140,13 +1148,30 @@ async def tc_f4_create_custom_kb_and_memory_delete(client: httpx.AsyncClient) ->
     assert kb["id"] in kb_ids
     assert {"kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"}.issubset(kb_ids)
 
+    # Seed KB deletion must be rejected (400)
+    seed_del = await client.delete("/api/v1/knowledge-bases/kb-soc-runbooks")
+    assert seed_del.status_code == 400, (seed_del.status_code, seed_del.text)
+
+    # Readonly role cannot delete custom KB (403)
+    ro_headers = {"X-Dev-User-Id": "vrf-ro", "X-Dev-Username": "vrf-ro", "X-Dev-Role": "readonly"}
+    ro_del = await client.delete(f"/api/v1/knowledge-bases/{kb['id']}", headers=ro_headers)
+    assert ro_del.status_code == 403, (ro_del.status_code, ro_del.text)
+
+    # Admin can cleanly delete newly created custom KB while preserving 3 seed KBs
+    del_res = await client.delete(f"/api/v1/knowledge-bases/{kb['id']}")
+    assert del_res.status_code == 200 and del_res.json().get("ok") is True, del_res.text
+    kbs_after = (await client.get("/api/v1/knowledge-bases")).json()["items"]
+    kb_ids_after = {k["id"] for k in kbs_after}
+    assert kb["id"] not in kb_ids_after
+    assert {"kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"}.issubset(kb_ids_after)
+
     # Idempotent memory deletion on nonexistent vrf- ID leaves seed memories intact
     before_mems = (await client.get("/api/v1/profiles/biz-consult/memories")).json()["items"]
     dr = await client.delete("/api/v1/profiles/biz-consult/memories/mem-vrf-nonexistent")
     assert dr.status_code == 200 and dr.json()["ok"] is True, dr.text
     after_mems = (await client.get("/api/v1/profiles/biz-consult/memories")).json()["items"]
     assert len(after_mems) == len(before_mems)
-    return f"created {kb['id']} ({kb_name}) preserving 3 seed KBs & memory delete endpoint ok"
+    return f"created & deleted {kb['id']} ({kb_name}), seed KB 400 / readonly 403 guarded, 3 seed KBs preserved"
 
 
 # ==================== Suite G: Single-Shot Tasks ====================

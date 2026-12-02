@@ -1536,6 +1536,34 @@ class MockBridgeStore:
         )
         return kb
 
+    def delete_kb(self, kb_id: str, user: CurrentUser) -> Dict[str, Any]:
+        seed_ids = {"kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"}
+        if kb_id in seed_ids:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "默认内置知识库不允许删除")
+        target = next((k for k in self.knowledge_bases if k["id"] == kb_id), None)
+        if not target:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        self.knowledge_bases = [k for k in self.knowledge_bases if k["id"] != kb_id]
+        unbound_profiles: List[str] = []
+        for prof in self.profiles.values():
+            if kb_id in prof.get("bound_kb_ids", []):
+                prof["bound_kb_ids"] = [bid for bid in prof["bound_kb_ids"] if bid != kb_id]
+                unbound_profiles.append(prof["name"])
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash(kb_id)}",
+                "operator": user.username,
+                "profile": "openviking:kb",
+                "endpoint": f"DELETE /api/v1/knowledge-bases/{kb_id}",
+                "summary": f"删除 OpenViking 共享知识库 [{target['name']}] ({target['viking_uri']})",
+                "snapshot_id": "-",
+                "high_risk": False,
+                "timestamp": _now_iso(),
+            },
+        )
+        return {"ok": True, "kb_id": kb_id, "unbound_profiles": unbound_profiles}
+
     def add_kb_document(
         self, kb_id: str, filename: str, size_bytes: int, user: CurrentUser
     ) -> Dict[str, Any]:

@@ -2,13 +2,13 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import {
   BookOpen,
+  ClipboardPaste,
   Database,
   FileText,
   Plus,
   RefreshCw,
   Search,
   Trash2,
-  Upload,
   X,
 } from 'lucide-vue-next';
 import { platformApi } from '../api/endpoints';
@@ -53,13 +53,38 @@ const drillPreview = ref<{
   source: string;
 } | null>(null);
 
-// Upload state
-const fileInputRef = ref<HTMLInputElement | null>(null);
-const uploading = ref(false);
+// Built-in baseline KB IDs (protected from deletion)
+const SEED_KB_IDS = new Set([
+  'kb-soc-runbooks',
+  'kb-sec-products',
+  'kb-biz-compliance',
+]);
 
-// Create KB Modal
+function isSeedKb(kbId: string): boolean {
+  return SEED_KB_IDS.has(kbId);
+}
+
+// Paste Markdown Document Modal state (replaces file upload; .md only)
+const showPasteMd = ref(false);
+const savingMd = ref(false);
+const mdForm = ref({ filename: '', content: '' });
+
+const mdContentStats = computed(() => {
+  const text = mdForm.value.content || '';
+  const bytes = new Blob([text]).size;
+  const lines = text ? text.split(/\r?\n/).length : 0;
+  return {
+    chars: text.length,
+    lines,
+    kb: Math.max(1, Math.ceil(bytes / 1024)),
+  };
+});
+
+// Create / Delete KB Modal
 const showCreateKb = ref(false);
 const kbForm = ref({ name: '', description: '' });
+const deletingKb = ref<KnowledgeBaseItem | null>(null);
+const deletingKbBusy = ref(false);
 
 const activeKb = computed(
   () =>
@@ -149,36 +174,97 @@ async function handleCreateKb() {
   }
 }
 
-async function handleFileSelected(evt: Event) {
-  const input = evt.target as HTMLInputElement;
-  const file = input.files?.[0];
-  if (!file || !activeKb.value) return;
-  if (file.size > 50 * 1024 * 1024) {
-    emit('toast', '单文件超过平台上限（50 MB）', 'warn');
-    input.value = '';
+function openDeleteKbModal(kb: KnowledgeBaseItem) {
+  if (isSeedKb(kb.id)) {
+    emit('toast', '默认内置知识库不允许删除', 'warn');
     return;
   }
-  uploading.value = true;
+  deletingKb.value = kb;
+}
+
+async function confirmDeleteKb() {
+  if (!deletingKb.value) return;
+  const target = deletingKb.value;
+  deletingKbBusy.value = true;
   try {
-    const { document } = await platformApi.uploadKbDocument(
+    const res = await platformApi.deleteKnowledgeBase(target.id);
+    knowledgeBases.value = knowledgeBases.value.filter((k) => k.id !== target.id);
+    if (selectedKbId.value === target.id) {
+      selectedKbId.value = knowledgeBases.value[0]?.id || '';
+    }
+    if (drillPreview.value?.uri.includes(`/${target.id}/`)) {
+      drillPreview.value = null;
+    }
+    deletingKb.value = null;
+    const unboundCount = res.unbound_profiles?.length || 0;
+    emit(
+      'toast',
+      unboundCount > 0
+        ? `已删除知识库「${target.name}」，并自动解除 ${unboundCount} 个智能体的绑定`
+        : `已删除知识库「${target.name}」`,
+      'warn'
+    );
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '删除知识库失败', 'warn');
+  } finally {
+    deletingKbBusy.value = false;
+  }
+}
+
+function openPasteMdModal() {
+  mdForm.value = { filename: '', content: '' };
+  showPasteMd.value = true;
+}
+
+async function handleCreateMdDoc() {
+  if (!activeKb.value) return;
+  const rawName = mdForm.value.filename.trim();
+  const content = mdForm.value.content;
+  if (!rawName) {
+    emit('toast', '请填写 Markdown 文档名称', 'warn');
+    return;
+  }
+  if (/[\\/]/.test(rawName) || rawName.includes('..')) {
+    emit('toast', '文档名称不能包含路径分隔符或非法字符', 'warn');
+    return;
+  }
+  const dotIdx = rawName.lastIndexOf('.');
+  let finalName = rawName;
+  if (dotIdx > 0) {
+    const ext = rawName.slice(dotIdx).toLowerCase();
+    if (ext !== '.md') {
+      emit('toast', `现阶段仅支持 Markdown (.md) 文档，暂不支持 ${ext}`, 'warn');
+      return;
+    }
+  } else {
+    finalName = `${rawName}.md`;
+  }
+  if (!content.trim()) {
+    emit('toast', '请粘贴 Markdown 正文内容', 'warn');
+    return;
+  }
+  savingMd.value = true;
+  try {
+    const { document } = await platformApi.createKbMarkdownDocument(
       activeKb.value.id,
-      file
+      { filename: finalName, content }
     );
     knowledgeBases.value = knowledgeBases.value.map((k) =>
       k.id === activeKb.value!.id
         ? { ...k, documents: [document, ...k.documents] }
         : k
     );
+    showPasteMd.value = false;
+    mdForm.value = { filename: '', content: '' };
     emit(
       'toast',
-      `文档「${document.filename}」已流式上传至 OpenViking 并完成切片索引（${document.chunks} 片段）`,
+      `Markdown 文档「${document.filename}」已写入 OpenViking 并完成切片索引（${document.chunks} 片段）`,
       'success'
     );
   } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '上传失败', 'warn');
+    emit('toast', err instanceof Error ? err.message : '保存文档失败', 'warn');
   } finally {
-    uploading.value = false;
-    input.value = '';
+    savingMd.value = false;
   }
 }
 
@@ -336,14 +422,31 @@ onMounted(() => {
           v-for="kb in knowledgeBases"
           :key="kb.id"
           :class="[
-            'p-3 rounded-lg border cursor-pointer transition-colors',
+            'p-3 rounded-lg border cursor-pointer transition-colors group',
             activeKb?.id === kb.id
               ? 'border-[#1476ff] bg-[#1476ff]/6'
               : 'border-slate-200 dark:border-[#2a2f3c] hover:bg-slate-50 dark:hover:bg-[#1f2430]',
           ]"
           @click="selectedKbId = kb.id"
         >
-          <div class="font-medium text-[13.5px]">{{ kb.name }}</div>
+          <div class="flex items-start justify-between gap-2">
+            <div class="font-medium text-[13.5px] truncate">{{ kb.name }}</div>
+            <button
+              v-if="!isSeedKb(kb.id)"
+              type="button"
+              title="删除知识库"
+              class="p-1 -m-0.5 rounded text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/30 shrink-0"
+              @click.stop="openDeleteKbModal(kb)"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+            </button>
+            <span
+              v-else
+              class="text-[11px] text-slate-400 shrink-0"
+            >
+              内置
+            </span>
+          </div>
           <div class="font-mono text-[11px] text-slate-400 truncate mt-0.5">
             {{ kb.viking_uri }}
           </div>
@@ -360,28 +463,37 @@ onMounted(() => {
           class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-5 space-y-4"
         >
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 class="text-[15px] font-semibold">{{ activeKb.name }}</h2>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <h2 class="text-[15px] font-semibold truncate">{{ activeKb.name }}</h2>
+                <span
+                  v-if="isSeedKb(activeKb.id)"
+                  class="text-[11px] text-slate-400 shrink-0"
+                >
+                  内置默认库
+                </span>
+              </div>
               <p class="text-[12px] text-slate-500 mt-0.5">
                 {{ activeKb.description }} · <code>{{ activeKb.viking_uri }}</code>
               </p>
             </div>
-            <div class="flex items-center gap-2">
-              <input
-                ref="fileInputRef"
-                type="file"
-                accept=".pdf,.md,.txt,.docx,.json"
-                class="hidden"
-                @change="handleFileSelected"
-              />
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                v-if="!isSeedKb(activeKb.id)"
+                type="button"
+                class="h-8 px-3 rounded-md border border-rose-200 dark:border-rose-900/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[12.5px] inline-flex items-center gap-1.5"
+                @click="openDeleteKbModal(activeKb)"
+              >
+                <Trash2 class="w-3.5 h-3.5" />
+                删除知识库
+              </button>
               <button
                 type="button"
-                :disabled="uploading"
-                class="h-8 px-3.5 rounded-md bg-[#1476ff] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
-                @click="fileInputRef?.click()"
+                class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5"
+                @click="openPasteMdModal"
               >
-                <Upload class="w-3.5 h-3.5" />
-                {{ uploading ? '流式上传中...' : '上传文档（≤50MB）' }}
+                <ClipboardPaste class="w-3.5 h-3.5" />
+                粘贴新增 MD 文档
               </button>
             </div>
           </div>
@@ -390,7 +502,7 @@ onMounted(() => {
             v-if="activeKb.documents.length === 0"
             class="py-8 text-center text-[12.5px] text-slate-400"
           >
-            暂无文档，点击右上角上传安全处置手册或产品文档。
+            暂无文档，点击右上角「粘贴新增 MD 文档」直接复制粘贴 Markdown 内容录入。
           </div>
 
           <div v-else class="divide-y divide-slate-100 dark:divide-[#252a36]">
@@ -675,6 +787,115 @@ onMounted(() => {
             @click="handleCreateKb"
           >
             创建
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Paste Markdown Document Modal (.md only) -->
+    <div
+      v-if="showPasteMd && activeKb"
+      class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+      @click.self="showPasteMd = false"
+    >
+      <div
+        class="w-full max-w-3xl rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-5 space-y-4 shadow-2xl text-[13px]"
+      >
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h3 class="text-[15px] font-semibold">粘贴新增 Markdown 文档</h3>
+            <p class="text-[12px] text-slate-500 dark:text-slate-400 mt-0.5">
+              目标知识库：{{ activeKb.name }} · 现阶段仅支持 <span class="font-mono">.md</span>（Markdown）格式，直接复制粘贴正文即可自动切片索引。
+            </p>
+          </div>
+          <button type="button" @click="showPasteMd = false">
+            <X class="w-4 h-4 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200" />
+          </button>
+        </div>
+
+        <div>
+          <label class="block text-[12px] font-medium mb-1">
+            文档名称（仅支持 .md） *
+          </label>
+          <input
+            v-model="mdForm.filename"
+            type="text"
+            placeholder="例如：waf-emergency-runbook.md（省略后缀将自动补全 .md）"
+            class="w-full h-9 px-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-white dark:bg-[#14171d] font-mono text-[12.5px] focus:outline-none focus:border-[#1476ff]"
+          />
+        </div>
+
+        <div>
+          <div class="flex items-center justify-between mb-1">
+            <label class="text-[12px] font-medium">Markdown 正文 *</label>
+            <span class="text-[11.5px] font-mono tabular-nums text-slate-400">
+              {{ mdContentStats.lines }} 行 · {{ mdContentStats.chars }} 字符 · 约 {{ mdContentStats.kb }} KB
+            </span>
+          </div>
+          <textarea
+            v-model="mdForm.content"
+            rows="14"
+            spellcheck="false"
+            placeholder="# 告警研判与处置手册&#10;&#10;## 1. 研判要点&#10;- 直接复制粘贴 Markdown 文档内容到此处&#10;- 提交后将自动写入 OpenViking 并建立 L0/L1/L2 分层索引"
+            class="w-full p-3 rounded-md border border-slate-300 dark:border-[#343b4d] bg-slate-50 dark:bg-[#12151c] font-mono text-[12.5px] leading-relaxed focus:outline-none focus:border-[#1476ff]"
+          />
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="h-9 px-4 rounded-md border border-slate-300 dark:border-[#343b4d]"
+            @click="showPasteMd = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            :disabled="savingMd"
+            class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] disabled:opacity-50 text-white font-medium"
+            @click="handleCreateMdDoc"
+          >
+            {{ savingMd ? '保存并索引中...' : '保存 Markdown 文档' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Delete KB Confirmation Modal -->
+    <div
+      v-if="deletingKb"
+      class="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
+      @click.self="deletingKb = null"
+    >
+      <div
+        class="w-full max-w-md rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-5 space-y-4 shadow-2xl text-[13px]"
+      >
+        <div class="flex items-center justify-between">
+          <h3 class="text-[15px] font-semibold text-rose-600 dark:text-rose-400">
+            确认删除知识库
+          </h3>
+          <button type="button" @click="deletingKb = null">
+            <X class="w-4 h-4 text-slate-400" />
+          </button>
+        </div>
+        <p class="text-slate-700 dark:text-slate-200 leading-relaxed">
+          即将删除共享知识库 <strong>{{ deletingKb.name }}</strong>（包含 {{ deletingKb.documents.length }} 篇文档，URI：<code class="text-[12px]">{{ deletingKb.viking_uri }}</code>）。删除后将同时清理 OpenViking 对应目录，并自动解除关联智能体的绑定，此操作不可撤销。
+        </p>
+        <div class="flex justify-end gap-2">
+          <button
+            type="button"
+            class="h-9 px-4 rounded-md border border-slate-300 dark:border-[#343b4d]"
+            @click="deletingKb = null"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            :disabled="deletingKbBusy"
+            class="h-9 px-4 rounded-md bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-medium"
+            @click="confirmDeleteKb"
+          >
+            {{ deletingKbBusy ? '删除中...' : '确认删除' }}
           </button>
         </div>
       </div>

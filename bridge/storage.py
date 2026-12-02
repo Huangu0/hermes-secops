@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -2216,6 +2217,34 @@ class BridgeStorage:
             summary=f"删除 OpenViking 共享技能 [{slug}]",
         )
 
+    SEED_KB_IDS = frozenset({"kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"})
+
+    @staticmethod
+    def normalize_md_filename(filename: str, *, auto_append_ext: bool = False) -> str:
+        raw = (filename or "").strip()
+        if not raw:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请填写 Markdown 文档名称")
+        if "/" in raw or "\\" in raw or ".." in raw:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "文档名称不能包含路径分隔符或非法字符")
+        safe_name = os.path.basename(raw).strip()
+        if not safe_name or safe_name in (".", ".."):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "无效的文档名称")
+        stem, ext = os.path.splitext(safe_name)
+        if not ext:
+            if auto_append_ext:
+                safe_name = f"{safe_name}.md"
+            else:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "现阶段仅支持 Markdown (.md) 文档")
+        elif ext.lower() != ".md":
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"现阶段仅支持 Markdown (.md) 文档，暂不支持 {ext}",
+            )
+        elif not stem.strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "文档名称不能为空")
+        return safe_name
+
     def list_kbs(self) -> List[Dict[str, Any]]:
         return self._get_kv("knowledge_bases", [])
 
@@ -2242,6 +2271,47 @@ class BridgeStorage:
         )
         return kb
 
+    def delete_kb(self, kb_id: str, operator: str) -> Dict[str, Any]:
+        clean_id = (kb_id or "").strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "无效的知识库标识")
+        if clean_id in self.SEED_KB_IDS:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "默认内置知识库不允许删除")
+        kbs = self.list_kbs()
+        target = next((k for k in kbs if k["id"] == clean_id), None)
+        if not target:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        remaining = [k for k in kbs if k["id"] != clean_id]
+        self._set_kv("knowledge_bases", remaining)
+
+        # Clean confined local disk cache directory
+        resources_root = (self.openviking_dir / "resources").resolve()
+        kb_dir = (resources_root / clean_id).resolve()
+        if kb_dir != resources_root and kb_dir.is_relative_to(resources_root) and kb_dir.exists():
+            shutil.rmtree(kb_dir, ignore_errors=True)
+
+        # Unbind deleted KB from any referencing Profiles to prevent dangling IDs
+        unbound_profiles: List[str] = []
+        for cfg in self.list_profile_configs():
+            bound = list(cfg.get("bound_kb_ids") or [])
+            if clean_id in bound:
+                cfg["bound_kb_ids"] = [bid for bid in bound if bid != clean_id]
+                self._write_profile_files(cfg)
+                unbound_profiles.append(cfg["name"])
+        if unbound_profiles:
+            self._commit_profiles(
+                f"unbind deleted kb {clean_id} from {', '.join(unbound_profiles)}"
+            )
+
+        self.record_mgmt_audit(
+            operator=operator,
+            profile="openviking:kb",
+            endpoint=f"DELETE /api/v1/knowledge-bases/{clean_id}",
+            summary=f"删除 OpenViking 共享知识库 [{target['name']}] ({target['viking_uri']})",
+            snapshot_id="-",
+        )
+        return {"ok": True, "kb_id": clean_id, "unbound_profiles": unbound_profiles}
+
     def add_kb_document(
         self,
         kb_id: str,
@@ -2254,7 +2324,7 @@ class BridgeStorage:
         kb = next((k for k in kbs if k["id"] == kb_id), None)
         if not kb:
             raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
-        safe_name = os.path.basename(filename or "untitled.md").replace("..", "_")
+        safe_name = self.normalize_md_filename(filename or "untitled.md")
         doc_id = f"doc-{_short_hash(safe_name)}"
         kb_dir = self.openviking_dir / "resources" / kb_id
         kb_dir.mkdir(parents=True, exist_ok=True)

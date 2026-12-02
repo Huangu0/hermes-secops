@@ -1746,15 +1746,49 @@ async def create_kb(
     return {"knowledge_base": await openviking_client.create_kb(body.name, body.description, caller.user_id)}
 
 
+@app.delete("/api/v1/knowledge-bases/{kb_id}")
+async def delete_kb(
+    kb_id: str, caller: CallerContext = Depends(verify_bridge_caller)
+):
+    result = await openviking_client.delete_kb(kb_id, caller.user_id)
+    for prof_name in result.get("unbound_profiles") or []:
+        process_pool.mark_pending_recycle(prof_name)
+    return result
+
+
 @app.post("/api/v1/knowledge-bases/{kb_id}/documents")
 async def upload_kb_document(
+    request: Request,
     kb_id: str,
-    file: UploadFile = File(...),
     _caller: CallerContext = Depends(verify_bridge_caller),
 ):
+    max_bytes = 50 * 1024 * 1024
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请求体必须是合法 JSON")
+        if not isinstance(body, dict):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请求体必须是 JSON 对象")
+        raw_filename = str(body.get("filename") or "").strip()
+        raw_content = body.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请粘贴非空的 Markdown 文档内容")
+        safe_name = storage.normalize_md_filename(raw_filename, auto_append_ext=True)
+        raw_bytes = raw_content.encode("utf-8")
+        if len(raw_bytes) > max_bytes:
+            raise_api_error(413, ErrorCode.FILE_TOO_LARGE, "文档内容超过单文档上限（50 MB）")
+        doc = await openviking_client.upload_document(kb_id, safe_name, raw_bytes)
+        return {"document": doc}
+
+    form = await request.form()
+    file = form.get("file")
+    if file is None or not hasattr(file, "read"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "请提交 Markdown 文档内容（JSON）或 .md 文件")
+    safe_name = storage.normalize_md_filename(getattr(file, "filename", None) or "untitled.md")
     chunks: List[bytes] = []
     total = 0
-    max_bytes = 50 * 1024 * 1024
     while True:
         chunk = await file.read(1024 * 256)
         if not chunk:
@@ -1763,7 +1797,7 @@ async def upload_kb_document(
         if total > max_bytes:
             raise_api_error(413, ErrorCode.FILE_TOO_LARGE, "文件超过单文件上限（50 MB）")
         chunks.append(chunk)
-    doc = await openviking_client.upload_document(kb_id, file.filename or "untitled.md", b"".join(chunks))
+    doc = await openviking_client.upload_document(kb_id, safe_name, b"".join(chunks))
     return {"document": doc}
 
 

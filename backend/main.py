@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sys
 from typing import Any, Dict, List, Optional
@@ -756,6 +757,18 @@ async def create_kb(
     return {"knowledge_base": mock_bridge.create_kb(body.model_dump(), user)}
 
 
+@app.delete("/api/v1/knowledge-bases/{kb_id}")
+async def delete_kb(
+    request: Request,
+    kb_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/knowledge-bases/{kb_id}", user)
+    return mock_bridge.delete_kb(kb_id, user)
+
+
 @app.post("/api/v1/knowledge-bases/{kb_id}/documents")
 async def upload_kb_document(
     request: Request,
@@ -766,10 +779,42 @@ async def upload_kb_document(
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/knowledge-bases/{kb_id}/documents", user)
 
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请求体必须是合法 JSON")
+        raw_filename = str((body or {}).get("filename") or "").strip()
+        raw_content = (body or {}).get("content")
+        if not raw_filename:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请填写 Markdown 文档名称")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请粘贴非空的 Markdown 文档内容")
+        stem, ext = os.path.splitext(os.path.basename(raw_filename))
+        if not ext:
+            safe_name = f"{os.path.basename(raw_filename)}.md"
+        elif ext.lower() != ".md" or not stem.strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "现阶段仅支持 Markdown (.md) 文档")
+        else:
+            safe_name = os.path.basename(raw_filename)
+        total = len(raw_content.encode("utf-8"))
+        if total > settings.max_upload_bytes:
+            raise_api_error(
+                413,
+                ErrorCode.FILE_TOO_LARGE,
+                f"文档超过单文档上限（{settings.max_upload_mb} MB）",
+            )
+        doc = mock_bridge.add_kb_document(kb_id, safe_name, total, user)
+        return {"document": doc}
+
     form = await request.form()
     file = form.get("file")
     if file is None or not hasattr(file, "read"):
-        raise_api_error(400, ErrorCode.BAD_REQUEST, "请通过 multipart 表单字段 file 上传文档")
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "请提交 Markdown 文档内容（JSON）或 .md 文件")
+    fname = getattr(file, "filename", None) or "untitled.md"
+    if not fname.lower().endswith(".md"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "现阶段仅支持 Markdown (.md) 文档")
 
     # Stream-read in chunks to enforce MAX_UPLOAD_MB without loading oversized files
     total = 0
@@ -784,7 +829,7 @@ async def upload_kb_document(
                 ErrorCode.FILE_TOO_LARGE,
                 f"文件超过单文件上传上限（{settings.max_upload_mb} MB）",
             )
-    doc = mock_bridge.add_kb_document(kb_id, getattr(file, "filename", None) or "untitled.md", total, user)
+    doc = mock_bridge.add_kb_document(kb_id, fname, total, user)
     return {"document": doc}
 
 

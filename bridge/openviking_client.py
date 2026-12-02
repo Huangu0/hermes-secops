@@ -513,13 +513,45 @@ class OpenVikingClient:
         )
         return remote_uri, doc_status
 
+    async def delete_kb(self, kb_id: str, operator: str) -> Dict[str, Any]:
+        clean_id = (kb_id or "").strip()
+        if clean_id in storage.SEED_KB_IDS:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "默认内置知识库不允许删除")
+        kbs = storage.list_kbs()
+        kb = next((k for k in kbs if k["id"] == clean_id), None)
+        if not kb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
+        if self.is_remote:
+            target_uri = kb.get("viking_uri") or f"viking://resources/{clean_id}/"
+            try:
+                res = await self._http().delete(
+                    "/api/v1/fs",
+                    headers=self._headers(admin=True),
+                    params={"uri": target_uri, "recursive": "true"},
+                )
+            except Exception as exc:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 删除远端知识库失败：{exc}",
+                    {"kb_id": clean_id, "uri": target_uri},
+                )
+            if res.status_code >= 400 and res.status_code != 404:
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    f"OpenViking 删除远端知识库失败（HTTP {res.status_code}）：{res.text[:200]}",
+                    {"kb_id": clean_id, "uri": target_uri},
+                )
+        return storage.delete_kb(clean_id, operator)
+
     async def upload_document(self, kb_id: str, filename: str, raw_bytes: bytes) -> Dict[str, Any]:
         kbs = storage.list_kbs()
         kb = next((k for k in kbs if k["id"] == kb_id), None)
         if not kb:
             raise_api_error(404, ErrorCode.NOT_FOUND, "知识库不存在")
 
-        safe_name = Path(filename or "untitled.md").name.replace("..", "_")
+        safe_name = storage.normalize_md_filename(filename or "untitled.md")
         remote_uri: Optional[str] = None
 
         if self.is_remote:

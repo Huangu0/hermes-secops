@@ -305,14 +305,19 @@ export const platformApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  uploadKbDocument: (kbId: string, file: File) => {
-    const form = new FormData();
-    form.append('file', file);
-    return apiRequest<{ document: KbDocumentItem }>(
+  deleteKnowledgeBase: (kbId: string) =>
+    apiRequest<{ ok: boolean; kb_id: string; unbound_profiles?: string[] }>(
+      `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}`,
+      { method: 'DELETE' }
+    ),
+  createKbMarkdownDocument: (
+    kbId: string,
+    payload: { filename: string; content: string }
+  ) =>
+    apiRequest<{ document: KbDocumentItem }>(
       `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents`,
-      { method: 'POST', body: form }
-    );
-  },
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
   deleteKbDocument: (kbId: string, docId: string) =>
     apiRequest<{ ok: boolean }>(
       `/api/v1/knowledge-bases/${encodeURIComponent(kbId)}/documents/${encodeURIComponent(docId)}`,

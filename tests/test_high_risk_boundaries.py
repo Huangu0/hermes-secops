@@ -2272,9 +2272,7 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
     for sym in (
         "listNativeProfiles",
         "ProfileUpstreamSyncDrawer",
-        "adopt_native",
         "derive",
-        "纳入原生 Profile",
         "从原生 Profile 派生",
         "解绑原生 Profile",
         "仅从平台解绑",
