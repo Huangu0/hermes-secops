@@ -36,6 +36,10 @@ class BridgeSettings:
     hermes_dashboard_url: str = ""
     hermes_dashboard_token: str = ""
     hermes_dashboard_autostart: bool = True
+    mcp_gateway_url: str = ""
+    mcp_gateway_token: str = ""
+    mcp_gateway_timeout_sec: float = 15.0
+    mcp_gateway_key_file: str = ""
 
 
 def _resolve_hermes_bin(raw_acp_cmd: str) -> str:
@@ -126,6 +130,15 @@ def load_bridge_settings() -> BridgeSettings:
         "yes",
         "on",
     )
+    mcp_gateway_url = os.getenv("MCP_GATEWAY_URL", "").strip()
+    mcp_gateway_token = os.getenv("MCP_GATEWAY_TOKEN", "").strip()
+    mcp_gateway_timeout_sec = max(2.0, float(os.getenv("MCP_GATEWAY_TIMEOUT_SEC", "15")))
+    default_gw_key_file = str(
+        (Path(tempfile.gettempdir()) / f"hermes-mcp-gateway-{port}.key").resolve()
+    )
+    mcp_gateway_key_file = (
+        os.getenv("MCP_GATEWAY_KEY_FILE", default_gw_key_file).strip() or default_gw_key_file
+    )
 
     return BridgeSettings(
         host=host,
@@ -156,6 +169,10 @@ def load_bridge_settings() -> BridgeSettings:
         hermes_dashboard_url=hermes_dashboard_url,
         hermes_dashboard_token=hermes_dashboard_token,
         hermes_dashboard_autostart=hermes_dashboard_autostart,
+        mcp_gateway_url=mcp_gateway_url,
+        mcp_gateway_token=mcp_gateway_token,
+        mcp_gateway_timeout_sec=mcp_gateway_timeout_sec,
+        mcp_gateway_key_file=mcp_gateway_key_file,
     )
 
 
@@ -186,6 +203,34 @@ def cleanup_openviking_key_file(settings: Optional[BridgeSettings] = None) -> No
         return
     try:
         Path(cfg.openviking_key_file).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def sync_mcp_gateway_key_file(settings: Optional[BridgeSettings] = None) -> Optional[Path]:
+    """Persist MCP_GATEWAY_TOKEN to a 0600 temp file outside profile dirs for gateway proxy children."""
+    cfg = settings or bridge_settings
+    if not cfg.mcp_gateway_key_file:
+        return None
+    key_path = Path(cfg.mcp_gateway_key_file)
+    if cfg.mcp_gateway_token:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(cfg.mcp_gateway_token, encoding="utf-8")
+        os.chmod(key_path, 0o600)
+        return key_path
+    try:
+        key_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return None
+
+
+def cleanup_mcp_gateway_key_file(settings: Optional[BridgeSettings] = None) -> None:
+    cfg = settings or bridge_settings
+    if not cfg.mcp_gateway_key_file:
+        return
+    try:
+        Path(cfg.mcp_gateway_key_file).unlink(missing_ok=True)
     except Exception:
         pass
 

@@ -45,6 +45,7 @@ class AcpProcessPool:
     def __init__(self) -> None:
         self.slots: Dict[str, ProfileProcessSlot] = {}
         self._lock = asyncio.Lock()
+        self._recycling: set[str] = set()
 
     def _slot(self, profile_name: str) -> ProfileProcessSlot:
         if profile_name not in self.slots:
@@ -253,6 +254,14 @@ class AcpProcessPool:
             slot.active_tasks += 1
         slot.last_active_at = _now_iso()
 
+    async def _safe_recycle_profile(self, profile_name: str) -> None:
+        try:
+            await self.restart_profile(profile_name)
+        except Exception as exc:
+            logger.error("Failed to recycle ACP profile [%s]: %s", profile_name, exc)
+        finally:
+            self._recycling.discard(profile_name)
+
     async def release_activity(self, profile_name: str, kind: str) -> None:
         slot = self._slot(profile_name)
         if kind == "session" and slot.active_sessions > 0:
@@ -261,14 +270,18 @@ class AcpProcessPool:
             slot.active_tasks -= 1
         slot.last_active_at = _now_iso()
 
-        # Drain complete -> recycle immediately if pending config change
+        # Drain complete -> recycle asynchronously so caller task cancellation
+        # (e.g. WebSocketDisconnect right after turn_end) cannot abort restart mid-flight.
         if (
             slot.status == "pending_recycle"
             and slot.active_sessions == 0
             and slot.active_tasks == 0
+            and profile_name not in self._recycling
         ):
+            self._recycling.add(profile_name)
             logger.info("Drained [%s]; recycling ACP process to apply config", profile_name)
-            await self.restart_profile(profile_name)
+            recycle_task = asyncio.create_task(self._safe_recycle_profile(profile_name))
+            await asyncio.shield(recycle_task)
 
 
 process_pool = AcpProcessPool()

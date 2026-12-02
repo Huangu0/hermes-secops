@@ -275,6 +275,14 @@ class MockBridgeStore:
                 "last_skill_sync_at": "2026-11-28 06:10:00",
                 "profile_skills": ["hermes-core-structured-output", "hermes-secops-log-parser"],
                 "bound_kb_ids": ["kb-playbook", "kb-threat-intel"],
+                "gateway_tools": [
+                    "siem/search_alerts",
+                    "siem/get_alert_timeline",
+                    "edr/get_process_tree",
+                    "cmdb/lookup_asset",
+                    "ti/lookup_ioc",
+                    "out-net/waf/getlogs",
+                ],
                 "mcp_servers": [
                     {
                         "id": "mcp-siem-readonly",
@@ -334,6 +342,13 @@ class MockBridgeStore:
                 "last_skill_sync_at": "2026-11-28 05:30:00",
                 "profile_skills": ["hermes-core-structured-output"],
                 "bound_kb_ids": ["kb-product-ops"],
+                "gateway_tools": [
+                    "waf/list_rules",
+                    "waf/get_hit_logs",
+                    "out-net/waf/getlogs",
+                    "out-net/waf/get_attack_stats",
+                    "dmz/fw/query_nat_sessions",
+                ],
                 "mcp_servers": [
                     {
                         "id": "mcp-waf-status",
@@ -382,6 +397,7 @@ class MockBridgeStore:
                 "last_skill_sync_at": "2026-11-27 20:00:00",
                 "profile_skills": [],
                 "bound_kb_ids": ["kb-biz-docs"],
+                "gateway_tools": [],
                 "mcp_servers": [],
                 "runtime": {
                     "status": "stopped",
@@ -1132,6 +1148,7 @@ class MockBridgeStore:
             "last_skill_sync_at": None,
             "profile_skills": ["hermes-core-structured-output"],
             "bound_kb_ids": list(payload.get("bound_kb_ids") or []),
+            "gateway_tools": list(payload.get("gateway_tools") or []),
             "mcp_servers": [],
             "lineage_mode": "derived" if mode == "derive" else ("managed" if mode == "adopt_native" else "standalone"),
             "upstream_ref": source_ref.split(":", 1)[-1] if source_ref else None,
@@ -1164,6 +1181,16 @@ class MockBridgeStore:
             added = set(payload["enabled_toolsets"]) - set(p["enabled_toolsets"])
             if added & high_risk_ids:
                 high_risk_granted = True
+        if "gateway_tools" in payload and payload["gateway_tools"] is not None:
+            from bridge.mcp_gateway import infer_tool_risk, parse_gateway_tool_name
+
+            prev_gw = set(p.get("gateway_tools") or [])
+            added_gw = set(payload["gateway_tools"]) - prev_gw
+            if any(
+                infer_tool_risk({}, parse_gateway_tool_name(t)["function_name"])[0] == "high"
+                for t in added_gw
+            ):
+                high_risk_granted = True
 
         self._record_snapshot_and_audit(
             operator=user.username,
@@ -1190,6 +1217,7 @@ class MockBridgeStore:
             "enabled_toolsets",
             "shared_skills",
             "bound_kb_ids",
+            "gateway_tools",
         ):
             if field in payload and payload[field] is not None:
                 p[field] = payload[field]
@@ -1404,6 +1432,81 @@ class MockBridgeStore:
             },
         )
         return item
+
+    def _build_mock_gateway_cache(self) -> Dict[str, Any]:
+        from bridge.local_mcp_gateway import CATALOG_TOOLS
+        from bridge.mcp_gateway import normalize_gateway_tool
+
+        tools = [t for t in (normalize_gateway_tool(raw) for raw in CATALOG_TOOLS) if t]
+        return {
+            "status": "connected",
+            "source_mode": "local_dev_gateway",
+            "display_endpoint": "http://127.0.0.1:19100/mcp",
+            "synced_at": _now_iso(),
+            "latency_ms": 12,
+            "error": None,
+            "tools": tools,
+        }
+
+    def get_mcp_gateway_catalog(
+        self,
+        *,
+        service_type: Optional[str] = None,
+        network_zone: Optional[str] = None,
+        risk_level: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from bridge.mcp_gateway import build_catalog_view
+
+        return build_catalog_view(
+            self._build_mock_gateway_cache(),
+            list(self.profiles.values()),
+            service_type=service_type,
+            network_zone=network_zone,
+            risk_level=risk_level,
+            query=query,
+        )
+
+    def sync_mcp_gateway_catalog(self, user: CurrentUser) -> Dict[str, Any]:
+        self.mgmt_audits.insert(
+            0,
+            {
+                "id": f"audit-{_short_hash('mcp-gw-sync')}",
+                "operator": user.username,
+                "profile": "global:mcp_gateway",
+                "endpoint": "POST /api/v1/mcp-gateway/sync",
+                "summary": "手动刷新内部 MCP Gateway 工具目录",
+                "snapshot_id": self.snapshots[0]["id"] if self.snapshots else "-",
+                "high_risk": False,
+                "timestamp": _now_iso(),
+            },
+        )
+        return self.get_mcp_gateway_catalog()
+
+    def test_mcp_gateway_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        confirm_high_risk: bool,
+        user: CurrentUser,
+    ) -> Dict[str, Any]:
+        from bridge.local_mcp_gateway import _execute_tool
+
+        catalog = self._build_mock_gateway_cache()
+        meta = next((t for t in catalog["tools"] if t["name"] == tool_name), None)
+        if not meta:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"MCP Gateway 工具 [{tool_name}] 不存在")
+        if meta["risk_level"] == "high" and not confirm_high_risk:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"工具 [{tool_name}] 为高危操作，请勾选确认后再执行")
+        out = _execute_tool(tool_name, arguments or {}, f"admin-test:{user.username}")
+        return {
+            "ok": True,
+            "tool_name": tool_name,
+            "latency_ms": 18,
+            "is_error": False,
+            "output_text": json.dumps(out, ensure_ascii=False, indent=2),
+            "output_json": out,
+        }
 
     # ==================== Knowledge & OpenViking Per-Agent Memory ====================
 

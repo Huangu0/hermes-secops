@@ -79,7 +79,10 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/config.py",
             "bridge/hermes_dashboard_client.py",
             "bridge/profile_distribution.py",
+            "bridge/mcp_gateway.py",
+            "bridge/mcp_gateway_mcp.py",
             "src/components/AgentsView.vue",
+            "src/components/GatewayToolsSelector.vue",
             "src/components/ProfileUpstreamSyncDrawer.vue",
             "src/components/ModelsConfig.vue",
         ],
@@ -148,9 +151,14 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/storage.py",
             "bridge/openviking_client.py",
             "bridge/openviking_mcp.py",
+            "bridge/mcp_gateway.py",
+            "bridge/local_mcp_gateway.py",
+            "bridge/mcp_gateway_mcp.py",
             "src/components/KnowledgeMemory.vue",
             "src/components/SkillsLibrary.vue",
             "src/components/ToolsMcpView.vue",
+            "src/components/GatewayToolDetailDrawer.vue",
+            "src/components/GatewayToolsSelector.vue",
         ],
         ["L0", "L1", "L4"],
     ),
@@ -173,6 +181,9 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
 
 _SECRET_PATTERNS = [
     re.compile(r"(X-Bridge-Token[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
+    re.compile(r"(X-Hermes-Session-Token[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
+    re.compile(r"(HERMES_DASHBOARD_SESSION_TOKEN[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
+    re.compile(r"(MCP_GATEWAY_TOKEN[\"']?\s*[:=]\s*[\"']?)([^\"'\s,}]+)", re.IGNORECASE),
     re.compile(r"(Bearer\s+)([A-Za-z0-9._\-]+)", re.IGNORECASE),
     re.compile(r"(sk-[A-Za-z0-9_\-]{6,})"),
 ]
@@ -346,6 +357,96 @@ def cmd_doctor() -> int:
             f"runtime version mismatch (expected Python 3.14.*, Hermes 0.23.1, OpenViking 0.5.6.2; got backend={be_py}/{be_hermes}/{be_ov}, bridge={br_py}/{br_hermes}/{br_ov})"
         )
 
+    # 6. Check on-disk Distribution profiles_catalog (6 packages, 0 symlinks) & live /api/v1/profiles/native probe
+    expected_catalog = [
+        "incident-triage",
+        "sec-product-ops",
+        "biz-consult",
+        "phishing-analyst",
+        "vuln-assessor",
+        "threat-hunter",
+    ]
+    catalog_dir = ROOT / "profiles_catalog"
+    missing_pkgs: List[str] = []
+    catalog_symlinks = 0
+    if catalog_dir.is_dir():
+        for p in catalog_dir.rglob("*"):
+            if p.is_symlink():
+                catalog_symlinks += 1
+        for slug in expected_catalog:
+            pdir = catalog_dir / slug
+            req_files = ("distribution.yaml", "AGENTS.md", "SOUL.md", "mcp.json")
+            if not pdir.is_dir() or any(not (pdir / fn).is_file() for fn in req_files):
+                missing_pkgs.append(slug)
+    else:
+        missing_pkgs = list(expected_catalog)
+
+    nat_code, nat_payload = _http_json(f"{BASE_URL}/api/v1/profiles/native")
+    live_catalog_count = (
+        int((nat_payload.get("summary") or {}).get("catalog_count", 0))
+        if nat_code == 200 and isinstance(nat_payload, dict)
+        else 0
+    )
+    catalog_ok = (
+        len(missing_pkgs) == 0
+        and catalog_symlinks == 0
+        and nat_code == 200
+        and live_catalog_count >= 6
+    )
+    checks["profiles_catalog"] = {
+        "ok": catalog_ok,
+        "expected": len(expected_catalog),
+        "missing": missing_pkgs,
+        "symlinks": catalog_symlinks,
+        "live_api_status": nat_code,
+        "live_catalog_count": live_catalog_count,
+    }
+    if not catalog_ok:
+        failures.append(
+            f"profiles_catalog check failed (missing={missing_pkgs}, symlinks={catalog_symlinks}, live_api={nat_code}/{live_catalog_count})"
+        )
+
+    # 7. Check MCP Gateway catalog & cross-network tool presence (out-net/waf/getlogs)
+    gw_code, gw_payload = _http_json(f"{BASE_URL}/api/v1/mcp-gateway/catalog")
+    gw_status = (
+        (gw_payload.get("gateway") or {}).get("status", "unknown")
+        if gw_code == 200 and isinstance(gw_payload, dict)
+        else "unreachable"
+    )
+    gw_total = (
+        int((gw_payload.get("summary") or {}).get("total_tools", 0))
+        if gw_code == 200 and isinstance(gw_payload, dict)
+        else 0
+    )
+    gw_cross = (
+        int((gw_payload.get("summary") or {}).get("cross_network_tools", 0))
+        if gw_code == 200 and isinstance(gw_payload, dict)
+        else 0
+    )
+    gw_has_outnet_waf = (
+        any(
+            isinstance(t, dict)
+            and t.get("name") == "out-net/waf/getlogs"
+            and t.get("service_type") == "waf"
+            and t.get("is_cross_network") is True
+            for t in (gw_payload.get("tools") or [])
+        )
+        if gw_code == 200 and isinstance(gw_payload, dict)
+        else False
+    )
+    gw_ok = gw_code == 200 and gw_status == "connected" and gw_total >= 10 and gw_has_outnet_waf
+    checks["mcp_gateway"] = {
+        "ok": gw_ok,
+        "status": gw_status,
+        "total_tools": gw_total,
+        "cross_network_tools": gw_cross,
+        "has_out_net_waf_getlogs": gw_has_outnet_waf,
+    }
+    if not gw_ok:
+        failures.append(
+            f"mcp_gateway check failed (http={gw_code}, status={gw_status}, total={gw_total}, out-net/waf/getlogs={gw_has_outnet_waf})"
+        )
+
     ok_all = len(failures) == 0
     report = {
         "layer": "L3",
@@ -362,6 +463,8 @@ def cmd_doctor() -> int:
     print(f"  - runtime_versions: {'OK' if versions_ok else 'FAIL'} (backend={be_py}, bridge={br_py}, hermes={br_hermes}, openviking={br_ov})")
     print(f"  - hermes_venv: {'OK' if hermes_ok else 'FAIL'} ({hermes_bin})")
     print(f"  - pydeps_symlinks: {symlinks}")
+    print(f"  - profiles_catalog: {'OK' if catalog_ok else 'FAIL'} (live={live_catalog_count}/6, symlinks={catalog_symlinks})")
+    print(f"  - mcp_gateway: {'OK' if gw_ok else 'FAIL'} (status={gw_status}, total={gw_total}, cross={gw_cross})")
     print(f"  - openviking: {ov_health.get('mode', '?')}/{ov_health.get('status', '?')}")
     print(f"  - running_acp: {len(running_procs)} {running_procs}")
     if failures:
@@ -632,10 +735,22 @@ def cmd_cleanup() -> int:
         finally:
             conn.close()
 
-    # Verify seed profiles still exist on disk
+    # Verify seed profiles & static Distribution catalog still exist intact on disk
     seed_check["profiles_ok"] = all((profiles_dir / p).is_dir() for p in SEED_PROFILES)
+    catalog_dir = ROOT / "profiles_catalog"
+    seed_check["catalog_ok"] = all(
+        (catalog_dir / slug / "distribution.yaml").is_file()
+        for slug in (
+            "incident-triage",
+            "sec-product-ops",
+            "biz-consult",
+            "phishing-analyst",
+            "vuln-assessor",
+            "threat-hunter",
+        )
+    )
 
-    ok = seed_check["profiles_ok"] and seed_check["kbs_ok"]
+    ok = seed_check["profiles_ok"] and seed_check["kbs_ok"] and seed_check["catalog_ok"]
     report = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "passed": ok,

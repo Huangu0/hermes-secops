@@ -493,6 +493,28 @@ class BridgeStorage:
                 env_secret_updates["OPENVIKING_API_KEY"] = bridge_settings.openviking_api_key
                 mcp_yaml_lines.append('      OPENVIKING_API_KEY: "${OPENVIKING_API_KEY}"')
 
+        gateway_tools = [str(x).strip() for x in (p.get("gateway_tools") or []) if str(x).strip()]
+        if gateway_tools and bridge_settings.mcp_gateway_url:
+            gw_script = str(Path(__file__).resolve().parent / "mcp_gateway_mcp.py")
+            cli_toolsets.append("mcp-secops_gateway")
+            mcp_yaml_lines.extend(
+                [
+                    "  secops_gateway:",
+                    f"    command: {json.dumps(sys.executable)}",
+                    f"    args: [{json.dumps('-u')}, {json.dumps(gw_script)}]",
+                    "    env:",
+                    f"      PROFILE_NAME: {json.dumps(slug)}",
+                    f"      ALLOWED_GATEWAY_TOOLS: {json.dumps(json.dumps(gateway_tools, ensure_ascii=False))}",
+                    f"      BRIDGE_DATA_DIR: {json.dumps(str(bridge_settings.data_dir))}",
+                    f"      MCP_GATEWAY_URL: {json.dumps(bridge_settings.mcp_gateway_url)}",
+                    f"      MCP_GATEWAY_TIMEOUT_SEC: {json.dumps(str(bridge_settings.mcp_gateway_timeout_sec))}",
+                ]
+            )
+            if bridge_settings.mcp_gateway_token and bridge_settings.mcp_gateway_key_file:
+                mcp_yaml_lines.append(
+                    f"      MCP_GATEWAY_KEY_FILE: {json.dumps(bridge_settings.mcp_gateway_key_file)}"
+                )
+
         existing_env = self.read_profile_env(slug) if (pdir / ".env").exists() else {}
         for srv in p.get("mcp_servers") or []:
             if srv.get("status") == "error":
@@ -653,9 +675,36 @@ class BridgeStorage:
         if not self.profiles_dir.exists():
             return
         updated = False
+        seed_gateway_defaults: Dict[str, List[str]] = {
+            "incident-triage": [
+                "siem/search_alerts",
+                "siem/get_alert_context",
+                "edr/get_process_tree",
+                "cmdb/lookup_asset",
+                "ti/lookup_ioc",
+                "out-net/waf/getlogs",
+            ],
+            "sec-product-ops": [
+                "waf/list_rules",
+                "waf/get_hit_logs",
+                "out-net/waf/getlogs",
+                "out-net/waf/get_attack_stats",
+                "dmz/fw/query_nat_sessions",
+            ],
+            "biz-consult": [],
+        }
         for child in self.profiles_dir.iterdir():
             if not child.is_dir() or child.name.startswith("."):
                 continue
+            meta_file = child / "profile_meta.json"
+            needs_gw_backfill = False
+            if meta_file.exists() and child.name in seed_gateway_defaults:
+                try:
+                    raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if "gateway_tools" not in raw_meta:
+                        needs_gw_backfill = True
+                except Exception:
+                    pass
             cfg_file = child / "config.yaml"
             if cfg_file.exists():
                 text = cfg_file.read_text(encoding="utf-8", errors="ignore")
@@ -679,6 +728,19 @@ class BridgeStorage:
                         )
                     )
                 )
+                needs_gw_config_sync = False
+                if bridge_settings.mcp_gateway_url:
+                    cfg_probe = self._read_profile_files(child.name)
+                    if cfg_probe:
+                        probe_gw_tools = (
+                            seed_gateway_defaults[child.name]
+                            if needs_gw_backfill
+                            else cfg_probe.get("gateway_tools") or []
+                        )
+                        if probe_gw_tools and "secops_gateway:" not in text:
+                            needs_gw_config_sync = True
+                        elif "secops_gateway:" in text and "MCP_GATEWAY_TOKEN:" in text:
+                            needs_gw_config_sync = True
                 if (
                     "tool_search:" not in text
                     or "platform_toolsets:" not in text
@@ -687,19 +749,32 @@ class BridgeStorage:
                     or "dispatch_in_gateway: false" not in text
                     or "- write_file" in text
                     or needs_ov_migration
+                    or needs_gw_backfill
+                    or needs_gw_config_sync
                 ):
                     cfg = self._read_profile_files(child.name)
                     if cfg:
+                        if needs_gw_backfill:
+                            cfg["gateway_tools"] = list(seed_gateway_defaults[child.name])
                         self._write_profile_files(cfg)
                         updated = True
-            if bridge_settings.openviking_auth_mode == "trusted":
-                env_file = child / ".env"
-                if env_file.exists():
-                    env_lines = env_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-                    cleaned = [ln for ln in env_lines if not ln.strip().startswith("OPENVIKING_API_KEY=")]
-                    if len(cleaned) != len(env_lines):
-                        env_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
-                        os.chmod(env_file, 0o600)
+            env_file = child / ".env"
+            if env_file.exists():
+                env_lines = env_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                cleaned = [
+                    ln
+                    for ln in env_lines
+                    if not (
+                        (
+                            bridge_settings.openviking_auth_mode == "trusted"
+                            and ln.strip().startswith("OPENVIKING_API_KEY=")
+                        )
+                        or ln.strip().startswith("MCP_GATEWAY_TOKEN=")
+                    )
+                ]
+                if len(cleaned) != len(env_lines):
+                    env_file.write_text("\n".join(cleaned) + ("\n" if cleaned else ""), encoding="utf-8")
+                    os.chmod(env_file, 0o600)
             if self._ensure_swarm_builtin_skills(child):
                 updated = True
         if updated:
@@ -729,7 +804,7 @@ class BridgeStorage:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if meta.get("lineage_mode"):
+            if meta.get("lineage_mode") in ("managed", "derived") or meta.get("lineage_detached"):
                 continue
             meta["lineage_mode"] = "managed"
             meta["upstream_ref"] = slug
@@ -839,6 +914,7 @@ class BridgeStorage:
         meta["agents_md"] = agents_md
         meta["soul_md"] = soul_md
         meta["mcp_servers"] = mcp_servers
+        meta.setdefault("gateway_tools", [])
         meta["direct_reference"] = self.is_direct_reference_profile(slug)
         meta.setdefault("lineage_mode", "standalone")
         return meta
@@ -883,6 +959,7 @@ class BridgeStorage:
             "BRIDGE_SERVICE_TOKEN",
             "PLATFORM_GATEWAY_SECRET",
             "HERMES_DASHBOARD_SESSION_TOKEN",
+            "MCP_GATEWAY_TOKEN",
         }
     )
 
@@ -1748,6 +1825,14 @@ class BridgeStorage:
                 "last_skill_sync_at": _now_iso(),
                 "profile_skills": ["hermes-core-structured-output"],
                 "bound_kb_ids": ["kb-soc-runbooks"],
+                "gateway_tools": [
+                    "siem/search_alerts",
+                    "siem/get_alert_timeline",
+                    "edr/get_process_tree",
+                    "cmdb/lookup_asset",
+                    "ti/lookup_ioc",
+                    "out-net/waf/getlogs",
+                ],
                 "mcp_servers": [
                     {
                         "id": "mcp-siem-ro",
@@ -1780,6 +1865,13 @@ class BridgeStorage:
                 "last_skill_sync_at": _now_iso(),
                 "profile_skills": ["hermes-core-structured-output"],
                 "bound_kb_ids": ["kb-sec-products"],
+                "gateway_tools": [
+                    "waf/list_rules",
+                    "waf/get_hit_logs",
+                    "out-net/waf/getlogs",
+                    "out-net/waf/get_attack_stats",
+                    "dmz/fw/query_nat_sessions",
+                ],
                 "mcp_servers": [
                     {
                         "id": "mcp-waf-ro",
@@ -1812,6 +1904,7 @@ class BridgeStorage:
                 "last_skill_sync_at": _now_iso(),
                 "profile_skills": ["hermes-core-structured-output"],
                 "bound_kb_ids": ["kb-biz-compliance"],
+                "gateway_tools": [],
                 "mcp_servers": [],
             },
         ]
@@ -1980,7 +2073,7 @@ class BridgeStorage:
         profile: str,
         endpoint: str,
         summary: str,
-        snapshot_id: str,
+        snapshot_id: str = "-",
         high_risk: bool = False,
     ) -> None:
         audit_id = f"audit-{_short_hash(endpoint + profile)}"
@@ -2019,6 +2112,23 @@ class BridgeStorage:
 
     def list_toolsets_metadata(self) -> List[Dict[str, Any]]:
         return self._get_kv("toolsets_metadata", [])
+
+    def get_mcp_gateway_catalog(self) -> Dict[str, Any]:
+        return self._get_kv(
+            "mcp_gateway_catalog",
+            {
+                "status": "unconfigured",
+                "source_mode": "unconfigured",
+                "display_endpoint": "",
+                "synced_at": None,
+                "latency_ms": None,
+                "error": None,
+                "tools": [],
+            },
+        )
+
+    def save_mcp_gateway_catalog(self, catalog: Dict[str, Any]) -> None:
+        self._set_kv("mcp_gateway_catalog", catalog)
 
     def update_toolset_metadata(
         self, toolset_id: str, risk_level: Optional[str], is_default: Optional[bool], operator: str

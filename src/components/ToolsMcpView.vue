@@ -1,28 +1,53 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronRight,
   Copy,
   LayoutGrid,
   List,
   Plus,
   RefreshCw,
+  Server,
   ShieldAlert,
   Trash2,
   Wifi,
   X,
 } from 'lucide-vue-next';
 import { platformApi } from '../api/endpoints';
-import type { McpServerItem, ProfileItem, ToolsetMetadataItem } from '../types';
+import type {
+  McpGatewayCatalogPayload,
+  McpGatewayServiceSummary,
+  McpGatewayToolItem,
+  McpServerItem,
+  PlatformUser,
+  ProfileItem,
+  ToolsetMetadataItem,
+} from '../types';
+import GatewayToolDetailDrawer from './GatewayToolDetailDrawer.vue';
+
+const props = defineProps<{
+  userRole?: PlatformUser['role'];
+}>();
 
 const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
 }>();
 
-const activeTab = ref<'mcp' | 'builtin'>('mcp');
+const activeTab = ref<'gateway' | 'mcp' | 'builtin'>('gateway');
 const viewMode = ref<'list' | 'card'>('list');
 const loading = ref(true);
 
+// Gateway unified catalog state
+const gatewayCatalog = ref<McpGatewayCatalogPayload | null>(null);
+const syncingGateway = ref(false);
+const selectedServiceType = ref<string>('all');
+const selectedNetworkZone = ref<string>('all');
+const selectedRiskLevel = ref<string>('all');
+const activeGatewayTool = ref<McpGatewayToolItem | null>(null);
+
+// Per-Profile MCP & Built-in Toolsets state (preserved)
 const profiles = ref<ProfileItem[]>([]);
 const selectedProfileName = ref<string>('incident-triage');
 const mcpServers = ref<McpServerItem[]>([]);
@@ -42,6 +67,74 @@ const mcpForm = ref({
 // Copy MCP to other Profiles Modal
 const copySourceMcp = ref<McpServerItem | null>(null);
 const copyTargets = ref<string[]>([]);
+
+const canSyncGateway = computed(
+  () => props.userRole === 'platform_admin' || props.userRole === 'agent_admin'
+);
+
+const networkZoneOptions = computed(() => {
+  const zones = gatewayCatalog.value?.network_zones || [];
+  return zones.map((z) => ({
+    value: z.network_zone,
+    label: networkZoneLabel(z.network_zone),
+    count: z.count,
+  }));
+});
+
+const filteredGatewayTools = computed<McpGatewayToolItem[]>(() => {
+  const all = gatewayCatalog.value?.tools || [];
+  return all.filter((t) => {
+    if (
+      selectedServiceType.value !== 'all' &&
+      t.service_type !== selectedServiceType.value
+    ) {
+      return false;
+    }
+    if (
+      selectedNetworkZone.value !== 'all' &&
+      t.network_zone !== selectedNetworkZone.value
+    ) {
+      return false;
+    }
+    if (
+      selectedRiskLevel.value !== 'all' &&
+      t.risk_level !== selectedRiskLevel.value
+    ) {
+      return false;
+    }
+    return true;
+  });
+});
+
+interface GatewayServiceGroup {
+  service_type: string;
+  label: string;
+  description: string;
+  items: McpGatewayToolItem[];
+}
+
+const groupedGatewayTools = computed<GatewayServiceGroup[]>(() => {
+  const svcMeta = new Map<string, McpGatewayServiceSummary>(
+    (gatewayCatalog.value?.services || []).map((s) => [s.service_type, s])
+  );
+  const map = new Map<string, McpGatewayToolItem[]>();
+  for (const t of filteredGatewayTools.value) {
+    const list = map.get(t.service_type) || [];
+    list.push(t);
+    map.set(t.service_type, list);
+  }
+  return Array.from(map.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([stype, items]) => {
+      const meta = svcMeta.get(stype);
+      return {
+        service_type: stype,
+        label: meta?.label || items[0]?.service_label || stype.toUpperCase(),
+        description: meta?.description || '',
+        items,
+      };
+    });
+});
 
 const groupedToolsets = computed(() => {
   const map = new Map<string, ToolsetMetadataItem[]>();
@@ -69,13 +162,43 @@ const groupedMcps = computed(() => {
   }));
 });
 
+function networkZoneLabel(zone?: string): string {
+  const key = (zone || 'intranet').trim().toLowerCase();
+  if (key === 'intranet' || key === 'local' || key === 'internal' || key === 'in-net') {
+    return '本网';
+  }
+  if (key === 'out-net') return '外网';
+  if (key === 'dmz') return '专网';
+  if (key === 'cloud') return '云上 VPC';
+  if (key === 'branch') return '分支网段';
+  return zone || '本网';
+}
+
+function toolDisplayName(tool: McpGatewayToolItem): string {
+  return `${tool.service_type}/${tool.function_name}`;
+}
+
+function riskLabel(risk: 'low' | 'medium' | 'high'): string {
+  if (risk === 'high') return '高危写操作';
+  if (risk === 'medium') return '中危';
+  return '低危只读';
+}
+
+function riskClass(risk: 'low' | 'medium' | 'high'): string {
+  if (risk === 'high') return 'text-rose-600 dark:text-rose-400 font-medium';
+  if (risk === 'medium') return 'text-amber-600 dark:text-amber-400';
+  return 'text-slate-500 dark:text-slate-400';
+}
+
 async function loadInitial() {
   loading.value = true;
   try {
-    const [pRes, tRes] = await Promise.all([
+    const [gwRes, pRes, tRes] = await Promise.all([
+      platformApi.getMcpGatewayCatalog().catch(() => null),
       platformApi.listProfiles(),
       platformApi.listToolsetMetadata(),
     ]);
+    gatewayCatalog.value = gwRes;
     profiles.value = pRes.items;
     toolsetsMeta.value = tRes.items;
     if (
@@ -89,6 +212,39 @@ async function loadInitial() {
     emit('toast', err instanceof Error ? err.message : '加载工具库失败', 'warn');
   } finally {
     loading.value = false;
+  }
+}
+
+async function handleSyncGateway() {
+  if (!canSyncGateway.value) {
+    emit('toast', '仅管理员可执行 Gateway 目录同步', 'warn');
+    return;
+  }
+  syncingGateway.value = true;
+  try {
+    const res = await platformApi.syncMcpGatewayCatalog();
+    gatewayCatalog.value = res;
+    if (activeGatewayTool.value) {
+      activeGatewayTool.value =
+        res.tools.find((t) => t.name === activeGatewayTool.value?.name) || null;
+    }
+    if (res.gateway.status === 'connected') {
+      emit(
+        'toast',
+        `已从 Gateway 同步 ${res.summary.total_tools} 项工具（覆盖 ${res.summary.service_type_count} 类服务）`,
+        'success'
+      );
+    } else {
+      emit(
+        'toast',
+        res.gateway.error || 'Gateway 当前不可达，已保留缓存目录',
+        'warn'
+      );
+    }
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '刷新同步失败', 'warn');
+  } finally {
+    syncingGateway.value = false;
   }
 }
 
@@ -146,7 +302,11 @@ async function handleDeleteMcp(mcp: McpServerItem) {
   try {
     await platformApi.deleteProfileMcp(selectedProfileName.value, mcp.id);
     mcpServers.value = mcpServers.value.filter((m) => m.id !== mcp.id);
-    emit('toast', `已从 [${selectedProfileName.value}] 移除 MCP「${mcp.name}」`, 'warn');
+    emit(
+      'toast',
+      `已从 [${selectedProfileName.value}] 移除 MCP「${mcp.name}」`,
+      'warn'
+    );
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '删除失败', 'warn');
   }
@@ -245,17 +405,28 @@ onMounted(() => {
       class="px-6 py-4 bg-white dark:bg-[#181b22] border-b border-slate-200 dark:border-[#2a2f3c] flex flex-wrap items-center justify-between gap-3 shrink-0"
     >
       <div>
-        <h1 class="text-[16px] font-semibold">
-          工具库（按 Profile 管理 MCP + 全局内置工具风险元数据）
+        <h1 class="text-[16px] font-semibold text-slate-900 dark:text-slate-100">
+          工具库（Gateway 统一目录）
         </h1>
         <p class="text-[12.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-          遵循 v1.2 作用域约定：MCP 按 Profile 维护并支持快捷复制到其他 Profile（凭据只写不回显）；内置工具集中维护风险分级与「默认工具」标签。
+          接入内部 Gateway 统一暴露平台及各网段安全产品工具（<span class="font-mono">服务类型/工具名</span>），同时兼容 Profile 独立 MCP 与内置工具集。
         </p>
       </div>
       <div class="flex items-center gap-2">
         <button
+          v-if="activeTab === 'gateway' && canSyncGateway"
           type="button"
-          class="h-9 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12.5px] inline-flex items-center gap-1"
+          :disabled="syncingGateway"
+          class="h-9 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] disabled:opacity-50 text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          @click="handleSyncGateway"
+        >
+          <RefreshCw :class="['w-3.5 h-3.5', syncingGateway ? 'animate-spin' : '']" />
+          {{ syncingGateway ? '同步中...' : '刷新同步网关目录' }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="h-9 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12.5px] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
           @click="loadInitial"
         >
           <RefreshCw class="w-3.5 h-3.5" />
@@ -264,7 +435,7 @@ onMounted(() => {
         <button
           v-if="activeTab === 'mcp'"
           type="button"
-          class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium inline-flex items-center gap-1.5"
+          class="h-9 px-4 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[13px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
           @click="showAddMcp = true"
         >
           <Plus class="w-4 h-4" />
@@ -277,26 +448,44 @@ onMounted(() => {
     <div
       class="px-6 py-2.5 bg-white dark:bg-[#161920] border-b border-slate-200 dark:border-[#2a2f3c] flex flex-wrap items-center justify-between gap-3 shrink-0"
     >
-      <div class="flex items-center gap-4 text-[13px]">
+      <div class="flex items-center gap-5 text-[13px]">
         <button
           type="button"
           :class="[
-            'py-1.5 border-b-2 font-medium',
-            activeTab === 'mcp'
+            'py-1.5 border-b-2 font-medium whitespace-nowrap shrink-0 transition-colors',
+            activeTab === 'gateway'
               ? 'border-[#1476ff] text-[#1476ff]'
-              : 'border-transparent text-slate-500',
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200',
           ]"
-          @click="activeTab = 'mcp'"
+          @click="activeTab = 'gateway'"
         >
-          Profile MCP 工具
+          Gateway 工具目录
+          <span
+            v-if="gatewayCatalog"
+            class="ml-1 font-mono text-[11.5px] tabular-nums opacity-75"
+          >
+            {{ gatewayCatalog.summary.total_tools }}
+          </span>
         </button>
         <button
           type="button"
           :class="[
-            'py-1.5 border-b-2 font-medium',
+            'py-1.5 border-b-2 font-medium whitespace-nowrap shrink-0 transition-colors',
+            activeTab === 'mcp'
+              ? 'border-[#1476ff] text-[#1476ff]'
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200',
+          ]"
+          @click="activeTab = 'mcp'"
+        >
+          Profile 独立 MCP
+        </button>
+        <button
+          type="button"
+          :class="[
+            'py-1.5 border-b-2 font-medium whitespace-nowrap shrink-0 transition-colors',
             activeTab === 'builtin'
               ? 'border-[#1476ff] text-[#1476ff]'
-              : 'border-transparent text-slate-500',
+              : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200',
           ]"
           @click="activeTab = 'builtin'"
         >
@@ -320,6 +509,7 @@ onMounted(() => {
         <div class="flex rounded-md border border-slate-200 dark:border-[#323846] overflow-hidden">
           <button
             type="button"
+            title="列表视图"
             :class="[
               'p-1.5',
               viewMode === 'list' ? 'bg-[#1476ff]/12 text-[#1476ff]' : 'text-slate-500',
@@ -330,6 +520,7 @@ onMounted(() => {
           </button>
           <button
             type="button"
+            title="卡片视图"
             :class="[
               'p-1.5',
               viewMode === 'card' ? 'bg-[#1476ff]/12 text-[#1476ff]' : 'text-slate-500',
@@ -348,13 +539,237 @@ onMounted(() => {
         正在加载工具库...
       </div>
 
-      <!-- Tab 1: Per-Profile MCP -->
+      <!-- Tab 1: Gateway Unified Catalog -->
+      <div v-else-if="activeTab === 'gateway'" class="max-w-[1380px] mx-auto space-y-4">
+        <!-- Gateway Summary Bar -->
+        <div
+          v-if="gatewayCatalog"
+          class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12px] text-slate-500 dark:text-slate-400 font-mono tabular-nums"
+        >
+          <div class="flex flex-wrap items-center gap-x-5 gap-y-1">
+            <span>
+              全量 <strong class="text-slate-900 dark:text-slate-100">{{ gatewayCatalog.summary.total_tools }}</strong>
+            </span>
+            <span>
+              服务类型 <strong class="text-slate-900 dark:text-slate-100">{{ gatewayCatalog.summary.service_type_count }}</strong>
+            </span>
+            <span>
+              本网 <strong class="text-slate-900 dark:text-slate-100">{{ gatewayCatalog.summary.intranet_tools }}</strong>
+            </span>
+            <span>
+              跨网 <strong class="text-slate-900 dark:text-slate-100">{{ gatewayCatalog.summary.cross_network_tools }}</strong>
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-400">
+            <span v-if="gatewayCatalog.gateway.latency_ms !== null">
+              {{ gatewayCatalog.gateway.latency_ms }}ms
+            </span>
+            <span v-if="gatewayCatalog.gateway.synced_at">
+              同步于 {{ gatewayCatalog.gateway.synced_at }}
+            </span>
+          </div>
+        </div>
+
+        <!-- Degraded Error Notice -->
+        <div
+          v-if="gatewayCatalog?.gateway.error && gatewayCatalog.gateway.status !== 'connected'"
+          class="rounded-lg border border-amber-200 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/30 px-4 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-200 flex items-center gap-2"
+        >
+          <AlertTriangle class="w-4 h-4 shrink-0" />
+          <span>{{ gatewayCatalog.gateway.error }}</span>
+        </div>
+
+        <!-- Filter Bar (Service Type, Network Zone, Risk Level) -->
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex items-center gap-2 text-[12px]">
+            <span class="text-slate-500 dark:text-slate-400 whitespace-nowrap">服务类型</span>
+            <select
+              v-model="selectedServiceType"
+              class="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#181b22] text-[12px] text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">全部服务类型</option>
+              <option
+                v-for="svc in gatewayCatalog?.services || []"
+                :key="svc.service_type"
+                :value="svc.service_type"
+              >
+                {{ svc.label }} ({{ svc.service_type }})
+              </option>
+            </select>
+          </div>
+
+          <div class="flex items-center gap-2 text-[12px]">
+            <span class="text-slate-500 dark:text-slate-400 whitespace-nowrap">网络域</span>
+            <select
+              v-model="selectedNetworkZone"
+              class="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#181b22] text-[12px] text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">全部网络域</option>
+              <option
+                v-for="z in networkZoneOptions"
+                :key="z.value"
+                :value="z.value"
+              >
+                {{ z.label }} ({{ z.count }})
+              </option>
+            </select>
+          </div>
+
+          <div class="flex items-center gap-2 text-[12px]">
+            <span class="text-slate-500 dark:text-slate-400 whitespace-nowrap">风险分级</span>
+            <select
+              v-model="selectedRiskLevel"
+              class="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#181b22] text-[12px] text-slate-700 dark:text-slate-200"
+            >
+              <option value="all">全部风险分级</option>
+              <option value="low">低危只读</option>
+              <option value="medium">中危</option>
+              <option value="high">高危写操作</option>
+            </select>
+          </div>
+
+          <button
+            v-if="
+              selectedServiceType !== 'all' ||
+              selectedNetworkZone !== 'all' ||
+              selectedRiskLevel !== 'all'
+            "
+            type="button"
+            class="h-9 px-3 rounded-lg border border-slate-200 dark:border-[#323846] text-[12px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white dark:hover:bg-[#181b22]"
+            @click="
+              selectedServiceType = 'all';
+              selectedNetworkZone = 'all';
+              selectedRiskLevel = 'all';
+            "
+          >
+            重置筛选
+          </button>
+        </div>
+
+        <!-- Grouped Tools Area -->
+        <div class="min-w-0 space-y-5">
+          <div
+            v-if="groupedGatewayTools.length === 0"
+            class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-10 text-center space-y-2"
+          >
+            <div class="text-[13.5px] font-medium text-slate-700 dark:text-slate-200">
+              当前筛选条件下暂无匹配的网关工具
+            </div>
+            <div class="text-[12px] text-slate-400">
+              可重置服务类型、网络域或风险分级筛选条件，或点击右上角「刷新同步网关目录」重新拉取。
+            </div>
+            <button
+              type="button"
+              class="mt-2 h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232836]"
+              @click="
+                selectedServiceType = 'all';
+                selectedNetworkZone = 'all';
+                selectedRiskLevel = 'all';
+              "
+            >
+              重置全部筛选
+            </button>
+          </div>
+
+            <section
+              v-for="group in groupedGatewayTools"
+              :key="group.service_type"
+              class="space-y-2"
+            >
+              <div class="flex flex-wrap items-baseline justify-between gap-2 px-0.5">
+                <div class="flex items-baseline gap-2">
+                  <h2 class="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
+                    {{ group.label }}
+                  </h2>
+                  <span class="font-mono text-[12px] text-slate-400">
+                    {{ group.service_type }}
+                  </span>
+                  <span
+                    v-if="group.description"
+                    class="hidden sm:inline text-[12px] text-slate-400"
+                  >
+                    · {{ group.description }}
+                  </span>
+                </div>
+                <div class="text-[11.5px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {{ group.items.length }} 项
+                </div>
+              </div>
+
+              <!-- List or Card View -->
+              <div
+                :class="
+                  viewMode === 'card'
+                    ? 'grid grid-cols-1 md:grid-cols-2 gap-3'
+                    : 'rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] divide-y divide-slate-100 dark:divide-[#252a36]'
+                "
+              >
+                <button
+                  v-for="t in group.items"
+                  :key="t.name"
+                  type="button"
+                  :class="[
+                    'w-full text-left transition-colors group',
+                    viewMode === 'card'
+                      ? 'rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] hover:border-[#1476ff]/60 p-4 flex flex-col justify-between gap-2.5'
+                      : 'px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-[#1e222c] flex items-center justify-between gap-4',
+                  ]"
+                  @click="activeGatewayTool = t"
+                >
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <Server class="w-3.5 h-3.5 text-[#1476ff] shrink-0" />
+                      <span
+                        class="font-mono text-[13px] font-semibold text-slate-900 dark:text-slate-100 group-hover:text-[#1476ff] truncate"
+                      >
+                        {{ toolDisplayName(t) }}
+                      </span>
+                    </div>
+
+                    <p class="text-[12px] text-slate-500 dark:text-slate-400 line-clamp-2">
+                      {{ t.description }}
+                    </p>
+
+                    <div class="text-[11.5px] text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span class="text-slate-600 dark:text-slate-300">
+                        所在网络：{{ networkZoneLabel(t.network_zone) }}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span :class="riskClass(t.risk_level)">
+                        {{ riskLabel(t.risk_level) }}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span class="font-mono tabular-nums">
+                        已授权 {{ t.authorized_profiles.length }} 个智能体
+                      </span>
+                    </div>
+                  </div>
+
+                  <div
+                    :class="[
+                      'flex items-center gap-1.5 text-[12px] text-slate-400 group-hover:text-[#1476ff] shrink-0',
+                      viewMode === 'card' ? 'justify-end w-full pt-2 border-t border-slate-100 dark:border-[#252a36]' : '',
+                    ]"
+                  >
+                    <span class="inline-flex items-center gap-0.5 whitespace-nowrap">
+                      详情与调试
+                      <ChevronRight class="w-3.5 h-3.5" />
+                    </span>
+                  </div>
+                </button>
+              </div>
+            </section>
+        </div>
+      </div>
+
+      <!-- Tab 2: Per-Profile MCP (Preserved) -->
       <div v-else-if="activeTab === 'mcp'" class="max-w-7xl mx-auto space-y-5">
         <div
           v-if="mcpServers.length === 0"
           class="rounded-xl bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] p-10 text-center text-[13px] text-slate-400"
         >
-          Profile <code>{{ selectedProfileName }}</code> 暂未配置 MCP Server（点击右上角新增，或从其他 Profile 复制）。
+          Profile <code>{{ selectedProfileName }}</code> 暂未配置独立 MCP Server（点击右上角新增，或从其他 Profile 复制）。
         </div>
 
         <div v-for="group in groupedMcps" :key="group.category" class="space-y-2">
@@ -381,7 +796,7 @@ onMounted(() => {
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex items-center gap-2 flex-wrap">
                   <span class="font-medium text-[13.5px]">{{ m.name }}</span>
-                  <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#232836] font-mono text-[11px]">
+                  <span class="text-[11.5px] font-mono text-slate-500">
                     {{ m.transport }}
                   </span>
                   <span
@@ -432,7 +847,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- Tab 2: Global Built-in Toolsets Metadata -->
+      <!-- Tab 3: Global Built-in Toolsets Metadata (Preserved) -->
       <div v-else class="max-w-7xl mx-auto space-y-5">
         <div
           class="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/40 text-[12.5px] text-amber-800 dark:text-amber-200 flex items-center gap-2"
@@ -469,9 +884,9 @@ onMounted(() => {
                   <span class="font-mono font-semibold text-[13px]">{{ t.name }}</span>
                   <span
                     v-if="t.is_default"
-                    class="px-1.5 py-0.5 rounded text-[10.5px] bg-blue-50 text-[#1476ff] dark:bg-blue-950/40"
+                    class="text-[11px] font-medium text-[#1476ff]"
                   >
-                    默认工具
+                    · 默认工具
                   </span>
                 </div>
                 <p class="text-[12px] text-slate-500 mt-0.5">{{ t.desc }}</p>
@@ -512,6 +927,15 @@ onMounted(() => {
         </div>
       </div>
     </div>
+
+    <!-- MCP Gateway Tool Detail & Admin Test Drawer -->
+    <GatewayToolDetailDrawer
+      :tool="activeGatewayTool"
+      :profiles="profiles"
+      :user-role="userRole"
+      @close="activeGatewayTool = null"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
 
     <!-- Add MCP Modal -->
     <div

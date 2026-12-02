@@ -7,6 +7,8 @@ import type {
   KbReadResult,
   KnowledgeBaseItem,
   MachineSkillItem,
+  McpGatewayCatalogPayload,
+  McpGatewayTestResult,
   McpServerItem,
   MessageItem,
   MgmtAuditItem,
@@ -90,6 +92,7 @@ export const platformApi = {
     enabled_toolsets?: string[];
     shared_skills?: string[];
     bound_kb_ids: string[];
+    gateway_tools?: string[];
     creation_mode?: ProfileCreationMode;
     source_ref?: string;
   }) =>
@@ -139,6 +142,7 @@ export const platformApi = {
         | 'enabled_toolsets'
         | 'shared_skills'
         | 'bound_kb_ids'
+        | 'gateway_tools'
       >
     >
   ) =>
@@ -206,7 +210,44 @@ export const platformApi = {
       method: 'POST',
     }),
 
-  // 4. Tools & Per-Profile MCP
+  // 4. Tools, MCP Gateway & Per-Profile MCP
+  getMcpGatewayCatalog: (params?: {
+    service_type?: string;
+    network_zone?: string;
+    risk_level?: string;
+    q?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.service_type && params.service_type !== 'all') {
+      qs.set('service_type', params.service_type);
+    }
+    if (params?.network_zone && params.network_zone !== 'all') {
+      qs.set('network_zone', params.network_zone);
+    }
+    if (params?.risk_level && params.risk_level !== 'all') {
+      qs.set('risk_level', params.risk_level);
+    }
+    if (params?.q && params.q.trim()) {
+      qs.set('q', params.q.trim());
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<McpGatewayCatalogPayload>(
+      `/api/v1/mcp-gateway/catalog${suffix}`
+    );
+  },
+  syncMcpGatewayCatalog: () =>
+    apiRequest<McpGatewayCatalogPayload>('/api/v1/mcp-gateway/sync', {
+      method: 'POST',
+    }),
+  testMcpGatewayTool: (payload: {
+    tool_name: string;
+    arguments: Record<string, unknown>;
+    confirm_high_risk?: boolean;
+  }) =>
+    apiRequest<McpGatewayTestResult>('/api/v1/mcp-gateway/tools/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listToolsetMetadata: () =>
     apiRequest<{ items: ToolsetMetadataItem[] }>('/api/v1/toolsets/metadata'),
   updateToolsetMetadata: (payload: {

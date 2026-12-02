@@ -99,6 +99,7 @@ export interface ProfileItem {
   last_skill_sync_at: string | null;
   profile_skills: string[];
   bound_kb_ids: string[];
+  gateway_tools?: string[];
   mcp_servers: McpServerItem[];
   runtime: RuntimeStatusInfo;
   lineage_mode?: ProfileLineageMode;
@@ -373,6 +374,75 @@ export interface ToolsetMetadataItem {
   desc: string;
   risk_level: 'low' | 'medium' | 'high';
   is_default: boolean;
+}
+
+export interface McpGatewayInfo {
+  status: 'connected' | 'degraded' | 'unconfigured' | string;
+  source_mode: 'local_dev_gateway' | 'remote_gateway' | 'unconfigured' | string;
+  display_endpoint: string;
+  synced_at: string | null;
+  latency_ms: number | null;
+  error: string | null;
+  config_mode: 'env_readonly' | string;
+}
+
+export interface McpGatewaySummary {
+  total_tools: number;
+  filtered_tools: number;
+  service_type_count: number;
+  intranet_tools: number;
+  cross_network_tools: number;
+  network_zone_count: number;
+}
+
+export interface McpGatewayServiceSummary {
+  service_type: string;
+  label: string;
+  description: string;
+  total_count: number;
+  intranet_count: number;
+  cross_network_count: number;
+  network_zones: string[];
+}
+
+export interface McpGatewayZoneSummary {
+  network_zone: string;
+  label: string;
+  is_cross_network: boolean;
+  count: number;
+}
+
+export interface McpGatewayToolItem {
+  name: string;
+  network_zone: string;
+  network_label: string;
+  is_cross_network: boolean;
+  service_type: string;
+  service_label: string;
+  function_name: string;
+  route_path: string;
+  description: string;
+  risk_level: 'low' | 'medium' | 'high';
+  input_schema: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
+  authorized_profiles: string[];
+}
+
+export interface McpGatewayCatalogPayload {
+  gateway: McpGatewayInfo;
+  summary: McpGatewaySummary;
+  services: McpGatewayServiceSummary[];
+  network_zones: McpGatewayZoneSummary[];
+  tools: McpGatewayToolItem[];
+}
+
+export interface McpGatewayTestResult {
+  ok: boolean;
+  tool_name: string;
+  latency_ms: number;
+  is_error: boolean;
+  output_text: string;
+  output_json: unknown;
 }
 
 export interface KbDocumentItem {

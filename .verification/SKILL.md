@@ -12,8 +12,8 @@ description: Hermes SecOps v1.2 可持续风险驱动验证工程技能。任何
 ## 1. 触发时机
 
 满足以下任一条件时，必须在交付前执行本技能流程：
-- 修改前端（`src/`、`index.html`、`vite.config.ts`）、代理（`server.ts`）、平台后端（`backend/`）或桥接层（`bridge/`）代码；
-- 新增/调整 REST API、WebSocket 事件、OpenViking 适配逻辑、MCP/Skill/Profile 配置项；
+- 修改前端（`src/`、`index.html`、`vite.config.ts`）、代理（`server.ts`）、平台后端（`backend/`）、桥接层（`bridge/`）或内置 Distribution 目录（`profiles_catalog/`）代码；
+- 新增/调整 REST API、WebSocket 事件、OpenViking 适配逻辑、Distribution 上游同步逻辑、MCP/Skill/Profile 配置项；
 - 修改容器拓扑（`docker-compose.*.yml`、`docker/`）、环境变量模板（`.env*.example`）或 Hermes 构建脚本（`scripts/fetch_slim_hermes.sh`）。
 
 ---
@@ -37,24 +37,24 @@ description: Hermes SecOps v1.2 可持续风险驱动验证工程技能。任何
 | 变更范围 | 必跑命令 | 说明 |
 | :--- | :--- | :--- |
 | 前端 / 代理（`preview`） | `.venv/bin/python scripts/verify.py run --layer L0` + `--layer L1 --group preview` | `vue-tsc`、`vite build`、Preview Host 放行、全模块无 400 |
-| 后端 / Bridge / 鉴权（`auth`） | `.venv/bin/python scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、Python `3.14` 与锁定版本、RBAC 越权、`X-Bridge-Token` |
-| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 19 项高风险边界、四版本锁定与双平台一致性单测（< 3s） |
-| 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E（含 `swarms`） |
+| 后端 / Bridge / 鉴权（`auth`） | `.venv/bin/python scripts/verify.py doctor` + `--layer L1 --group auth` | 4 端口、Python `3.14` 与锁定版本、`profiles_catalog/` 6 套包完整性、RBAC 越权、`X-Bridge-Token` |
+| 进程池 / 状态机 / 边界 / 容器 | `.venv/bin/python scripts/verify.py run --layer L4` | 22 项高风险边界、Distribution/派生上游同步、前后端契约一致、四版本锁定与双平台一致性单测 |
+| 具体业务域变更 | `.venv/bin/python scripts/verify.py run --layer L1 --group <域>` | 定向快速回归对应域 E2E（含 `profile` 原生纳管/派生/分模块上游同步、`swarms` 等） |
 | 重大变更 / 发布前 / 多域改动 | `.venv/bin/python scripts/verify.py run --layer all` | 全量串行执行 `L3 -> L0 -> L4 -> L1` |
 
 ### Step 4：测试用例可持续增补规则（随功能同步演进）
 新增能力或修复线上缺陷时，必须同步补充回归防线，禁止“只改功能不补测试”：
-1. **状态机 / 隔离 / 安全红线 / 容器一致类**：优先在 `tests/test_high_risk_boundaries.py` 新增 `L4-B*` 用例（纯内存或 `tempfile` 隔离，不干扰线上进程）；
-2. **REST / WS / ACP / OpenViking / Kanban Swarm 端到端契约类**：在 `tests/test_v12_e2e.py` 新增 `TC-*` 用例并归入对应 `--group`；
-3. **测试隔离规范**：所有动态创建的 Profile、知识库、会话、共享技能、任务幂等键、文档文件名以及协作任务看板前缀/标识 **必须以 `vrf-` 开头**（Swarm 使用 `board_prefix: "vrf-msn"`）；
-4. **种子保护红线**：严禁修改或删除 3 个默认 Profile（`incident-triage`、`sec-product-ops`、`biz-consult`）及 3 个默认知识库（`kb-soc-runbooks`、`kb-sec-products`、`kb-biz-compliance`）的既有基准数据，严禁直接 `DELETE` SQLite `kv_state` 整行。
+1. **状态机 / 隔离 / 安全红线 / 前后端契约 / 容器一致类**：优先在 `tests/test_high_risk_boundaries.py` 新增 `L4-B*` 用例（纯内存或 `tempfile` 隔离，不干扰线上进程）；
+2. **REST / WS / ACP / OpenViking / Distribution 同步 / Kanban Swarm 端到端契约类**：在 `tests/test_v12_e2e.py` 新增 `TC-*` 用例并归入对应 `--group`；
+3. **测试隔离规范**：所有动态创建的 Profile（含 `~/.hermes/profiles/vrf-*` 派生目录与 `native_profile_bindings` 键）、知识库、会话、共享技能、任务幂等键、文档文件名以及协作任务看板前缀/标识 **必须以 `vrf-` 开头**（Swarm 使用 `board_prefix: "vrf-msn"`）；测试临时纳管宿主机 `default` 时必须在 `finally` 中安全解绑（严禁 `delete_files=true`）；
+4. **种子保护红线**：严禁修改或删除 3 个默认 Profile（`incident-triage`、`sec-product-ops`、`biz-consult`）、6 套 `profiles_catalog/` 静态包及 3 个默认知识库（`kb-soc-runbooks`、`kb-sec-products`、`kb-biz-compliance`）的既有基准数据，严禁直接 `DELETE` SQLite `kv_state` 整行。
 
 ### Step 5：清理与双门禁验收
 ```bash
 .venv/bin/python scripts/verify.py cleanup
 ```
-- 确认 `cleanup.json` 中 `passed: true`、`profiles_ok: true`、`kbs_ok: true`；
-- 确认 `artifacts/verify/latest/` 证据已落盘（`summary.json`、`doctor.json`、`l4_boundaries.json`、`l1_e2e.json` 等已自动脱敏）；
+- 确认 `cleanup.json` 中 `passed: true`、`profiles_ok: true`、`kbs_ok: true`、`catalog_ok: true`；
+- 确认 `artifacts/verify/latest/` 证据已落盘（`summary.json`、`doctor.json`、`l4_boundaries.json`、`l1_e2e.json` 等已自动脱敏，含 `X-Bridge-Token` / `X-Hermes-Session-Token` 掩码）；
 - 若改动涉及前端/构建配置，同步执行 `npm run lint`（`vue-tsc --noEmit`）与 `npm run build` 验证零告警零报错。
 
 ---

@@ -403,6 +403,180 @@ async def tc_b6_profile_native_distribution_and_upstream_sync(client: httpx.Asyn
     )
 
 
+async def tc_b7_profile_upstream_diff_selective_sync_and_rbac(client: httpx.AsyncClient) -> str:
+    ts = int(time.time() * 1000) % 1000000
+    slug = f"vrf-prof-sync-{ts}"
+    created = False
+    try:
+        # 1. Derive a temporary profile from real catalog Distribution phishing-analyst
+        r_cr = await client.post(
+            "/api/v1/profiles",
+            json={
+                "name": slug,
+                "display_name": "vrf-上游同步实机验证",
+                "tier": "on_demand",
+                "task_concurrency_limit": 2,
+                "creation_mode": "derive",
+                "source_ref": "catalog:phishing-analyst",
+            },
+        )
+        assert r_cr.status_code == 200, r_cr.text
+        created = True
+        orig_agents = r_cr.json()["profile"]["agents_md"]
+
+        # 2. RBAC enforcement on upstream-diff / upstream-sync / upstream-action
+        ro_hdrs = {"X-Dev-Role": "readonly"}
+        assert (await client.get(f"/api/v1/profiles/{slug}/upstream-diff", headers=ro_hdrs)).status_code == 403
+        assert (
+            await client.post(
+                f"/api/v1/profiles/{slug}/upstream-sync",
+                headers=ro_hdrs,
+                json={"sync_agents_md": True},
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                f"/api/v1/profiles/{slug}/upstream-action",
+                headers=ro_hdrs,
+                json={"action": "ignore_version"},
+            )
+        ).status_code == 403
+
+        cross_hdrs = {"X-Dev-Role": "agent_admin", "X-Dev-Allowed-Profiles": "biz-consult"}
+        assert (await client.get(f"/api/v1/profiles/{slug}/upstream-diff", headers=cross_hdrs)).status_code == 403
+        assert (
+            await client.post(
+                f"/api/v1/profiles/{slug}/upstream-sync",
+                headers=cross_hdrs,
+                json={"sync_agents_md": True},
+            )
+        ).status_code == 403
+
+        # 3. Mutate AGENTS.md & SOUL.md locally, trim enabled_toolsets so upstream has pending tool diff, & add local custom MCP
+        local_agents_marker = "# VRF Local Agents Override\nTemporary local edit.\n"
+        local_soul_marker = "# VRF Local Soul Override\nKeep custom executive tone.\n"
+        r_pr = await client.put(
+            f"/api/v1/profiles/{slug}/prompts",
+            json={"agents_md": local_agents_marker, "soul_md": local_soul_marker},
+        )
+        assert r_pr.status_code == 200, r_pr.text
+
+        r_tl = await client.patch(
+            f"/api/v1/profiles/{slug}",
+            json={"enabled_toolsets": ["openviking_search"]},
+        )
+        assert r_tl.status_code == 200, r_tl.text
+
+        r_mcp = await client.post(
+            f"/api/v1/profiles/{slug}/mcp-servers",
+            json={
+                "name": "vrf-本地私有MCP",
+                "category": "SIEM",
+                "transport": "http",
+                "target": "http://127.0.0.1:19988/mcp",
+                "tools": ["query_vrf_local"],
+            },
+        )
+        assert r_mcp.status_code == 200, r_mcp.text
+        local_mcp_id = r_mcp.json()["server"]["id"]
+
+        # 4. Inspect upstream-diff canonical top-level schema & protected local MCP
+        r_diff = await client.get(f"/api/v1/profiles/{slug}/upstream-diff")
+        assert r_diff.status_code == 200, r_diff.text
+        diff = r_diff.json().get("diff") or {}
+        assert "modules" not in diff, diff.keys()
+        for k in ("prompts", "tools_mcp", "skills"):
+            assert k in diff and isinstance(diff[k], dict), (k, diff)
+        assert diff["prompts"]["agents_md"]["status"] == "local_only_modified", diff["prompts"]["agents_md"]
+        assert diff["prompts"]["soul_md"]["status"] == "local_only_modified", diff["prompts"]["soul_md"]
+        assert diff["tools_mcp"]["tools"]["has_change"] is True and len(diff["tools_mcp"]["tools"]["added"]) >= 1
+        assert diff["has_updates"] is True and diff["pending_count"] >= 1
+        protected_ids = {m["id"] for m in diff["tools_mcp"]["protected_local_mcps"]}
+        assert local_mcp_id in protected_ids, diff["tools_mcp"]["protected_local_mcps"]
+
+        # Also check structured diff_lines item shape on seed incident-triage if any prompt diff lines exist
+        r_it_diff = await client.get("/api/v1/profiles/incident-triage/upstream-diff")
+        assert r_it_diff.status_code == 200, r_it_diff.text
+        it_diff = r_it_diff.json()["diff"]
+        for pkey in ("agents_md", "soul_md"):
+            for dl in it_diff["prompts"][pkey].get("diff_lines") or []:
+                assert isinstance(dl, dict) and set(dl.keys()) == {"type", "text"}, dl
+
+        # 5. Empty upstream-sync selection must fail with 400 BAD_REQUEST
+        r_empty = await client.post(
+            f"/api/v1/profiles/{slug}/upstream-sync",
+            json={
+                "sync_agents_md": False,
+                "sync_soul_md": False,
+                "sync_tools": False,
+                "mcp_ids": [],
+                "skill_ids": [],
+            },
+        )
+        assert r_empty.status_code == 400 and r_empty.json()["code"] == "BAD_REQUEST", (
+            r_empty.status_code,
+            r_empty.text,
+        )
+
+        # 6. Selective sync: ONLY AGENTS.md + tools (keep custom SOUL.md & local MCP untouched)
+        r_sync = await client.post(
+            f"/api/v1/profiles/{slug}/upstream-sync",
+            json={
+                "sync_agents_md": True,
+                "sync_soul_md": False,
+                "sync_tools": True,
+                "mcp_ids": [],
+                "skill_ids": [],
+            },
+        )
+        assert r_sync.status_code == 200, r_sync.text
+        sync_body = r_sync.json()
+        sync_meta = sync_body["sync"]
+        prof_after = sync_body["profile"]
+        assert sync_meta["pre_snapshot_id"] and sync_meta["post_snapshot_id"], sync_meta
+        assert sync_meta["applied"]["agents_md"] is True and sync_meta["applied"]["soul_md"] is False
+        assert sync_meta["applied"]["tools"] is True
+        assert prof_after["agents_md"] == orig_agents
+        assert prof_after["soul_md"] == local_soul_marker
+        assert any(m["id"] == local_mcp_id for m in prof_after["mcp_servers"]), prof_after["mcp_servers"]
+        assert sync_meta["remaining_diff"]["tools_mcp"]["tools"]["has_change"] is False
+
+        snaps = (await client.get("/api/v1/snapshots")).json()["items"]
+        snap_ids = {s["id"] for s in snaps}
+        assert sync_meta["pre_snapshot_id"] in snap_ids and sync_meta["post_snapshot_id"] in snap_ids
+
+        # 7. upstream-action: invalid -> 400; ignore_version -> ignored=True; detach_lineage -> standalone & diff=404
+        r_bad_act = await client.post(
+            f"/api/v1/profiles/{slug}/upstream-action",
+            json={"action": "unknown_action"},
+        )
+        assert r_bad_act.status_code == 400, (r_bad_act.status_code, r_bad_act.text)
+
+        r_ign = await client.post(
+            f"/api/v1/profiles/{slug}/upstream-action",
+            json={"action": "ignore_version"},
+        )
+        assert r_ign.status_code == 200 and r_ign.json().get("ignored_version"), r_ign.text
+        diff_after_ign = (await client.get(f"/api/v1/profiles/{slug}/upstream-diff")).json()["diff"]
+        assert diff_after_ign["ignored"] is True, diff_after_ign
+
+        r_det = await client.post(
+            f"/api/v1/profiles/{slug}/upstream-action",
+            json={"action": "detach_lineage"},
+        )
+        assert r_det.status_code == 200 and r_det.json()["profile"]["lineage_mode"] == "standalone", r_det.text
+        r_after_det = await client.get(f"/api/v1/profiles/{slug}/upstream-diff")
+        assert r_after_det.status_code == 404 and r_after_det.json()["code"] == "NOT_FOUND", (
+            r_after_det.status_code,
+            r_after_det.text,
+        )
+    finally:
+        if created:
+            await client.delete(f"/api/v1/profiles/{slug}?delete_files=true")
+
+    return f"selective sync(AGENTS+tools, protected SOUL+local MCP), pre/post snapshots, RBAC 403, & ignore/detach->404 ok ({slug})"
+
+
 # ==================== Suite C: Conversations, Deep-Link & WS Streaming ====================
 
 
@@ -742,6 +916,111 @@ async def tc_e2_profile_mcp_lifecycle(client: httpx.AsyncClient) -> str:
         if m["name"] == "QA EDR 只读 MCP":
             await client.delete(f"/api/v1/profiles/biz-consult/mcp-servers/{m['id']}")
     return f"added (masked secret), tested, copied to biz-consult, cleaned up"
+
+
+async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient) -> str:
+    # 1. Full catalog read + service-type grouping + cross-network out-net/waf/getlogs
+    r_cat = await client.get("/api/v1/mcp-gateway/catalog")
+    assert r_cat.status_code == 200, (r_cat.status_code, r_cat.text)
+    cat = r_cat.json()
+    assert cat["gateway"]["status"] == "connected", cat["gateway"]
+    assert cat["gateway"]["config_mode"] == "env_readonly"
+    assert cat["summary"]["total_tools"] >= 10 and cat["summary"]["cross_network_tools"] >= 3
+    service_types = {s["service_type"] for s in cat["services"]}
+    assert {"waf", "siem", "edr", "cmdb", "ti"}.issubset(service_types), service_types
+
+    outnet_waf = next((t for t in cat["tools"] if t["name"] == "out-net/waf/getlogs"), None)
+    assert outnet_waf is not None, "out-net/waf/getlogs missing from MCP Gateway catalog"
+    assert outnet_waf["service_type"] == "waf"
+    assert outnet_waf["network_zone"] == "out-net"
+    assert outnet_waf["is_cross_network"] is True
+
+    # 2. Server-side service_type + network_zone filtering
+    r_filt = await client.get("/api/v1/mcp-gateway/catalog?service_type=waf&network_zone=out-net")
+    assert r_filt.status_code == 200
+    filt_tools = r_filt.json()["tools"]
+    assert len(filt_tools) >= 2 and all(
+        t["service_type"] == "waf" and t["network_zone"] == "out-net" for t in filt_tools
+    ), filt_tools
+
+    # 3. Sync RBAC: readonly blocked (403), admin allowed (200)
+    ro_headers = {"X-Dev-User-Id": "vrf-ro", "X-Dev-Username": "vrf-ro", "X-Dev-Role": "readonly"}
+    r_sync_ro = await client.post("/api/v1/mcp-gateway/sync", headers=ro_headers)
+    assert r_sync_ro.status_code == 403, (r_sync_ro.status_code, r_sync_ro.text)
+    r_sync_ok = await client.post("/api/v1/mcp-gateway/sync")
+    assert r_sync_ok.status_code == 200 and r_sync_ok.json()["gateway"]["status"] == "connected"
+
+    # 4. Admin-only test invocation: readonly & agent_admin blocked (403), platform_admin succeeds on out-net/waf/getlogs
+    aa_headers = {"X-Dev-User-Id": "vrf-aa", "X-Dev-Username": "vrf-aa", "X-Dev-Role": "agent_admin"}
+    r_test_ro = await client.post(
+        "/api/v1/mcp-gateway/tools/test",
+        headers=ro_headers,
+        json={"tool_name": "out-net/waf/getlogs", "arguments": {"limit": 5}},
+    )
+    assert r_test_ro.status_code == 403, r_test_ro.status_code
+    r_test_aa = await client.post(
+        "/api/v1/mcp-gateway/tools/test",
+        headers=aa_headers,
+        json={"tool_name": "out-net/waf/getlogs", "arguments": {"limit": 5}},
+    )
+    assert r_test_aa.status_code == 403, r_test_aa.status_code
+
+    r_test_ok = await client.post(
+        "/api/v1/mcp-gateway/tools/test",
+        json={"tool_name": "out-net/waf/getlogs", "arguments": {"domain": "api.corp-example.com", "limit": 5}},
+    )
+    assert r_test_ok.status_code == 200, (r_test_ok.status_code, r_test_ok.text)
+    test_body = r_test_ok.json()
+    assert test_body["ok"] is True and test_body["tool_name"] == "out-net/waf/getlogs"
+    assert isinstance(test_body.get("output_json"), dict) and test_body["output_json"].get("network_zone") == "out-net"
+
+    # High-risk tool test without confirm_high_risk must be rejected with 400
+    r_high_deny = await client.post(
+        "/api/v1/mcp-gateway/tools/test",
+        json={"tool_name": "out-net/waf/block_ip", "arguments": {"ip": "198.51.100.24"}, "confirm_high_risk": False},
+    )
+    assert r_high_deny.status_code == 400, (r_high_deny.status_code, r_high_deny.text)
+
+    # 5. Per-Profile granular gateway_tools authorization & reverse-index reflection
+    slug = "vrf-gw-auth"
+    try:
+        r_cr = await client.post(
+            "/api/v1/profiles",
+            json={
+                "name": slug,
+                "display_name": "vrf-网关授权测试智能体",
+                "description": "验证 MCP Gateway 按服务类型与单工具粒度授权",
+                "tier": "on_demand",
+                "task_concurrency_limit": 2,
+                "model": "qwen3-72b-secops",
+                "reasoning_effort": "Low",
+                "agents_md": "# vrf-gw-auth\nOnly read-only WAF tools.",
+                "soul_md": "# soul\nConcise.",
+                "use_default_tools": True,
+                "bound_kb_ids": [],
+                "gateway_tools": ["waf/list_rules", "out-net/waf/getlogs"],
+            },
+        )
+        assert r_cr.status_code == 200, (r_cr.status_code, r_cr.text)
+        prof = r_cr.json()["profile"]
+        assert set(prof.get("gateway_tools") or []) == {"waf/list_rules", "out-net/waf/getlogs"}
+
+        r_cat2 = await client.get("/api/v1/mcp-gateway/catalog?service_type=waf")
+        assert r_cat2.status_code == 200
+        outnet_after = next(t for t in r_cat2.json()["tools"] if t["name"] == "out-net/waf/getlogs")
+        assert slug in outnet_after["authorized_profiles"], outnet_after["authorized_profiles"]
+
+        # Granting high-risk gateway tool updates profile & writes high_risk mgmt_audit
+        r_upd = await client.patch(
+            f"/api/v1/profiles/{slug}",
+            json={"gateway_tools": ["waf/list_rules", "out-net/waf/getlogs", "out-net/waf/block_ip"]},
+        )
+        assert r_upd.status_code == 200, (r_upd.status_code, r_upd.text)
+        assert "out-net/waf/block_ip" in (r_upd.json()["profile"].get("gateway_tools") or [])
+    finally:
+        await client.delete(f"/api/v1/profiles/{slug}")
+
+    return f"MCP Gateway catalog ({cat['summary']['total_tools']} tools, {cat['summary']['cross_network_tools']} cross-network), out-net/waf/getlogs test, RBAC & granular profile auth OK"
 
 
 # ==================== Suite F: OpenViking KB & Per-Agent Memories ====================
@@ -1105,11 +1384,25 @@ async def tc_h1_provider_write_only_secret(client: httpx.AsyncClient) -> str:
 
 
 async def tc_h2_runtime_processes(client: httpx.AsyncClient) -> str:
-    r = await client.get("/api/v1/runtime/processes")
-    assert r.status_code == 200, r.text
-    data = r.json()
-    assert data.get("openviking", {}).get("mode") in ("embedded", "remote"), data
-    running = [p for p in data["items"] if p["status"] in ("running", "pending_recycle")]
+    data: Dict[str, Any] = {}
+    running: List[Dict[str, Any]] = []
+    # If an earlier test triggered pending_config_change drain/restart on a resident profile,
+    # wait briefly for the in-flight recycle to finish cold-starting.
+    for _ in range(20):
+        r = await client.get("/api/v1/runtime/processes")
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data.get("openviking", {}).get("mode") in ("embedded", "remote"), data
+        running = [p for p in data["items"] if p["status"] in ("running", "pending_recycle")]
+        if running and running[0].get("pid") and running[0].get("memory_rss_mb", 0) > 0:
+            break
+        recycling = any(
+            p.get("tier") == "resident" and p.get("pending_config_change")
+            for p in data.get("items", [])
+        )
+        if not recycling:
+            break
+        await asyncio.sleep(0.4)
     assert len(running) >= 1 and running[0]["pid"] and running[0]["memory_rss_mb"] > 0, data
     return f"running={len(running)}, ov={data['openviking']['mode']}/{data['openviking']['status']}, sample={running[0]['profile']}(PID={running[0]['pid']}, RSS={running[0]['memory_rss_mb']}MB)"
 
@@ -1272,11 +1565,14 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/conversations?include_archived=false",
         "/api/v1/conversations?include_archived=true",
         "/api/v1/profiles",
+        "/api/v1/profiles/native",
+        "/api/v1/profiles/incident-triage/upstream-diff",
         "/api/v1/profiles/incident-triage/mcp-servers",
         "/api/v1/profiles/sec-product-ops/mcp-servers",
         "/api/v1/profiles/biz-consult/mcp-servers",
         "/api/v1/skills/shared",
         "/api/v1/skills/machine",
+        "/api/v1/mcp-gateway/catalog",
         "/api/v1/toolsets/metadata",
         "/api/v1/knowledge-bases",
         "/api/v1/profiles/incident-triage/memories",
@@ -2013,6 +2309,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-B4", "profile", "Profile 生命周期", "高危工具授予触发高危管理审计", tc_b4_high_risk_tool_audit),
         ("TC-B5", "profile", "Profile 生命周期", "Profile 立即重启生效与删除清理", tc_b5_restart_and_delete_profile),
         ("TC-B6", "profile", "Profile 生命周期", "真实原生/Distribution Profile 纳管解绑、派生与分模块上游比对接口校验", tc_b6_profile_native_distribution_and_upstream_sync),
+        ("TC-B7", "profile", "Profile 生命周期", "上游分模块选择性同步、Git 快照、本地 MCP/SOUL 保护、RBAC 与忽略/断开血缘校验", tc_b7_profile_upstream_diff_selective_sync_and_rbac),
         ("TC-C1", "chat", "对话与 WS 透传", "告警深链创建会话并预填上下文", tc_c1_deeplink_conversation),
         ("TC-C2", "chat", "对话与 WS 透传", "真实 Hermes ACP 1:1 WS 流式对话与落盘", tc_c2_ws_streaming_real_acp),
         ("TC-C3", "chat", "对话与 WS 透传", "断线重连 after_seq 游标精准补帧", tc_c3_ws_after_seq_replay),
@@ -2023,6 +2320,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-D2", "kb-skill", "技能库与同步", "共享技能 Slug 越权校验与重名冲突拦截", tc_d2_shared_skill_slug_and_duplicate_guard),
         ("TC-E1", "kb-skill", "工具与 MCP", "全局内置工具风险等级与默认标记维护", tc_e1_toolset_metadata),
         ("TC-E2", "kb-skill", "工具与 MCP", "Profile 级 MCP 新增(只写脱敏)、测试与跨 Profile 复制", tc_e2_profile_mcp_lifecycle),
+        ("TC-E3", "kb-skill", "工具与 MCP", "MCP Gateway 全量目录、跨网 out-net/waf/getlogs 调试与 Profile 细粒度授权", tc_e3_mcp_gateway_catalog_and_granular_auth),
         ("TC-F1", "kb-skill", "知识库与记忆", "OpenViking 知识库流式上传、重索引与召回", tc_f1_kb_streaming_upload_recall),
         ("TC-F2", "kb-skill", "知识库与记忆", "每智能体 OpenViking 长期记忆隔离读取", tc_f2_agent_memories),
         ("TC-F3", "kb-skill", "知识库与记忆", "方案C 推理中调用 openviking_mcp kb_find 与提示词无污染校验", tc_f3_option_c_mcp_kb_probe),

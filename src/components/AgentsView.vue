@@ -21,8 +21,10 @@ import {
 } from 'lucide-vue-next';
 import { platformApi } from '../api/endpoints';
 import ProfileUpstreamSyncDrawer from './ProfileUpstreamSyncDrawer.vue';
+import GatewayToolsSelector from './GatewayToolsSelector.vue';
 import type {
   KnowledgeBaseItem,
+  McpGatewayCatalogPayload,
   NativeProfileItem,
   NativeProfilesPayload,
   ProfileCreationMode,
@@ -44,6 +46,7 @@ const toolsetsMeta = ref<ToolsetMetadataItem[]>([]);
 const sharedSkills = ref<SharedSkillItem[]>([]);
 const knowledgeBases = ref<KnowledgeBaseItem[]>([]);
 const providers = ref<ProviderItem[]>([]);
+const gatewayCatalog = ref<McpGatewayCatalogPayload | null>(null);
 
 // Create Profile Drawer (strictly 1 Agent = 1 Real Native Hermes Profile)
 const showCreateDrawer = ref(false);
@@ -91,6 +94,7 @@ const createForm = ref({
   agents_md: DEFAULT_AGENTS_MD,
   soul_md: DEFAULT_SOUL_MD,
   bound_kb_ids: [] as string[],
+  gateway_tools: [] as string[],
 });
 
 // Capability Config Drawer
@@ -108,6 +112,7 @@ const configForm = ref({
   enabled_toolsets: [] as string[],
   shared_skills: [] as string[],
   bound_kb_ids: [] as string[],
+  gateway_tools: [] as string[],
 });
 const savingConfig = ref(false);
 const syncingSkills = ref(false);
@@ -132,18 +137,33 @@ const allModels = computed(() =>
   )
 );
 
+const highRiskGatewayNames = computed(
+  () =>
+    new Set(
+      (gatewayCatalog.value?.tools || [])
+        .filter((t) => t.risk_level === 'high')
+        .map((t) => t.name)
+    )
+);
+
 const hasHighRiskToolSelected = computed(() => {
   const highIds = new Set(
     toolsetsMeta.value.filter((t) => t.risk_level === 'high').map((t) => t.id)
   );
-  return configForm.value.enabled_toolsets.some((id) => highIds.has(id));
+  return (
+    configForm.value.enabled_toolsets.some((id) => highIds.has(id)) ||
+    configForm.value.gateway_tools.some((name) => highRiskGatewayNames.value.has(name))
+  );
 });
 
 const hasHighRiskCreateToolSelected = computed(() => {
   const highIds = new Set(
     toolsetsMeta.value.filter((t) => t.risk_level === 'high').map((t) => t.id)
   );
-  return createForm.value.enabled_toolsets.some((id) => highIds.has(id));
+  return (
+    createForm.value.enabled_toolsets.some((id) => highIds.has(id)) ||
+    createForm.value.gateway_tools.some((name) => highRiskGatewayNames.value.has(name))
+  );
 });
 
 const existingProfileNames = computed(
@@ -206,18 +226,20 @@ const createSubmitLabel = computed(() => {
 async function loadData() {
   loading.value = true;
   try {
-    const [pRes, tRes, sRes, kRes, provRes] = await Promise.all([
+    const [pRes, tRes, sRes, kRes, provRes, gwRes] = await Promise.all([
       platformApi.listProfiles(),
       platformApi.listToolsetMetadata(),
       platformApi.listSharedSkills(),
       platformApi.listKnowledgeBases(),
       platformApi.listProviders(),
+      platformApi.getMcpGatewayCatalog().catch(() => null),
     ]);
     profiles.value = pRes.items;
     toolsetsMeta.value = tRes.items;
     sharedSkills.value = sRes.items;
     knowledgeBases.value = kRes.items;
     providers.value = provRes.items;
+    gatewayCatalog.value = gwRes;
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '加载智能体列表失败', 'warn');
   } finally {
@@ -243,6 +265,7 @@ function openConfigDrawer(p: ProfileItem) {
     enabled_toolsets: [...p.enabled_toolsets],
     shared_skills: [...p.shared_skills],
     bound_kb_ids: [...p.bound_kb_ids],
+    gateway_tools: [...(p.gateway_tools || [])],
   };
 }
 
@@ -290,6 +313,7 @@ function resetCreateFormToBlank() {
     agents_md: DEFAULT_AGENTS_MD,
     soul_md: DEFAULT_SOUL_MD,
     bound_kb_ids: [],
+    gateway_tools: [],
   };
 }
 
@@ -328,6 +352,7 @@ function applyNativeItem(item: NativeProfileItem, mode: ProfileCreationMode = cr
     bound_kb_ids: pf.bound_kb_ids.filter(
       (k) => existingKbIds.size === 0 || existingKbIds.has(k)
     ),
+    gateway_tools: [],
   };
 }
 
@@ -435,6 +460,7 @@ async function handleCreateProfile() {
       enabled_toolsets: [...createForm.value.enabled_toolsets],
       shared_skills: [...createForm.value.shared_skills],
       bound_kb_ids: [...createForm.value.bound_kb_ids],
+      gateway_tools: [...createForm.value.gateway_tools],
       creation_mode: creationMode,
       source_ref: sourceRef,
     });
@@ -745,7 +771,9 @@ onMounted(() => {
           <!-- Capability Summary -->
           <div class="grid grid-cols-2 gap-2 text-[12px] text-slate-600 dark:text-slate-300">
             <div class="truncate">模型：<span class="font-mono">{{ p.model }}</span></div>
-            <div>内置工具：{{ p.enabled_toolsets.length }} 项</div>
+            <div class="font-mono tabular-nums">
+              工具：内置 {{ p.enabled_toolsets.length }} · 网关 {{ (p.gateway_tools || []).length }}
+            </div>
             <div>共享技能：{{ p.shared_skills.length }} 项</div>
             <div>绑定知识库：{{ p.bound_kb_ids.length }} 个</div>
           </div>
@@ -1255,6 +1283,14 @@ onMounted(() => {
               </div>
             </div>
 
+            <!-- MCP Gateway Granular Tool Authorization -->
+            <div class="pt-2 border-t border-slate-200 dark:border-[#2a2f3c]">
+              <GatewayToolsSelector
+                v-model="createForm.gateway_tools"
+                :catalog="gatewayCatalog"
+              />
+            </div>
+
             <!-- Shared Skills & Knowledge Bases -->
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div class="space-y-1.5">
@@ -1607,15 +1643,23 @@ onMounted(() => {
               </label>
             </div>
 
-            <div class="pt-2 border-t border-slate-200 dark:border-[#2a2f3c]">
+            <!-- MCP Gateway Granular Tool Authorization -->
+            <div class="pt-3 border-t border-slate-200 dark:border-[#2a2f3c]">
+              <GatewayToolsSelector
+                v-model="configForm.gateway_tools"
+                :catalog="gatewayCatalog"
+              />
+            </div>
+
+            <div class="pt-3 border-t border-slate-200 dark:border-[#2a2f3c]">
               <div class="text-[12.5px] font-medium mb-1.5">
-                已配置 MCP Server（{{ editingProfile.mcp_servers.length }} 个，按 Profile 维度在「工具库」维护）
+                已配置独立 MCP Server（{{ editingProfile.mcp_servers.length }} 个，按 Profile 维度在「工具库」维护）
               </div>
               <div
                 v-if="editingProfile.mcp_servers.length === 0"
                 class="text-[12px] text-slate-400"
               >
-                该 Profile 暂未挂载 MCP Server。
+                该 Profile 暂未挂载独立 MCP Server。
               </div>
               <div v-else class="space-y-1.5">
                 <div

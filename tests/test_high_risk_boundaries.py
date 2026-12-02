@@ -933,6 +933,7 @@ async def b11_container_parity_and_runtime_invariants() -> str:
     assert "/opt/hermes/.venv/bin/hermes acp --check" in rt_df
     assert 'ACP_COMMAND="/opt/hermes/.venv/bin/hermes --yolo acp"' in rt_df
     assert 'HERMES_WRITE_SAFE_ROOT="/data/bridge"' in rt_df
+    assert "COPY profiles_catalog ./profiles_catalog" in rt_df
     assert "fetch_slim_hermes.sh" not in rt_df
     assert 'HERMES_LOCKED_VERSION="0.23.1"' in rt_df
     assert 'OPENVIKING_LOCKED_VERSION="0.5.6.2"' in rt_df
@@ -2302,6 +2303,449 @@ async def b21_profile_distribution_native_sync_and_isolation() -> str:
     return "verified 6 on-disk Distribution profiles, direct-ref safe unbind, 0600 shared .env inheritance, 3-way selective module sync & local MCP/SOUL preservation, & frontend contracts"
 
 
+async def b22_derived_lineage_dashboard_client_and_diff_schema_parity() -> str:
+    import shutil
+    import bridge.hermes_dashboard_client as dash_mod
+    from backend.errors import PlatformApiError
+    from backend.mock_bridge import MockBridgeStore
+    from bridge.hermes_dashboard_client import HermesDashboardClient
+    from bridge.profile_distribution import (
+        apply_upstream_sync,
+        build_baseline_revisions,
+        compute_upstream_diff,
+        load_catalog_distribution,
+    )
+
+    root = Path(__file__).resolve().parent.parent
+    repo_catalog = root / "profiles_catalog"
+
+    with tempfile.TemporaryDirectory(prefix="vrf-b22-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_catalog = tmp_root / "profiles_catalog"
+        shutil.copytree(repo_catalog, tmp_catalog)
+        native_home = tmp_root / "hermes_native"
+        native_home.mkdir(parents=True, exist_ok=True)
+
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root / "bridge_data",
+            profiles_dir=tmp_root / "bridge_data" / "profiles",
+            openviking_dir=tmp_root / "bridge_data" / "openviking",
+            db_path=tmp_root / "bridge_data" / "bridge.db",
+            profiles_catalog_dir=tmp_catalog,
+            hermes_native_home=native_home,
+        )
+
+        # 1. Derived weak-lineage: additive sync, ignore_version -> auto-resurface on bump, detach_lineage
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            pa_v1 = load_catalog_distribution(tmp_catalog, "phishing-analyst")
+            assert pa_v1 is not None
+            custom_agents = "# Derived Custom Agents\nSpecialized VIP BEC phishing workflow.\n"
+            custom_soul = "# Derived Custom Soul\nConcise executive-ready reporting.\n"
+            drv_slug = "vrf-bec-specialist"
+            drv_cfg = {
+                "name": drv_slug,
+                "display_name": "vrf-BEC 专项研判",
+                "description": "派生弱血缘测试 Profile",
+                "tier": "on_demand",
+                "enabled": True,
+                "task_concurrency_limit": 2,
+                "model": pa_v1["model"],
+                "provider_id": pa_v1["provider_id"],
+                "reasoning_effort": pa_v1["reasoning_effort"],
+                "enabled_toolsets": list(pa_v1["enabled_toolsets"]),
+                "shared_skills": list(pa_v1["shared_skills"]),
+                "profile_skills": list(pa_v1["skills"].keys()),
+                "bound_kb_ids": list(pa_v1["bound_kb_ids"]),
+                "agents_md": custom_agents,
+                "soul_md": custom_soul,
+                "mcp_servers": [],
+                "lineage_mode": "derived",
+                "derived_from": "phishing-analyst",
+                "upstream_ref": "phishing-analyst",
+                "upstream_source_id": "catalog:phishing-analyst",
+                "synced_revisions": build_baseline_revisions(pa_v1),
+            }
+            st._write_profile_files(drv_cfg)
+            st.install_package_skills(pa_v1, drv_slug)
+
+            # Bump upstream catalog phishing-analyst to v1.1.0 with new skill + modified prompts
+            pa_cat = tmp_catalog / "phishing-analyst"
+            (pa_cat / "distribution.yaml").write_text(
+                (pa_cat / "distribution.yaml").read_text(encoding="utf-8").replace("version: 1.0.0", "version: 1.1.0"),
+                encoding="utf-8",
+            )
+            (pa_cat / "AGENTS.md").write_text(pa_v1["agents_md"] + "\n## v1.1.0 SPF Rule\n", encoding="utf-8")
+            (pa_cat / "SOUL.md").write_text(pa_v1["soul_md"] + "\n## v1.1.0 Tone\n", encoding="utf-8")
+            sk_dir = pa_cat / "skills" / "header-spf-check"
+            sk_dir.mkdir(parents=True, exist_ok=True)
+            (sk_dir / "SKILL.md").write_text("# Header SPF Check\nVerify SPF/DKIM alignment.\n", encoding="utf-8")
+
+            cur = st.get_profile_config(drv_slug)
+            pkg_v11 = st.resolve_upstream_package(cur)
+            assert pkg_v11 is not None and pkg_v11["version"] == "1.1.0"
+            real_diff = compute_upstream_diff(cur, st.profile_dir(drv_slug), pkg_v11)
+            assert real_diff["lineage_mode"] == "derived" and real_diff["has_updates"] is True
+            assert real_diff["ignored"] is False
+            assert real_diff["prompts"]["agents_md"]["status"] == "conflict_both_modified"
+            assert real_diff["prompts"]["agents_md"]["diff_lines"], real_diff["prompts"]["agents_md"]
+            for dl in real_diff["prompts"]["agents_md"]["diff_lines"]:
+                assert isinstance(dl, dict) and set(dl.keys()) == {"type", "text"}
+                assert dl["type"] in ("hunk", "add", "remove", "context"), dl
+
+            # Additive-only sync: pull new skill without overwriting custom derived AGENTS.md/SOUL.md
+            real_sync = apply_upstream_sync(
+                st,
+                drv_slug,
+                pkg_v11,
+                sync_agents_md=False,
+                sync_soul_md=False,
+                sync_tools=False,
+                mcp_ids=[],
+                skill_ids=["header-spf-check"],
+                operator="vrf-test",
+            )
+            assert (st.profile_dir(drv_slug) / "AGENTS.md").read_text(encoding="utf-8") == custom_agents
+            assert (st.profile_dir(drv_slug) / "SOUL.md").read_text(encoding="utf-8") == custom_soul
+            assert (st.profile_dir(drv_slug) / "skills" / "header-spf-check" / "SKILL.md").is_file()
+            assert real_sync["applied"]["skill_ids"] == ["header-spf-check"]
+
+            # Ignore v1.1.0 -> ignored=True; bump catalog to v1.2.0 -> auto-resurfaces (ignored=False)
+            cur = st.get_profile_config(drv_slug)
+            cur["ignored_upstream_version"] = "1.1.0"
+            st._write_profile_files(cur)
+            diff_ign = compute_upstream_diff(st.get_profile_config(drv_slug), st.profile_dir(drv_slug), pkg_v11)
+            assert diff_ign["ignored"] is True and diff_ign["ignored_upstream_version"] == "1.1.0"
+
+            (pa_cat / "distribution.yaml").write_text(
+                (pa_cat / "distribution.yaml").read_text(encoding="utf-8").replace("version: 1.1.0", "version: 1.2.0"),
+                encoding="utf-8",
+            )
+            pkg_v12 = st.resolve_upstream_package(st.get_profile_config(drv_slug))
+            assert pkg_v12 is not None and pkg_v12["version"] == "1.2.0"
+            diff_resurface = compute_upstream_diff(st.get_profile_config(drv_slug), st.profile_dir(drv_slug), pkg_v12)
+            assert diff_resurface["ignored"] is False and diff_resurface["upstream_version"] == "1.2.0"
+
+            # Detach lineage -> standalone -> resolve_upstream_package returns None
+            cur = st.get_profile_config(drv_slug)
+            cur["lineage_mode"] = "standalone"
+            cur["upstream_ref"] = None
+            cur["upstream_source_id"] = None
+            cur["ignored_upstream_version"] = None
+            st._write_profile_files(cur)
+            assert st.resolve_upstream_package(st.get_profile_config(drv_slug)) is None
+
+        # 2. HermesDashboardClient HTTP API (X-Hermes-Session-Token) & sanitized CLI fallback
+        captured_http: Dict[str, Any] = {}
+
+        def _dash_handler(request: httpx.Request) -> httpx.Response:
+            captured_http["url"] = str(request.url)
+            captured_http["token"] = request.headers.get("X-Hermes-Session-Token")
+            captured_http["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"ok": True, "path": str(native_home / "profiles" / "vrf-api-clone")})
+
+        http_settings = replace(
+            dash_mod.bridge_settings,
+            hermes_dashboard_url="http://127.0.0.1:19119",
+            hermes_dashboard_token="vrf-dash-tok-42",
+            hermes_dashboard_autostart=False,
+            hermes_native_home=native_home,
+        )
+        with patch.object(dash_mod, "bridge_settings", http_settings):
+            client_http = HermesDashboardClient()
+            client_http._client = httpx.AsyncClient(transport=httpx.MockTransport(_dash_handler))
+            try:
+                api_res = await client_http.create_or_clone_profile(
+                    name="vrf-api-clone",
+                    clone_from="default",
+                    description="Dashboard API clone test",
+                )
+            finally:
+                await client_http.close()
+        assert api_res["ok"] is True and api_res["channel"] == "hermes_dashboard_api", api_res
+        assert captured_http["token"] == "vrf-dash-tok-42", captured_http
+        assert captured_http["body"]["clone_from"] == "default" and captured_http["body"]["clone_channels"] is False
+
+        # CLI fallback when Dashboard API is disabled: verifies command args & stripped secrets/PYTHONPATH
+        fake_hermes = tmp_root / "fake-hermes"
+        fake_hermes.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_hermes.chmod(0o755)
+        cli_settings = replace(
+            dash_mod.bridge_settings,
+            hermes_dashboard_url="",
+            hermes_dashboard_token="",
+            hermes_dashboard_autostart=False,
+            hermes_bin=str(fake_hermes),
+            hermes_native_home=native_home,
+        )
+        captured_cli: Dict[str, Any] = {}
+
+        class _FakeProc:
+            returncode = 0
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return (b"created", b"")
+
+        async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+            captured_cli["cmd"] = list(cmd)
+            captured_cli["env"] = dict(kwargs.get("env") or {})
+            return _FakeProc()
+
+        polluted = {
+            "PYTHONPATH": "/tmp/bad-py",
+            "BRIDGE_SERVICE_TOKEN": "leak-bridge",
+            "OPENVIKING_API_KEY": "leak-ov",
+        }
+        with (
+            patch.object(dash_mod, "bridge_settings", cli_settings),
+            patch.dict("os.environ", polluted, clear=False),
+            patch.object(dash_mod.asyncio, "create_subprocess_exec", side_effect=_fake_exec),
+        ):
+            client_cli = HermesDashboardClient()
+            cli_res = await client_cli.create_or_clone_profile(
+                name="vrf-cli-clone",
+                clone_from="default",
+                description="CLI fallback clone",
+            )
+            default_del_400 = False
+            try:
+                await client_cli.delete_profile("default")
+            except PlatformApiError as exc:
+                default_del_400 = exc.status_code == 400
+            assert default_del_400, "Expected 400 when deleting default profile"
+
+        assert cli_res["ok"] is True and cli_res["channel"] == "hermes_cli_fallback", cli_res
+        assert captured_cli["cmd"][1:6] == ["profile", "create", "vrf-cli-clone", "--no-alias", "--clone-from"], captured_cli["cmd"]
+        for forbidden in ("PYTHONPATH", "BRIDGE_SERVICE_TOKEN", "OPENVIKING_API_KEY"):
+            assert forbidden not in captured_cli["env"], (forbidden, captured_cli["env"])
+
+        # 3. Schema parity: real Bridge diff/sync <-> MockBridgeStore <-> Frontend src/types.ts
+        mb = MockBridgeStore()
+        mock_user = platform_deps_mod.CurrentUser(
+            user_id="vrf-admin", username="vrf-admin", role="platform_admin", allowed_profiles=[]
+        )
+        mock_diff = mb.get_profile_upstream_diff("incident-triage")
+        mock_sync = mb.sync_profile_upstream("incident-triage", {}, mock_user)["sync"]
+
+        assert set(real_diff.keys()) == set(mock_diff.keys()), (
+            set(real_diff.keys()) ^ set(mock_diff.keys())
+        )
+        assert set(real_diff["prompts"].keys()) == set(mock_diff["prompts"].keys()) == {"agents_md", "soul_md"}
+        assert set(real_diff["tools_mcp"].keys()) == set(mock_diff["tools_mcp"].keys()) == {
+            "tools",
+            "mcps",
+            "protected_local_mcps",
+        }
+        assert set(real_diff["tools_mcp"]["tools"].keys()) == set(mock_diff["tools_mcp"]["tools"].keys())
+        assert set(real_diff["skills"].keys()) == set(mock_diff["skills"].keys()) == {
+            "items",
+            "local_only_skills",
+        }
+        assert set(real_sync["applied"].keys()) == set(mock_sync["applied"].keys()) == {
+            "agents_md",
+            "soul_md",
+            "tools",
+            "mcp_ids",
+            "skill_ids",
+        }
+        assert {"pre_snapshot_id", "post_snapshot_id", "applied", "remaining_diff"}.issubset(real_sync.keys())
+        assert {"pre_snapshot_id", "post_snapshot_id", "applied", "remaining_diff"}.issubset(mock_sync.keys())
+
+        types_ts = (root / "src" / "types.ts").read_text(encoding="utf-8")
+        for sym in (
+            "interface ProfileUpstreamDiffPayload",
+            "interface UpstreamDiffLine",
+            "prompts: {",
+            "tools_mcp: {",
+            "skills: {",
+            "protected_local_mcps",
+            "skill_id: string",
+            "interface UpstreamSyncResult",
+            "applied: {",
+        ):
+            assert sym in types_ts, f"src/types.ts missing canonical upstream diff/sync symbol: {sym}"
+
+    return "verified derived weak-lineage ignore/resurface/detach, Dashboard API token + sanitized CLI fallback, & Real/Mock/Frontend diff schema parity"
+
+
+async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation() -> str:
+    import stat
+    from backend.mock_bridge import MockBridgeStore
+    import bridge.mcp_gateway as gw_mod
+    from bridge.mcp_gateway import (
+        McpGatewayClient,
+        build_catalog_view,
+        infer_tool_risk,
+        mask_gateway_endpoint,
+        normalize_gateway_tool,
+        parse_gateway_tool_name,
+    )
+    from bridge.local_mcp_gateway import CATALOG_TOOLS as GATEWAY_TOOLS
+    import bridge.mcp_gateway_mcp as proxy_mod
+
+    root = Path(__file__).resolve().parent.parent
+
+    # 1. Canonical tool naming parser & cross-network classification
+    p_intra = parse_gateway_tool_name("siem/search_alerts")
+    assert p_intra["service_type"] == "siem" and p_intra["function_name"] == "search_alerts"
+    assert p_intra["network_zone"] == "intranet" and p_intra["is_cross_network"] is False
+
+    p_cross = parse_gateway_tool_name("out-net/waf/getlogs")
+    assert p_cross["service_type"] == "waf" and p_cross["function_name"] == "getlogs"
+    assert p_cross["network_zone"] == "out-net" and p_cross["is_cross_network"] is True
+
+    p_dmz = parse_gateway_tool_name("dmz/fw/query_nat_sessions")
+    assert p_dmz["service_type"] == "fw" and p_dmz["network_zone"] == "dmz" and p_dmz["is_cross_network"] is True
+
+    p_fallback = parse_gateway_tool_name("ping")
+    assert p_fallback["service_type"] == "general" and p_fallback["is_cross_network"] is False
+
+    assert infer_tool_risk({}, "getlogs") == ("low", True)
+    assert infer_tool_risk({}, "block_ip") == ("high", False)
+    assert infer_tool_risk({}, "isolate_host") == ("high", False)
+
+    masked = mask_gateway_endpoint("https://user:secret@gw.internal.local:8443/mcp?token=abc")
+    assert masked == "https://gw.internal.local:8443/mcp" and "secret" not in masked and "abc" not in masked
+
+    # 2. Streamable HTTP JSON & SSE client parsing + Bearer token injection
+    seen_auth: List[str] = []
+
+    def _mock_gw_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("Authorization", ""))
+        body = json.loads(request.content.decode("utf-8"))
+        method = body.get("method")
+        if method == "initialize":
+            return httpx.Response(
+                200,
+                headers={"Mcp-Session-Id": "sess-vrf-1"},
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2025-03-26"}},
+            )
+        if method == "tools/list":
+            sse_payload = json.dumps(
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": GATEWAY_TOOLS}},
+                ensure_ascii=False,
+            )
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=f"event: message\ndata: {sse_payload}\n\n".encode("utf-8"),
+            )
+        return httpx.Response(404)
+
+    gw_settings = replace(
+        storage_mod.bridge_settings,
+        mcp_gateway_url="http://gw.secops.internal:19100/mcp",
+        mcp_gateway_token="vrf-gw-bearer-secret",
+        mcp_gateway_timeout_sec=10,
+    )
+    gw_client = McpGatewayClient(settings=gw_settings)
+    real_async_client = httpx.AsyncClient
+    with patch.object(
+        gw_mod.httpx,
+        "AsyncClient",
+        side_effect=lambda *a, **kw: real_async_client(transport=httpx.MockTransport(_mock_gw_handler)),
+    ):
+        fetched = await gw_client.fetch_tools()
+    assert fetched["status"] == "connected" and len(fetched["tools"]) == len(GATEWAY_TOOLS)
+    assert all(a == "Bearer vrf-gw-bearer-secret" for a in seen_auth), seen_auth
+    assert any(t["name"] == "out-net/waf/getlogs" and t["service_type"] == "waf" for t in fetched["tools"])
+
+    # 3. Per-Profile stdio proxy allowlist enforcement & 0600 key-file isolation
+    with tempfile.TemporaryDirectory(prefix="vrf-b23-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        key_file = tmp_root / ".mcp_gateway_key"
+        key_file.write_text("vrf-gw-keyfile-tok", encoding="utf-8")
+        key_file.chmod(0o600)
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+
+        called_upstream: List[Dict[str, Any]] = []
+
+        def _fake_upstream_rpc(method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            called_upstream.append({"method": method, "params": params or {}, "token": proxy_mod._gateway_token()})
+            if method == "tools/list":
+                return {"tools": GATEWAY_TOOLS}
+            if method == "tools/call":
+                return {"content": [{"type": "text", "text": json.dumps({"ok": True, "tool": (params or {})["name"]})}], "isError": False}
+            return {}
+
+        proxy_env = {
+            "MCP_GATEWAY_URL": "http://127.0.0.1:19100/mcp",
+            "MCP_GATEWAY_KEY_FILE": str(key_file),
+            "MCP_GATEWAY_TOKEN": "",
+            "ALLOWED_GATEWAY_TOOLS": json.dumps(["waf/list_rules", "out-net/waf/getlogs"]),
+            "PROFILE_NAME": "vrf-b23-prof",
+        }
+        with (
+            patch.dict("os.environ", proxy_env, clear=False),
+            patch.object(proxy_mod, "_gateway_rpc", side_effect=_fake_upstream_rpc),
+        ):
+            r_list = proxy_mod.handle_tools_list()
+            exposed_names = {t["name"] for t in r_list["tools"]}
+            assert exposed_names == {"waf/list_rules", "out-net/waf/getlogs"}, exposed_names
+
+            # Unauthorized high-risk tool call must be blocked locally before hitting upstream
+            upstream_before = len(called_upstream)
+            r_deny = proxy_mod.handle_tools_call(
+                {"name": "edr/isolate_host", "arguments": {"hostname": "web-01"}}
+            )
+            assert r_deny["isError"] is True and "越权拦截" in r_deny["content"][0]["text"]
+            assert len(called_upstream) == upstream_before, "Unauthorized call must not reach MCP Gateway"
+
+            # Authorized cross-network tool call must forward with key-file token
+            r_allow = proxy_mod.handle_tools_call(
+                {"name": "out-net/waf/getlogs", "arguments": {"limit": 5}}
+            )
+            assert r_allow["isError"] is False
+            assert called_upstream[-1]["token"] == "vrf-gw-keyfile-tok"
+
+        # 4. Storage config.yaml uses MCP_GATEWAY_KEY_FILE & never writes plaintext token to config.yaml or .env
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root / "bridge_data",
+            profiles_dir=tmp_root / "bridge_data" / "profiles",
+            openviking_dir=tmp_root / "bridge_data" / "openviking",
+            db_path=tmp_root / "bridge_data" / "bridge.db",
+            mcp_gateway_url="http://127.0.0.1:19100/mcp",
+            mcp_gateway_token="vrf-super-secret-gw-tok",
+            mcp_gateway_key_file=str(key_file),
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            cfg = st.get_profile_config("incident-triage")
+            assert cfg is not None
+            cfg["gateway_tools"] = ["waf/list_rules", "out-net/waf/getlogs"]
+            st._write_profile_files(cfg)
+            cfg_yaml = (st.profile_dir("incident-triage") / "config.yaml").read_text(encoding="utf-8")
+            assert "secops_gateway:" in cfg_yaml and "mcp-secops_gateway" in cfg_yaml
+            assert "MCP_GATEWAY_KEY_FILE:" in cfg_yaml
+            assert "vrf-super-secret-gw-tok" not in cfg_yaml
+            env_path = st.profile_dir("incident-triage") / ".env"
+            if env_path.exists():
+                assert "MCP_GATEWAY_TOKEN" not in env_path.read_text(encoding="utf-8")
+
+    # 5. Schema parity: real build_catalog_view <-> MockBridgeStore <-> src/types.ts
+    real_view = build_catalog_view(fetched, [{"name": "incident-triage", "gateway_tools": ["out-net/waf/getlogs"]}])
+    mb = MockBridgeStore()
+    mock_view = mb.get_mcp_gateway_catalog()
+    assert set(real_view.keys()) == set(mock_view.keys()) == {"gateway", "summary", "services", "network_zones", "tools"}
+    assert set(real_view["gateway"].keys()) == set(mock_view["gateway"].keys())
+    assert set(real_view["summary"].keys()) == set(mock_view["summary"].keys())
+    assert set(real_view["tools"][0].keys()) == set(mock_view["tools"][0].keys())
+
+    types_ts = (root / "src" / "types.ts").read_text(encoding="utf-8")
+    for sym in (
+        "interface McpGatewayCatalogPayload",
+        "interface McpGatewayToolItem",
+        "interface McpGatewayServiceSummary",
+        "interface McpGatewayZoneSummary",
+        "gateway_tools?: string[]",
+    ):
+        assert sym in types_ts, f"src/types.ts missing {sym}"
+
+    return "verified canonical & cross-network naming (out-net/waf/getlogs), SSE/Bearer client, per-Profile allowlist proxy blocking, 0600 key-file isolation, & schema parity"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -2329,6 +2773,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B19", "TinyRobot 悬浮助手契约、共享会话 Store 与页面上下文提取/往返解析边界", b19_floating_assistant_tinyrobot_and_page_context_boundaries),
         ("L4-B20", "Swarm 协作任务模板存储守卫与交互式 DAG 拓扑画布/四标签联动详情面板契约", b20_swarm_templates_and_dag_topology_inspector_contract),
         ("L4-B21", "真实落盘 Distribution Profile 发现、直接引用安全解绑、3-way 分模块同步与密钥安全继承", b21_profile_distribution_native_sync_and_isolation),
+        ("L4-B22", "派生弱血缘忽略/重显/断开、Dashboard API 与 CLI 降级隔离、Real/Mock/Frontend Diff 契约一致性", b22_derived_lineage_dashboard_client_and_diff_schema_parity),
+        ("L4-B23", "MCP Gateway 命名与跨网归类、SSE/Bearer 通信、Per-Profile 白名单代理越权拦截与 0600 密钥隔离", b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation),
     ]
 
     results: List[BoundaryResult] = []

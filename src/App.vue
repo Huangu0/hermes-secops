@@ -265,6 +265,7 @@ function handleOpenAudit() {
           />
           <ToolsMcpView
             v-else-if="activeView === 'tools'"
+            :user-role="me?.user.role"
             @toast="showToast"
           />
           <KnowledgeMemory

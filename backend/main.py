@@ -71,6 +71,7 @@ class CreateProfileBody(BaseModel):
     soul_md: str = ""
     use_default_tools: bool = True
     enabled_toolsets: Optional[List[str]] = None
+    gateway_tools: List[str] = []
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
     creation_mode: str = "blank"  # adopt_native | derive | blank
@@ -101,6 +102,7 @@ class UpdateProfileBody(BaseModel):
     agents_md: Optional[str] = None
     soul_md: Optional[str] = None
     enabled_toolsets: Optional[List[str]] = None
+    gateway_tools: Optional[List[str]] = None
     shared_skills: Optional[List[str]] = None
     bound_kb_ids: Optional[List[str]] = None
 
@@ -137,6 +139,12 @@ class UpdateToolsetMetaBody(BaseModel):
     toolset_id: str
     risk_level: Optional[str] = None
     is_default: Optional[bool] = None
+
+
+class TestGatewayToolBody(BaseModel):
+    tool_name: str
+    arguments: Dict[str, Any] = {}
+    confirm_high_risk: bool = False
 
 
 class CreateKbBody(BaseModel):
@@ -583,7 +591,52 @@ async def sync_profile_skills(
     return mock_bridge.sync_profile_skills(name, user)
 
 
-# ==================== 4. Tools & Per-Profile MCP ====================
+# ==================== 4. Tools, MCP Gateway & Per-Profile MCP ====================
+
+
+@app.get("/api/v1/mcp-gateway/catalog")
+async def get_mcp_gateway_catalog(
+    request: Request,
+    service_type: Optional[str] = Query(default=None),
+    network_zone: Optional[str] = Query(default=None),
+    risk_level: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/mcp-gateway/catalog", user)
+    return mock_bridge.get_mcp_gateway_catalog(
+        service_type=service_type,
+        network_zone=network_zone,
+        risk_level=risk_level,
+        query=q,
+    )
+
+
+@app.post("/api/v1/mcp-gateway/sync")
+async def sync_mcp_gateway_catalog(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if user.role not in ("platform_admin", "agent_admin"):
+        raise_api_error(403, ErrorCode.FORBIDDEN, "仅管理员可执行内部 MCP Gateway 目录刷新同步")
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/mcp-gateway/sync", user)
+    return mock_bridge.sync_mcp_gateway_catalog(user)
+
+
+@app.post("/api/v1/mcp-gateway/tools/test")
+async def test_mcp_gateway_tool(
+    request: Request,
+    body: TestGatewayToolBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/mcp-gateway/tools/test", user)
+    return mock_bridge.test_mcp_gateway_tool(
+        body.tool_name, body.arguments, body.confirm_high_risk, user
+    )
 
 
 @app.get("/api/v1/toolsets/metadata")

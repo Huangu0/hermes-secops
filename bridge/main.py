@@ -31,10 +31,17 @@ from pydantic import BaseModel
 from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
 from bridge.config import (
     bridge_settings,
+    cleanup_mcp_gateway_key_file,
     cleanup_openviking_key_file,
+    sync_mcp_gateway_key_file,
     sync_openviking_key_file,
 )
 from bridge.hermes_dashboard_client import hermes_dashboard_client
+from bridge.mcp_gateway import (
+    TOOL_NAME_RE,
+    McpGatewayClient,
+    build_catalog_view,
+)
 from bridge.openviking_client import openviking_client
 from bridge.process_pool import process_pool
 from bridge.profile_distribution import (
@@ -44,6 +51,8 @@ from bridge.profile_distribution import (
 )
 from bridge.storage import storage, validate_slug
 from bridge.swarm_service import swarm_service
+
+mcp_gateway_client = McpGatewayClient()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,6 +66,21 @@ def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+async def _sync_mcp_gateway_catalog() -> Dict[str, Any]:
+    fetched = await mcp_gateway_client.fetch_tools()
+    prev = storage.get_mcp_gateway_catalog()
+    if fetched["status"] == "connected":
+        storage.save_mcp_gateway_catalog(fetched)
+        return fetched
+    # Preserve last known tools snapshot when gateway is momentarily unreachable
+    merged = dict(fetched)
+    if prev.get("tools"):
+        merged["tools"] = prev["tools"]
+        merged["synced_at"] = prev.get("synced_at")
+    storage.save_mcp_gateway_catalog(merged)
+    return merged
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
@@ -67,8 +91,10 @@ async def lifespan(_app: FastAPI):
         bridge_settings.acp_command,
     )
     sync_openviking_key_file()
+    sync_mcp_gateway_key_file()
     asyncio.create_task(process_pool.startup_residents())
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
+    asyncio.create_task(_sync_mcp_gateway_catalog())
     swarm_service.start_background_dispatcher()
     try:
         yield
@@ -78,6 +104,7 @@ async def lifespan(_app: FastAPI):
         await hermes_dashboard_client.close()
         await openviking_client.close()
         cleanup_openviking_key_file()
+        cleanup_mcp_gateway_key_file()
 
 
 app = FastAPI(
@@ -136,6 +163,27 @@ def _build_session_mcp_servers(
                 "command": sys.executable,
                 "args": ["-u", mcp_script],
                 "env": mcp_env,
+            }
+        )
+
+    gateway_tools = [str(x).strip() for x in (cfg.get("gateway_tools") or []) if str(x).strip()]
+    if gateway_tools and bridge_settings.mcp_gateway_url:
+        gw_script = str(Path(__file__).resolve().parent / "mcp_gateway_mcp.py")
+        gw_env = [
+            {"name": "PROFILE_NAME", "value": cfg["name"]},
+            {"name": "ALLOWED_GATEWAY_TOOLS", "value": json.dumps(gateway_tools, ensure_ascii=False)},
+            {"name": "BRIDGE_DATA_DIR", "value": str(bridge_settings.data_dir)},
+            {"name": "MCP_GATEWAY_URL", "value": bridge_settings.mcp_gateway_url},
+            {"name": "MCP_GATEWAY_TIMEOUT_SEC", "value": str(bridge_settings.mcp_gateway_timeout_sec)},
+        ]
+        if bridge_settings.mcp_gateway_token and bridge_settings.mcp_gateway_key_file:
+            gw_env.append({"name": "MCP_GATEWAY_KEY_FILE", "value": bridge_settings.mcp_gateway_key_file})
+        servers.append(
+            {
+                "name": "secops_gateway",
+                "command": sys.executable,
+                "args": ["-u", gw_script],
+                "env": gw_env,
             }
         )
 
@@ -211,6 +259,7 @@ class CreateProfileBody(BaseModel):
     soul_md: str = ""
     use_default_tools: bool = True
     enabled_toolsets: Optional[List[str]] = None
+    gateway_tools: List[str] = []
     shared_skills: List[str] = []
     bound_kb_ids: List[str] = []
     creation_mode: str = "blank"  # adopt_native | derive | blank
@@ -241,6 +290,7 @@ class UpdateProfileBody(BaseModel):
     agents_md: Optional[str] = None
     soul_md: Optional[str] = None
     enabled_toolsets: Optional[List[str]] = None
+    gateway_tools: Optional[List[str]] = None
     shared_skills: Optional[List[str]] = None
     bound_kb_ids: Optional[List[str]] = None
 
@@ -277,6 +327,12 @@ class UpdateToolsetMetaBody(BaseModel):
     toolset_id: str
     risk_level: Optional[str] = None
     is_default: Optional[bool] = None
+
+
+class TestGatewayToolBody(BaseModel):
+    tool_name: str
+    arguments: Dict[str, Any] = {}
+    confirm_high_risk: bool = False
 
 
 class CreateKbBody(BaseModel):
@@ -320,6 +376,7 @@ _running_task_handles: Dict[str, asyncio.Task] = {}
 @app.get("/bridge/health")
 async def bridge_health():
     ov_health = await openviking_client.health()
+    gw_cached = storage.get_mcp_gateway_catalog()
     return {
         "status": "ok",
         "service": "agent-bridge",
@@ -334,6 +391,8 @@ async def bridge_health():
         "openviking_auth_mode": bridge_settings.openviking_auth_mode,
         "openviking_mode": ov_health["mode"],
         "openviking_status": ov_health["status"],
+        "mcp_gateway_status": gw_cached.get("status", "unconfigured"),
+        "mcp_gateway_tools_count": len(gw_cached.get("tools") or []),
     }
 
 
@@ -1016,6 +1075,19 @@ async def create_profile(
         else (list(src_pkg.get("bound_kb_ids") or []) if src_pkg is not None else [])
     )
 
+    resolved_gateway_tools = [
+        str(x).strip()
+        for x in (
+            body.gateway_tools
+            if "gateway_tools" in provided
+            else (list(src_pkg.get("gateway_tools") or []) if src_pkg is not None else [])
+        )
+        if str(x).strip()
+    ]
+    for gt in resolved_gateway_tools:
+        if not TOOL_NAME_RE.match(gt):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法 MCP Gateway 工具标识：{gt!r}")
+
     new_cfg: Dict[str, Any] = {
         "name": slug,
         "display_name": resolved_display_name,
@@ -1029,6 +1101,7 @@ async def create_profile(
         "agents_md": resolved_agents_md,
         "soul_md": resolved_soul_md,
         "enabled_toolsets": resolved_toolsets,
+        "gateway_tools": list(dict.fromkeys(resolved_gateway_tools)),
         "shared_skills": resolved_shared_skills,
         "synced_shared_skills": [],
         "last_skill_sync_at": None,
@@ -1071,7 +1144,14 @@ async def create_profile(
     high_risk_ids = {
         t["id"] for t in storage.list_toolsets_metadata() if t.get("risk_level") == "high"
     }
-    has_high_risk = any(t in high_risk_ids for t in (new_cfg.get("enabled_toolsets") or []))
+    gw_high_risk_ids = {
+        t["name"]
+        for t in (storage.get_mcp_gateway_catalog().get("tools") or [])
+        if t.get("risk_level") == "high"
+    }
+    has_high_risk = any(t in high_risk_ids for t in (new_cfg.get("enabled_toolsets") or [])) or any(
+        t in gw_high_risk_ids for t in (new_cfg.get("gateway_tools") or [])
+    )
 
     storage.commit_snapshot(
         operator=caller.user_id,
@@ -1219,6 +1299,25 @@ async def update_profile(
         }
         added = set(updates["enabled_toolsets"]) - set(cfg.get("enabled_toolsets") or [])
         if added & high_risk_ids:
+            high_risk_granted = True
+
+    if "gateway_tools" in updates and updates["gateway_tools"] is not None:
+        cleaned_gw: List[str] = []
+        for gt in updates["gateway_tools"]:
+            tname = str(gt).strip()
+            if not tname:
+                continue
+            if not TOOL_NAME_RE.match(tname):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"非法 MCP Gateway 工具标识：{tname!r}")
+            cleaned_gw.append(tname)
+        updates["gateway_tools"] = list(dict.fromkeys(cleaned_gw))
+        gw_high_risk_ids = {
+            t["name"]
+            for t in (storage.get_mcp_gateway_catalog().get("tools") or [])
+            if t.get("risk_level") == "high"
+        }
+        added_gw = set(updates["gateway_tools"]) - set(cfg.get("gateway_tools") or [])
+        if added_gw & gw_high_risk_ids:
             high_risk_granted = True
 
     for k, v in updates.items():
@@ -1427,7 +1526,85 @@ async def sync_profile_skills(
     }
 
 
-# ==================== 4. Tools & Per-Profile MCP ====================
+# ==================== 4. Tools, MCP Gateway & Per-Profile MCP ====================
+
+
+@app.get("/api/v1/mcp-gateway/catalog")
+async def get_mcp_gateway_catalog(
+    service_type: Optional[str] = Query(default=None),
+    network_zone: Optional[str] = Query(default=None),
+    risk_level: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cached = storage.get_mcp_gateway_catalog()
+    if (
+        bridge_settings.mcp_gateway_url
+        and not cached.get("tools")
+        and cached.get("status") in ("unconfigured", None)
+    ):
+        cached = await _sync_mcp_gateway_catalog()
+    profiles = storage.list_profile_configs()
+    return build_catalog_view(
+        cached,
+        profiles,
+        service_type=service_type,
+        network_zone=network_zone,
+        risk_level=risk_level,
+        query=q,
+    )
+
+
+@app.post("/api/v1/mcp-gateway/sync")
+async def sync_mcp_gateway_catalog(
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cached = await _sync_mcp_gateway_catalog()
+    storage.record_mgmt_audit(
+        operator=caller.user_id,
+        profile="global:mcp_gateway",
+        endpoint="POST /api/v1/mcp-gateway/sync",
+        summary=f"手动刷新内部 MCP Gateway 工具目录（状态={cached['status']}，发现 {len(cached.get('tools') or [])} 个工具）",
+        snapshot_id="-",
+    )
+    profiles = storage.list_profile_configs()
+    return build_catalog_view(cached, profiles)
+
+
+@app.post("/api/v1/mcp-gateway/tools/test")
+async def test_mcp_gateway_tool(
+    body: TestGatewayToolBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    cached = storage.get_mcp_gateway_catalog()
+    if not cached.get("tools") and bridge_settings.mcp_gateway_url:
+        cached = await _sync_mcp_gateway_catalog()
+    tool_meta = next(
+        (t for t in (cached.get("tools") or []) if t.get("name") == body.tool_name),
+        None,
+    )
+    if not tool_meta:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"MCP Gateway 工具 [{body.tool_name}] 不存在于当前目录中")
+    if tool_meta.get("risk_level") == "high" and not body.confirm_high_risk:
+        raise_api_error(
+            400,
+            ErrorCode.BAD_REQUEST,
+            f"工具 [{body.tool_name}] 属于高危变更操作，请勾选高危二次确认后再执行联调测试",
+        )
+    res = await mcp_gateway_client.call_tool(
+        body.tool_name,
+        body.arguments or {},
+        profile_name=f"admin-test:{caller.user_id}",
+    )
+    storage.record_mgmt_audit(
+        operator=caller.user_id,
+        profile="global:mcp_gateway",
+        endpoint="POST /api/v1/mcp-gateway/tools/test",
+        summary=f"管理员在线联调 MCP Gateway 工具 [{body.tool_name}]（网络域={tool_meta['network_zone']}，耗时 {res['latency_ms']}ms）",
+        snapshot_id="-",
+        high_risk=tool_meta.get("risk_level") == "high",
+    )
+    return res
 
 
 @app.get("/api/v1/toolsets/metadata")

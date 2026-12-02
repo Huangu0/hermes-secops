@@ -12,6 +12,7 @@ const FASTAPI_PORT = Number(process.env.FASTAPI_PORT || 18080);
 const BRIDGE_HOST = '127.0.0.1';
 const BRIDGE_PORT = Number(process.env.BRIDGE_PORT || 19000);
 const FAKE_LLM_PORT = Number(process.env.FAKE_LLM_PORT || 18999);
+const LOCAL_MCP_GATEWAY_PORT = Number(process.env.LOCAL_MCP_GATEWAY_PORT || 19100);
 const SLIM_HERMES_BIN = '/tmp/hermes-venv/bin/hermes';
 const IS_PLATFORM_AUTH =
   (process.env.AUTH_MODE || (process.env.NODE_ENV === 'production' ? 'platform' : 'dev'))
@@ -27,8 +28,11 @@ const SHOULD_SPAWN_FAKE_LLM =
   HAS_REAL_HERMES &&
   !process.env.OPENAI_BASE_URL &&
   !process.env.ACP_COMMAND;
+const SHOULD_SPAWN_LOCAL_MCP_GATEWAY =
+  SHOULD_SPAWN_LOCAL_BRIDGE && !process.env.MCP_GATEWAY_URL;
 
 let fakeLlmProcess: ChildProcess | null = null;
+let localMcpGatewayProcess: ChildProcess | null = null;
 let bridgeProcess: ChildProcess | null = null;
 let pyProcess: ChildProcess | null = null;
 let pythonBootstrapping = false;
@@ -163,10 +167,48 @@ function startFakeOpenAiServer(): void {
   });
 }
 
+function startLocalMcpGateway(): void {
+  localMcpGatewayProcess = spawn(
+    resolvePythonBin(),
+    [
+      '-m',
+      'uvicorn',
+      'bridge.local_mcp_gateway:app',
+      '--host',
+      BRIDGE_HOST,
+      '--port',
+      String(LOCAL_MCP_GATEWAY_PORT),
+      '--log-level',
+      'warning',
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        PYTHONPATH: buildPythonPath(),
+        MCP_GATEWAY_TOKEN: process.env.MCP_GATEWAY_TOKEN || 'dev-mcp-gateway-token',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+  pipeChildLogs(localMcpGatewayProcess, 'mcp-gateway');
+  localMcpGatewayProcess.on('error', (err) => {
+    console.error(`[mcp-gateway] failed to spawn: ${err.message}`);
+  });
+}
+
 function startLocalAgentBridge(): void {
   const effectiveAcpCommand =
     process.env.ACP_COMMAND ??
     (HAS_REAL_HERMES ? `${SLIM_HERMES_BIN} --yolo acp` : '');
+  const effectiveMcpGatewayUrl =
+    process.env.MCP_GATEWAY_URL ||
+    (SHOULD_SPAWN_LOCAL_MCP_GATEWAY
+      ? `http://${BRIDGE_HOST}:${LOCAL_MCP_GATEWAY_PORT}/mcp`
+      : '');
+  const effectiveMcpGatewayToken =
+    process.env.MCP_GATEWAY_TOKEN ||
+    (SHOULD_SPAWN_LOCAL_MCP_GATEWAY ? 'dev-mcp-gateway-token' : '');
 
   bridgeProcess = spawn(
     resolvePythonBin(),
@@ -193,6 +235,8 @@ function startLocalAgentBridge(): void {
         OPENAI_BASE_URL:
           process.env.OPENAI_BASE_URL || `http://${BRIDGE_HOST}:${FAKE_LLM_PORT}/v1`,
         OPENAI_API_KEY: process.env.OPENAI_API_KEY || 'sk-stage2-local-dummy',
+        MCP_GATEWAY_URL: effectiveMcpGatewayUrl,
+        MCP_GATEWAY_TOKEN: effectiveMcpGatewayToken,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     }
@@ -258,6 +302,9 @@ function cleanup(): void {
   }
   if (bridgeProcess && !bridgeProcess.killed) {
     bridgeProcess.kill('SIGTERM');
+  }
+  if (localMcpGatewayProcess && !localMcpGatewayProcess.killed) {
+    localMcpGatewayProcess.kill('SIGTERM');
   }
   if (fakeLlmProcess && !fakeLlmProcess.killed) {
     fakeLlmProcess.kill('SIGTERM');
@@ -371,6 +418,15 @@ async function launchPythonServices(): Promise<void> {
       'Fake OpenAI LLM',
       60,
       () => fakeLlmProcess?.exitCode !== null
+    );
+  }
+  if (SHOULD_SPAWN_LOCAL_MCP_GATEWAY) {
+    startLocalMcpGateway();
+    await waitForHttpReady(
+      `http://${BRIDGE_HOST}:${LOCAL_MCP_GATEWAY_PORT}/health`,
+      'Local MCP Gateway',
+      60,
+      () => localMcpGatewayProcess?.exitCode !== null
     );
   }
   if (SHOULD_SPAWN_LOCAL_BRIDGE) {

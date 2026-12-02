@@ -63,6 +63,9 @@ services:
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       OPENAI_MODEL: "${OPENAI_MODEL:-}"
       ENABLE_FAKE_LLM: "${ENABLE_FAKE_LLM:-false}"
+      MCP_GATEWAY_URL: "${MCP_GATEWAY_URL:-}"
+      MCP_GATEWAY_TOKEN: "${MCP_GATEWAY_TOKEN:-}"
+      MCP_GATEWAY_TIMEOUT_SEC: "${MCP_GATEWAY_TIMEOUT_SEC:-20}"
     volumes:
       - agent-runtime-data:/data/bridge
     healthcheck:
