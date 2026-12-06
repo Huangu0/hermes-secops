@@ -214,6 +214,16 @@ class FakeAcpServer:
                 await self.send_result(req_id, {"cancelled": True})
             return
 
+        if method == "session/close":
+            session_id = params.get("sessionId", "")
+            task = self.active_turns.pop(session_id, None)
+            if task and not task.done():
+                task.cancel()
+            self.sessions.pop(session_id, None)
+            if req_id is not None:
+                await self.send_result(req_id, {})
+            return
+
         if method == "session/prompt":
             session_id = params.get("sessionId", "")
             if session_id not in self.sessions:
@@ -228,7 +238,8 @@ class FakeAcpServer:
                 for block in prompt_blocks
                 if isinstance(block, dict) and block.get("type") == "text"
             ).strip()
-            output_schema = params.get("outputSchema")
+            meta_obj = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+            output_schema = params.get("outputSchema") or meta_obj.get("outputSchema")
             task = asyncio.create_task(
                 self._execute_prompt(req_id, session_id, user_text, output_schema)
             )

@@ -5,6 +5,7 @@ import {
   Archive,
   ChevronLeft,
   ChevronRight,
+  Code2,
   FileText,
   Loader2,
   Network,
@@ -24,6 +25,7 @@ import type {
 import SwarmCreateDrawer from './SwarmCreateDrawer.vue';
 import SwarmDetailView from './SwarmDetailView.vue';
 import SwarmTemplateManagerModal from './SwarmTemplateManagerModal.vue';
+import TaskApiGuideModal from '../tasks/TaskApiGuideModal.vue';
 
 const props = defineProps<{
   canManage: boolean;
@@ -54,6 +56,7 @@ const drawerOpen = ref<boolean>(false);
 const drawerLaunch = ref<PendingSwarmLaunch | null>(null);
 const templateModalOpen = ref<boolean>(false);
 const templateModalInitialId = ref<string | null>(null);
+const apiModalOpen = ref<boolean>(false);
 
 let searchDebounce: number | null = null;
 let listPollTimer: number | null = null;
@@ -121,7 +124,7 @@ async function loadProfilesIfAllowed() {
         description: a.description,
         enabled: true,
         tier: a.tier,
-        task_concurrency_limit: 4,
+        task_concurrency_limit: 3,
         model: a.model,
         provider_id: '',
         reasoning_effort: 'Medium',
@@ -335,6 +338,14 @@ onUnmounted(() => {
           >
             <RefreshCw class="w-3.5 h-3.5" />
             <span>刷新</span>
+          </button>
+          <button
+            type="button"
+            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+            @click="apiModalOpen = true"
+          >
+            <Code2 class="w-3.5 h-3.5 text-[#1476ff]" />
+            <span>API 调用</span>
           </button>
           <button
             v-if="canManage"
@@ -608,6 +619,16 @@ onUnmounted(() => {
       @close="templateModalOpen = false"
       @updated="(items) => (templates = items)"
       @use-template="handleUseTemplateFromModal"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
+
+    <!-- Sync API Guide Modal -->
+    <TaskApiGuideModal
+      :open="apiModalOpen"
+      mode="swarm"
+      :swarm-templates="templates"
+      @close="apiModalOpen = false"
+      @executed="fetchList(true)"
       @toast="(msg, type) => emit('toast', msg, type)"
     />
   </div>

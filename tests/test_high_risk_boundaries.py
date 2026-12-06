@@ -1783,8 +1783,8 @@ const mainEl = makeNode({
   },
 });
 
-const captured = captureCurrentPageContext('swarms', mainEl as any);
-assert.equal(captured.viewId, 'swarms');
+const captured = captureCurrentPageContext('tasks', mainEl as any);
+assert.equal(captured.viewId, 'tasks');
 assert.equal(captured.title, '协作任务中心');
 assert.equal(captured.selectedText, '可疑主机 10.20.30.40 外联告警');
 assert.ok(captured.excerpt.includes('SWARM-001 | running'), captured.excerpt);
@@ -1815,7 +1815,7 @@ assert.equal(safeCtx.selectedText, '');
 const formatted = formatMessageWithPageContext('请总结当前风险', captured);
 const parsed = parseMessageWithPageContext(formatted);
 assert.ok(parsed !== null);
-assert.equal(parsed.header, '协作任务 · 协作任务中心');
+assert.equal(parsed.header, '任务 · 协作任务中心');
 assert.equal(parsed.userText, '请总结当前风险');
 assert.ok(parsed.body.includes('SWARM-001 | running'));
 
@@ -1823,8 +1823,8 @@ assert.ok(parsed.body.includes('SWARM-001 | running'));
 assert.equal(parseMessageWithPageContext('普通消息'), null);
 assert.equal(parseMessageWithPageContext('[页面上下文 | 未闭合'), null);
 
-// All 8 views have non-empty quick prompts
-for (const vid of ['chat', 'swarms', 'agents', 'skills', 'tools', 'knowledge', 'tasks', 'models'] as const) {
+// All 7 unified views have non-empty quick prompts
+for (const vid of ['chat', 'tasks', 'agents', 'skills', 'tools', 'knowledge', 'models'] as const) {
   const qs = getQuickPromptsForView(vid);
   assert.ok(qs.length >= 3, `Expected >=3 quick prompts for ${vid}`);
 }
@@ -2744,6 +2744,224 @@ async def b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation()
     return "verified canonical & cross-network naming (out-net/waf/getlogs), SSE/Bearer client, per-Profile allowlist proxy blocking, 0600 key-file isolation, & schema parity"
 
 
+async def b24_task_center_templates_scheduler_and_timeouts() -> str:
+    """
+    L4-B24: Verify unified Task Center v3.0 boundaries:
+    - Single-pass `{{var}}` substitution prevents recursive injection
+    - Event triage templates (`tpl-single-incident-triage` / `tpl-incident-triage`) require event_name OR event_id
+    - Default timeouts (single=600s, swarm=1800s) & sync API default concurrency=3
+    - 5-field Cron validation, next-3-run preview, time macro expansion, & scheduler `skip` overlap guard
+    - TaskDebugView.vue removed & App.vue routes unified TaskCenterView
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    import bridge.config as cfg_mod
+    import bridge.scheduler_service as sched_mod
+    from backend.mock_bridge import MockBridgeStore
+    from bridge.scheduler_service import TaskSchedulerService, compute_next_runs, parse_cron_expr
+    from bridge.task_templates import (
+        BUILTIN_SINGLE_TASK_TEMPLATES,
+        DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
+        DEFAULT_SWARM_TIMEOUT_SEC,
+        DEFAULT_TASK_CONCURRENCY_LIMIT,
+        compose_single_task_prompt,
+        expand_time_macros_in_vars,
+        render_single_pass,
+        resolve_template_variables,
+    )
+
+    # 1. Default timeouts & concurrency invariants
+    assert DEFAULT_SINGLE_TASK_TIMEOUT_SEC == 600
+    assert DEFAULT_SWARM_TIMEOUT_SEC == 1800
+    assert DEFAULT_TASK_CONCURRENCY_LIMIT == 3
+    fresh_cfg = cfg_mod.load_bridge_settings()
+    assert fresh_cfg.single_task_default_timeout_sec == 600
+    assert fresh_cfg.swarm_default_timeout_sec == 1800
+    assert fresh_cfg.single_task_default_concurrency == 3
+    assert fresh_cfg.swarm_default_concurrency == 3
+
+    # 2. Single-pass non-recursive variable rendering & incident-triage OR guard
+    rendered = render_single_pass("A={{a}}, B={{b}}", {"a": "{{b}}", "b": "SAFE"})
+    assert rendered == "A={{b}}, B=SAFE", f"Unexpected recursive expansion: {rendered}"
+
+    incident_tpl = next(t for t in BUILTIN_SINGLE_TASK_TEMPLATES if t["id"] == "tpl-single-incident-triage")
+    v_by_id = resolve_template_variables(
+        incident_tpl["variables"],
+        {"event_id": "INC-2026-099"},
+        template_id="tpl-single-incident-triage",
+    )
+    assert v_by_id["event_id"] == "INC-2026-099" and v_by_id["event_name"]
+    v_by_name = resolve_template_variables(
+        incident_tpl["variables"],
+        {"event_name": "可疑外连 C2"},
+        template_id="tpl-incident-triage",
+    )
+    assert v_by_name["event_name"] == "可疑外连 C2" and v_by_name["event_id"]
+
+    both_missing_rejected = False
+    try:
+        resolve_template_variables(
+            incident_tpl["variables"],
+            {"time_window": "近 24 小时"},
+            template_id="tpl-single-incident-triage",
+        )
+    except PlatformApiError as exc:
+        assert exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+        both_missing_rejected = True
+    assert both_missing_rejected, "Empty event_name + event_id must be rejected with 400"
+
+    prompt = compose_single_task_prompt(
+        goal="核查事件",
+        boundaries="只读限制",
+        acceptance_criteria=[{"id": "c1", "title": "给出证据链"}],
+    )
+    assert "【任务目标】" in prompt and "【执行边界与约束】" in prompt and "[c1] 给出证据链" in prompt
+
+    # 3. Cron parsing, next-run preview & time macro expansion
+    parse_cron_expr("0 9 * * 1-5")
+    for bad_cron in ("0 9 * *", "61 9 * * *", "0 25 * * *"):
+        bad_ok = False
+        try:
+            parse_cron_expr(bad_cron)
+        except PlatformApiError as exc:
+            assert exc.status_code == 400
+            bad_ok = True
+        assert bad_ok, f"Bad cron accepted: {bad_cron}"
+
+    fixed_now = datetime(2026, 12, 5, 8, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    upcoming = compute_next_runs("*/15 * * * *", tz_name="Asia/Shanghai", count=3, after=fixed_now)
+    assert upcoming == [
+        "2026-12-05 08:15:00",
+        "2026-12-05 08:30:00",
+        "2026-12-05 08:45:00",
+    ], upcoming
+    macros = expand_time_macros_in_vars(
+        {"day": "{{today}}", "prev": "{{yesterday}}", "wk": "{{week_start}}"},
+        now=fixed_now,
+        tz_name="Asia/Shanghai",
+    )
+    assert macros == {"day": "2026-12-05", "prev": "2026-12-04", "wk": "2026-11-30"}, macros
+
+    # 4. Isolated BridgeStorage + TaskSchedulerService dispatch & skip overlap guard
+    with tempfile.TemporaryDirectory(prefix="vrf-l4-b24-") as td:
+        tmp_root = Path(td)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root / "bridge_data",
+            profiles_dir=tmp_root / "bridge_data" / "profiles",
+            openviking_dir=tmp_root / "bridge_data" / "openviking",
+            db_path=tmp_root / "bridge_data" / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            with patch.object(sched_mod, "storage", st):
+                sched_s = st.create_scheduled_task(
+                    {
+                        "id": "vrf-sched-single",
+                        "name": "vrf-daily-single",
+                        "description": "single cron",
+                        "enabled": True,
+                        "target_type": "single",
+                        "source_mode": "template",
+                        "template_id": "tpl-single-policy-check",
+                        "variables": {"asset_target": "生产边界 {{today}}"},
+                        "custom_payload": {},
+                        "cron_expr": "0 9 * * *",
+                        "timezone": "Asia/Shanghai",
+                        "overlap_policy": "skip",
+                        "timeout_sec": 600,
+                        "next_run_at": "2026-12-06 09:00:00",
+                        "creator_id": "admin",
+                    }
+                )
+                assert sched_s["timeout_sec"] == 600
+
+                sched_w = st.create_scheduled_task(
+                    {
+                        "id": "vrf-sched-swarm",
+                        "name": "vrf-daily-swarm",
+                        "description": "swarm cron",
+                        "enabled": True,
+                        "target_type": "swarm",
+                        "source_mode": "template",
+                        "template_id": "tpl-incident-triage",
+                        "variables": {"event_name": "周期研判 {{today}}"},
+                        "custom_payload": {},
+                        "cron_expr": "0 10 * * *",
+                        "timezone": "Asia/Shanghai",
+                        "overlap_policy": "skip",
+                        "timeout_sec": 1800,
+                        "next_run_at": "2026-12-06 10:00:00",
+                        "creator_id": "admin",
+                    }
+                )
+                st.update_scheduled_task_runtime(sched_w["id"], last_target_id="vrf-msn-active")
+
+                single_calls: List[Dict[str, Any]] = []
+                swarm_calls: List[Dict[str, Any]] = []
+                active_flag = {"busy": True}
+
+                async def _mock_single(p: Dict[str, Any]) -> Dict[str, Any]:
+                    single_calls.append(p)
+                    return {"task_id": "vrf-st-101"}
+
+                async def _mock_swarm(p: Dict[str, Any]) -> Dict[str, Any]:
+                    swarm_calls.append(p)
+                    return {"id": "vrf-msn-202"}
+
+                svc = TaskSchedulerService()
+                svc.bind_executors(
+                    single_trigger=_mock_single,
+                    swarm_trigger=_mock_swarm,
+                    active_checker=lambda _tt, _tid: active_flag["busy"],
+                )
+
+                # Manual single dispatch expands time macros & records triggered run
+                r_single = await svc.trigger_schedule(sched_s["id"], trigger_mode="manual")
+                assert r_single["status"] == "triggered" and r_single["target_id"] == "vrf-st-101"
+                assert "{{" not in single_calls[0]["variables"]["asset_target"]
+
+                # Scheduled swarm dispatch while previous run is active must skip
+                r_skip = await svc.trigger_schedule(sched_w["id"], trigger_mode="scheduled")
+                assert r_skip["status"] == "skipped" and len(swarm_calls) == 0
+
+                # Once active finishes, scheduled dispatch fires normally
+                active_flag["busy"] = False
+                r_swarm = await svc.trigger_schedule(sched_w["id"], trigger_mode="scheduled")
+                assert r_swarm["status"] == "triggered" and r_swarm["target_id"] == "vrf-msn-202"
+                assert len(swarm_calls) == 1
+
+    # 5. MockBridgeStore & Frontend wiring parity
+    mb = MockBridgeStore()
+    u = platform_deps_mod.CurrentUser(
+        user_id="vrf-admin", username="vrf-admin", role="platform_admin", allowed_profiles=[]
+    )
+    mock_tpls = mb.list_single_task_templates()
+    assert any(t["id"] == "tpl-single-incident-triage" for t in mock_tpls)
+    mock_sched = mb.create_scheduled_task(
+        {
+            "name": "vrf-mock-sched",
+            "target_type": "swarm",
+            "source_mode": "template",
+            "template_id": "tpl-incident-triage",
+            "variables": {"event_id": "INC-100"},
+            "cron_expr": "0 9 * * *",
+        },
+        u,
+    )
+    assert mock_sched["timeout_sec"] == 1800
+
+    root = Path(__file__).resolve().parent.parent
+    assert not (root / "src" / "components" / "TaskDebugView.vue").exists()
+    app_vue = (root / "src" / "App.vue").read_text(encoding="utf-8")
+    assert "TaskCenterView" in app_vue and "TaskDebugView" not in app_vue
+    assert "600" in (root / "src" / "components" / "tasks" / "SingleTaskCreateDrawer.vue").read_text(encoding="utf-8")
+    assert "1800" in (root / "src" / "components" / "swarms" / "SwarmCreateDrawer.vue").read_text(encoding="utf-8")
+
+    return "verified single-pass template vars, incident OR-validation, 600s/1800s timeouts, concurrency=3, Cron next-3 & skip overlap guard, and unified TaskCenter UI"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -2773,6 +2991,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B21", "真实落盘 Distribution Profile 发现、直接引用安全解绑、3-way 分模块同步与密钥安全继承", b21_profile_distribution_native_sync_and_isolation),
         ("L4-B22", "派生弱血缘忽略/重显/断开、Dashboard API 与 CLI 降级隔离、Real/Mock/Frontend Diff 契约一致性", b22_derived_lineage_dashboard_client_and_diff_schema_parity),
         ("L4-B23", "MCP Gateway 命名与跨网归类、SSE/Bearer 通信、Per-Profile 白名单代理越权拦截与 0600 密钥隔离", b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation),
+        ("L4-B24", "统一任务中心模板变量渲染、事件研判双变量守卫、600s/1800s 超时与并发 3 限流及 Cron 防重入调度", b24_task_center_templates_scheduler_and_timeouts),
     ]
 
     results: List[BoundaryResult] = []

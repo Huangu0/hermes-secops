@@ -30,6 +30,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.errors import ErrorCode, raise_api_error
 from bridge.config import bridge_settings
 from bridge.storage import SLUG_RE, storage, validate_slug
+from bridge.task_templates import (
+    DEFAULT_SWARM_TIMEOUT_SEC,
+    render_single_pass,
+    resolve_template_variables,
+)
 
 logger = logging.getLogger("bridge.swarm_service")
 
@@ -48,7 +53,7 @@ DEFAULT_INCIDENT_TEMPLATE: Dict[str, Any] = {
     ],
     "default_verifier": "biz-consult",
     "default_synthesizer": "incident-triage",
-    "default_timeout_sec": 900,
+    "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
     "default_criteria": [
         {"id": "c1", "title": "核对身份系统中的登录与 MFA 记录"},
         {"id": "c2", "title": "对照终端或 VPN 记录确认涉及的设备与账号"},
@@ -221,6 +226,13 @@ class SwarmService:
         self._board_locks: Dict[str, asyncio.Lock] = {}
         self._dispatch_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._sync_sem: Optional[Tuple[int, asyncio.Semaphore]] = None
+
+    def _get_sync_semaphore(self) -> asyncio.Semaphore:
+        limit = max(1, int(bridge_settings.swarm_default_concurrency))
+        if self._sync_sem is None or self._sync_sem[0] != limit:
+            self._sync_sem = (limit, asyncio.Semaphore(limit))
+        return self._sync_sem[1]
 
     def _lock_for(self, board_slug: str) -> asyncio.Lock:
         if board_slug not in self._board_locks:
@@ -656,7 +668,20 @@ class SwarmService:
                 "active_pids": active_pids,
                 "profile_permissions": profile_permissions,
                 "nodes": nodes,
-                "links": links,
+                "links": [
+                    {
+                        "from_task_id": l["parent_id"],
+                        "to_task_id": l["child_id"],
+                        "link_type": (
+                            "parent_of"
+                            if l["parent_id"] == index_row["root_task_id"]
+                            else "blocks"
+                        ),
+                        "parent_id": l["parent_id"],
+                        "child_id": l["child_id"],
+                    }
+                    for l in links
+                ],
                 "comments": [
                     {
                         "id": c["id"],
@@ -716,12 +741,30 @@ class SwarmService:
             else storage.get_swarm_template("tpl-incident-triage")
         )
         raw_scope = selected_tpl.get("default_scope") or {}
+        alert_vars: Dict[str, str] = {}
+        if source_type == "alert" and source_id:
+            ctx = alert_context or {}
+            alert_vars = {
+                "event_id": source_id,
+                "event_name": ctx.get("title") or f"告警 {source_id}",
+                "time_window": str(raw_scope.get("time_window") or "近 24 小时"),
+            }
+        rendered_goal = (
+            render_single_pass(selected_tpl.get("default_goal", ""), alert_vars)
+            if (template_id and alert_vars)
+            else (selected_tpl.get("default_goal", "") if template_id else "")
+        )
+        rendered_bg = (
+            render_single_pass(selected_tpl.get("default_background", ""), alert_vars)
+            if (template_id and alert_vars)
+            else (selected_tpl.get("default_background", "") if template_id else "")
+        )
         prefill: Dict[str, Any] = {
             "template_id": selected_tpl["id"],
             "template": selected_tpl,
             "title": "",
-            "goal": selected_tpl.get("default_goal", "") if template_id else "",
-            "background": selected_tpl.get("default_background", "") if template_id else "",
+            "goal": rendered_goal,
+            "background": rendered_bg,
             "source_type": source_type or "manual",
             "source_id": source_id or "",
             "source_url": source_url or "",
@@ -749,13 +792,13 @@ class SwarmService:
                 f"{tpl_label} · {source_id}" if template_id else f"事件协作研判 · {source_id}"
             )
             alert_bg = ctx.get("context_markdown") or f"关联告警编号：{source_id}"
-            tpl_bg = selected_tpl.get("default_background", "").strip() if template_id else ""
+            tpl_bg = rendered_bg.strip() if template_id else ""
             prefill["background"] = (
                 f"{alert_bg}\n\n{tpl_bg}" if (tpl_bg and tpl_bg not in alert_bg) else alert_bg
             )
             prefill["goal"] = (
-                f"【{selected_tpl['name']}】针对告警 {source_id}：{selected_tpl['default_goal']}"
-                if (template_id and selected_tpl.get("default_goal"))
+                f"【{selected_tpl['name']}】针对告警 {source_id}：{rendered_goal}"
+                if (template_id and rendered_goal)
                 else f"研判告警 {source_id} 是否涉及账号或主机失陷，确认受影响对象并给出证据引用与缺口说明。"
             )
             # Extract likely objects (IP / host) from alert context + template default targets
@@ -993,6 +1036,221 @@ class SwarmService:
 
         snap = self._read_board_snapshot_sync(board_slug)
         return self._build_swarm_view(index_row, snap, include_detail=True)
+
+    def resolve_swarm_params(
+        self,
+        *,
+        title: str = "",
+        goal: str = "",
+        background: str = "",
+        mission_type: Optional[str] = None,
+        source_type: str = "manual",
+        source_id: Optional[str] = None,
+        source_url: Optional[str] = None,
+        related_objects: Optional[List[str]] = None,
+        scope: Optional[Dict[str, Any]] = None,
+        criteria: Optional[List[Dict[str, Any]]] = None,
+        workers: Optional[List[Dict[str, Any]]] = None,
+        verifier: Optional[str] = None,
+        synthesizer: Optional[str] = None,
+        parent_swarm_ids: Optional[List[str]] = None,
+        timeout_sec: Optional[int] = None,
+        template_id: Optional[str] = None,
+        variables: Optional[Dict[str, Any]] = None,
+        expand_macros: bool = False,
+    ) -> Dict[str, Any]:
+        """Resolve optional `template_id` + `variables` and direct fields into `create_swarm` kwargs."""
+        tid = (template_id or "").strip().lower() or None
+        tpl = storage.get_swarm_template(tid) if tid else None
+        resolved_vars: Dict[str, str] = {}
+        if tpl is not None:
+            resolved_vars = resolve_template_variables(
+                tpl.get("variables") or [],
+                variables,
+                expand_macros=expand_macros,
+                template_id=tid,
+            )
+
+        raw_goal = goal.strip() if (goal or "").strip() else (tpl.get("default_goal") if tpl else "")
+        final_goal = render_single_pass(str(raw_goal or "").strip(), resolved_vars).strip()
+        if not final_goal:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "协作任务目标 goal 不能为空")
+
+        raw_bg = (
+            background
+            if (background is not None and background.strip())
+            else (tpl.get("default_background") if tpl else "")
+        )
+        final_bg = render_single_pass(str(raw_bg or "").strip(), resolved_vars).strip()
+
+        raw_title = title.strip() if (title or "").strip() else ""
+        if not raw_title and tpl:
+            ev_label = (
+                resolved_vars.get("event_name")
+                or resolved_vars.get("event_id")
+                or source_id
+                or ""
+            )
+            raw_title = f"{tpl['name']} · {ev_label}" if ev_label else tpl["name"]
+        final_title = render_single_pass(raw_title, resolved_vars).strip()
+
+        base_scope = dict((tpl.get("default_scope") if tpl else {}) or {})
+        merged_scope = {**base_scope, **(scope or {})}
+        if isinstance(merged_scope.get("time_window"), str):
+            merged_scope["time_window"] = render_single_pass(
+                merged_scope["time_window"], resolved_vars
+            )
+        if isinstance(merged_scope.get("constraints_note"), str):
+            merged_scope["constraints_note"] = render_single_pass(
+                merged_scope["constraints_note"], resolved_vars
+            )
+        if not merged_scope.get("targets") and source_id:
+            merged_scope["targets"] = [source_id]
+
+        raw_criteria = criteria if criteria else (tpl.get("default_criteria") if tpl else DEFAULT_INCIDENT_TEMPLATE["default_criteria"])
+        final_criteria = [
+            {
+                "id": str(c.get("id") or f"c{idx + 1}").strip(),
+                "title": render_single_pass(str(c.get("title") or "").strip(), resolved_vars).strip(),
+            }
+            for idx, c in enumerate(raw_criteria or [])
+            if isinstance(c, dict) and str(c.get("title") or "").strip()
+        ]
+
+        raw_workers = workers if workers else (tpl.get("default_workers") if tpl else DEFAULT_INCIDENT_TEMPLATE["default_workers"])
+        final_workers = [
+            {
+                "profile": str(w.get("profile") or "").strip(),
+                "title": render_single_pass(str(w.get("title") or "").strip(), resolved_vars).strip(),
+            }
+            for w in (raw_workers or [])
+            if isinstance(w, dict) and str(w.get("profile") or "").strip()
+        ]
+
+        final_verifier = (verifier or (tpl.get("default_verifier") if tpl else "") or DEFAULT_INCIDENT_TEMPLATE["default_verifier"]).strip()
+        final_synthesizer = (synthesizer or (tpl.get("default_synthesizer") if tpl else "") or DEFAULT_INCIDENT_TEMPLATE["default_synthesizer"]).strip()
+        final_mission_type = (mission_type or (tpl.get("mission_type") if tpl else "") or "incident_triage").strip()
+        final_timeout = int(
+            timeout_sec
+            if timeout_sec is not None
+            else (
+                tpl.get("default_timeout_sec")
+                if tpl and tpl.get("default_timeout_sec")
+                else bridge_settings.swarm_default_timeout_sec
+            )
+        )
+        final_timeout = max(60, min(3600, final_timeout))
+
+        rel_objs = list(related_objects or merged_scope.get("targets") or [])
+        if resolved_vars.get("event_id") and resolved_vars["event_id"] not in rel_objs:
+            rel_objs.append(resolved_vars["event_id"])
+
+        return {
+            "title": final_title,
+            "goal": final_goal,
+            "background": final_bg,
+            "mission_type": final_mission_type,
+            "source_type": source_type or "manual",
+            "source_id": source_id or resolved_vars.get("event_id") or None,
+            "source_url": source_url,
+            "related_objects": rel_objs,
+            "scope": merged_scope,
+            "criteria": final_criteria,
+            "workers": final_workers,
+            "verifier": final_verifier,
+            "synthesizer": final_synthesizer,
+            "parent_swarm_ids": list(parent_swarm_ids or []),
+            "timeout_sec": final_timeout,
+        }
+
+    async def wait_for_swarm(self, swarm_id: str, timeout_sec: Optional[int] = None) -> Dict[str, Any]:
+        """Poll Kanban board status until terminal state or timeout."""
+        idx_row = storage.get_swarm_index(swarm_id)
+        if not idx_row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+        budget = max(60, int(timeout_sec or idx_row.get("timeout_sec") or bridge_settings.swarm_default_timeout_sec))
+        deadline = time.monotonic() + float(budget)
+        while True:
+            detail = self.get_swarm_detail(swarm_id)
+            if detail["status"] in ("completed", "failed", "cancelled", "archived"):
+                return detail
+            if time.monotonic() >= deadline:
+                raise_api_error(
+                    504,
+                    ErrorCode.EXECUTION_TIMEOUT,
+                    f"协作任务 [{swarm_id}] 执行超时（>{budget}s）",
+                    {"swarm_id": swarm_id, "status": detail["status"], "swarm": detail},
+                )
+            await asyncio.sleep(0.5)
+
+    async def execute_swarm_sync(
+        self,
+        *,
+        creator_id: str,
+        title: str = "",
+        goal: str = "",
+        background: str = "",
+        mission_type: Optional[str] = None,
+        source_type: str = "api",
+        source_id: Optional[str] = None,
+        source_url: Optional[str] = None,
+        related_objects: Optional[List[str]] = None,
+        scope: Optional[Dict[str, Any]] = None,
+        criteria: Optional[List[Dict[str, Any]]] = None,
+        workers: Optional[List[Dict[str, Any]]] = None,
+        verifier: Optional[str] = None,
+        synthesizer: Optional[str] = None,
+        parent_swarm_ids: Optional[List[str]] = None,
+        timeout_sec: Optional[int] = None,
+        idempotency_key: Optional[str] = None,
+        template_id: Optional[str] = None,
+        variables: Optional[Dict[str, Any]] = None,
+        board_prefix: str = "msn",
+    ) -> Dict[str, Any]:
+        """Create and synchronously wait for a collaboration task under global concurrency limit (default 3)."""
+        params = self.resolve_swarm_params(
+            title=title,
+            goal=goal,
+            background=background,
+            mission_type=mission_type,
+            source_type=source_type,
+            source_id=source_id,
+            source_url=source_url,
+            related_objects=related_objects,
+            scope=scope,
+            criteria=criteria,
+            workers=workers,
+            verifier=verifier,
+            synthesizer=synthesizer,
+            parent_swarm_ids=parent_swarm_ids,
+            timeout_sec=timeout_sec,
+            template_id=template_id,
+            variables=variables,
+        )
+        sem = self._get_sync_semaphore()
+        async with sem:
+            created = await self.create_swarm(
+                **params,
+                idempotency_key=idempotency_key,
+                creator_id=creator_id,
+                board_prefix=board_prefix,
+            )
+            final = await self.wait_for_swarm(created["id"], timeout_sec=params["timeout_sec"])
+            if final["status"] == "failed":
+                raise_api_error(
+                    502,
+                    ErrorCode.EXECUTION_FAILED,
+                    final.get("failure_reason") or "协作任务执行失败",
+                    {"swarm_id": final["id"], "swarm": final},
+                )
+            if final["status"] == "cancelled":
+                raise_api_error(
+                    409,
+                    ErrorCode.CONFLICT,
+                    "协作任务已被取消",
+                    {"swarm_id": final["id"], "swarm": final},
+                )
+            return final
 
     def list_swarms(
         self,

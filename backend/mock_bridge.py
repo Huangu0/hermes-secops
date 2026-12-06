@@ -1,14 +1,29 @@
 import asyncio
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from typing import Any, Dict, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.errors import ErrorCode, raise_api_error
 from backend.platform_deps import CurrentUser
+from bridge.task_templates import (
+    BUILTIN_SINGLE_TASK_TEMPLATES,
+    DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
+    DEFAULT_SWARM_TIMEOUT_SEC,
+    DEFAULT_TASK_CONCURRENCY_LIMIT,
+    compose_single_task_prompt,
+    evaluate_criteria_results,
+    expand_time_macros_in_text,
+    expand_time_macros_in_vars,
+    normalize_variable_defs,
+    render_single_pass,
+    resolve_template_variables,
+)
 
 
 def _now_iso() -> str:
@@ -31,6 +46,13 @@ class MockBridgeStore:
         self.idle_timeout_min = 15
         self._pid_counter = 24100
         self._cancel_flags: Dict[str, bool] = {}
+        self._custom_single_templates: List[Dict[str, Any]] = []
+        self._custom_swarm_templates: List[Dict[str, Any]] = []
+        self._single_sync_sem = asyncio.Semaphore(DEFAULT_TASK_CONCURRENCY_LIMIT)
+        self._swarm_sync_sem = asyncio.Semaphore(DEFAULT_TASK_CONCURRENCY_LIMIT)
+        self.scheduled_tasks: Dict[str, Dict[str, Any]] = {}
+        self.schedule_runs: Dict[str, List[Dict[str, Any]]] = {}
+        self.swarms: Dict[str, Dict[str, Any]] = {}
 
         # Global built-in toolset metadata (v1.2 §3.2: risk level + default tag)
         self.toolsets_metadata: List[Dict[str, Any]] = [
@@ -250,7 +272,7 @@ class MockBridgeStore:
                 "description": "告警/事件研判与只读取证；单次任务调试的核心目标智能体",
                 "enabled": True,
                 "tier": "resident",
-                "task_concurrency_limit": 4,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "qwen3-72b-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "Medium",
@@ -323,7 +345,7 @@ class MockBridgeStore:
                 "description": "安全产品运维问答、WAF/EDR 规则核查与维护辅助",
                 "enabled": True,
                 "tier": "on_demand",
-                "task_concurrency_limit": 4,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "qwen3-72b-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "Medium",
@@ -378,7 +400,7 @@ class MockBridgeStore:
                 "description": "安全合规与业务安全咨询问答（极简工具集，原则上只检索不执行）",
                 "enabled": True,
                 "tier": "on_demand",
-                "task_concurrency_limit": 2,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "qwen3-72b-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "Low",
@@ -721,6 +743,22 @@ class MockBridgeStore:
                 "idempotency_key": "soar-run-9901-step-triage",
                 "agent": "incident-triage",
                 "caller": "debug_console",
+                "title": "告警研判 · prod-app-07 异常 PowerShell 外联",
+                "goal": "研判外联 IP 185.220.101.42 及主机 prod-app-07 的高危 PowerShell 告警",
+                "boundaries": "仅执行只读检索与取证分析，严禁直接隔离主机或下发封禁。",
+                "acceptance_criteria": [
+                    {"id": "c1", "title": "确认异常进程链与外联 C2 关联性"},
+                    {"id": "c2", "title": "给出风险定性与人工处置建议"},
+                ],
+                "criteria_results": [
+                    {"id": "c1", "title": "确认异常进程链与外联 C2 关联性", "status": "satisfied", "note": "已定位 python3 -> powershell.exe -enc 外连记录"},
+                    {"id": "c2", "title": "给出风险定性与人工处置建议", "status": "satisfied", "note": "确认高危入侵并给出 W5 阻断建议"},
+                ],
+                "template_id": "tpl-single-incident-triage",
+                "variables": {"event_name": "prod-app-07 异常 PowerShell 外联", "event_id": "INC-2026-0418", "time_window": "近 24 小时"},
+                "trigger_source": "manual",
+                "schedule_id": None,
+                "duration_ms": 4000,
                 "input": "研判外联 IP 185.220.101.42 及主机 prod-app-07 的高危 PowerShell 告警",
                 "output_schema": {
                     "verdict": "malicious | benign | suspicious",
@@ -728,7 +766,7 @@ class MockBridgeStore:
                     "iocs": "string[]",
                     "suggested_action": "string",
                 },
-                "timeout_sec": 600,
+                "timeout_sec": DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
                 "status": "succeeded",
                 "queue_position": 0,
                 "result_text": "确认高危 C2 外联事件，建议经 W5 剧本阻断 185.220.101.42 并隔离主机 prod-app-07。",
@@ -922,7 +960,7 @@ class MockBridgeStore:
                     "display_name": "钓鱼邮件与社工研判专员",
                     "description": "专职核查发信域 SPF/DKIM/DMARC、钓鱼 URL、附件哈希与仿冒特征（只读分析）。",
                     "tier": "on_demand",
-                    "task_concurrency_limit": 4,
+                    "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                     "model": "qwen3-72b-secops",
                     "provider_id": "prov-internal-gateway",
                     "reasoning_effort": "High",
@@ -954,7 +992,7 @@ class MockBridgeStore:
                     "display_name": "Hermes 默认原生 Profile (default)",
                     "description": "原生 Hermes Profile [default]",
                     "tier": "on_demand",
-                    "task_concurrency_limit": 4,
+                    "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                     "model": "qwen3-72b-secops",
                     "provider_id": "prov-internal-gateway",
                     "reasoning_effort": "Medium",
@@ -1134,7 +1172,7 @@ class MockBridgeStore:
             "description": payload.get("description") or "安全运营专职智能体",
             "enabled": True,
             "tier": payload.get("tier", "on_demand"),
-            "task_concurrency_limit": int(payload.get("task_concurrency_limit", 4)),
+            "task_concurrency_limit": int(payload.get("task_concurrency_limit", DEFAULT_TASK_CONCURRENCY_LIMIT)),
             "model": payload.get("model", "qwen3-72b-secops"),
             "provider_id": payload.get("provider_id", "prov-internal-gateway"),
             "reasoning_effort": payload.get("reasoning_effort", "Medium"),
@@ -2141,15 +2179,28 @@ class MockBridgeStore:
         queued = len(running_for_agent) >= limit
         queue_pos = (len(running_for_agent) - limit + 1) if queued else 0
 
-        task_id = f"task-{int(time.time() * 1000) % 1000000}"
+        task_id = f"task-{int(time.time() * 1000) % 1000000}-{uuid.uuid4().hex[:4]}"
+        clamped_timeout = min(3600, max(5, int(payload.get("timeout_sec") or DEFAULT_SINGLE_TASK_TIMEOUT_SEC)))
+        clean_goal = str(payload.get("goal") or payload["input"]).strip()
+        clean_title = str(payload.get("title") or "").strip()[:120] or clean_goal.splitlines()[0][:60]
         task = {
             "task_id": task_id,
             "idempotency_key": idem_key or f"auto-{task_id}",
             "agent": agent_name,
-            "caller": f"debug_console:{user.user_id}",
+            "caller": str(payload.get("caller") or f"debug_console:{user.user_id}"),
+            "title": clean_title,
+            "goal": clean_goal,
+            "boundaries": str(payload.get("boundaries") or "").strip(),
+            "acceptance_criteria": list(payload.get("acceptance_criteria") or []),
+            "criteria_results": [],
+            "template_id": payload.get("template_id"),
+            "variables": dict(payload.get("variables") or {}),
+            "trigger_source": str(payload.get("trigger_source") or "manual"),
+            "schedule_id": payload.get("schedule_id"),
+            "duration_ms": None,
             "input": payload["input"],
             "output_schema": payload.get("output_schema") or {},
-            "timeout_sec": min(1800, max(10, int(payload.get("timeout_sec", 600)))),
+            "timeout_sec": clamped_timeout,
             "status": "queued" if queued else "running",
             "queue_position": queue_pos,
             "result_text": None,
@@ -2165,12 +2216,13 @@ class MockBridgeStore:
 
         # Launch async background execution
         asyncio.create_task(self._execute_task_bg(task_id, user))
-        return (202 if queued else 202), task
+        return 202, task
 
     async def _execute_task_bg(self, task_id: str, user: CurrentUser) -> None:
         task = self.tasks.get(task_id)
         if not task:
             return
+        started_ts = time.monotonic()
         agent_name = task["agent"]
         p = self.profiles.get(agent_name)
         if not p:
@@ -2178,11 +2230,12 @@ class MockBridgeStore:
             task["error_code"] = ErrorCode.AGENT_UNAVAILABLE
             task["error_message"] = "Profile 不存在"
             task["finished_at"] = _now_iso()
+            task["duration_ms"] = int((time.monotonic() - started_ts) * 1000)
             return
 
         try:
             if task["status"] == "queued":
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(0.8)
                 if task["status"] == "cancelled":
                     return
                 task["status"] = "running"
@@ -2191,7 +2244,6 @@ class MockBridgeStore:
             _, rt = self._ensure_process_started(agent_name)
             rt["active_tasks"] += 1
 
-            # Record YOLO permission audit for task execution
             self.permission_logs.insert(
                 0,
                 {
@@ -2208,7 +2260,7 @@ class MockBridgeStore:
                 },
             )
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.6)
             if task["status"] == "cancelled":
                 return
 
@@ -2224,21 +2276,29 @@ class MockBridgeStore:
             else:
                 task["status"] = "succeeded"
                 task["result_text"] = (
-                    f"[{p['display_name']}] 已完成一次性 ACP 会话研判，输出符合 Schema 的结构化结果（仅只读研判，处置交由 W5 剧本执行）。"
+                    f"[{p['display_name']}] 已围绕目标「{task.get('title') or task['goal'][:40]}」完成单智能体研判执行，"
+                    "已完成关键证据对齐并输出只读建议。"
                 )
                 task["result_json"] = {
                     "verdict": "suspicious" if "误报" in task["input"] else "malicious",
-                    "confidence": 0.89,
+                    "confidence": 0.91,
                     "iocs": ["185.220.101.42", "prod-app-07.corp.local"],
                     "suggested_action": "review_and_execute_block_in_w5_playbook",
                     "agent_profile": agent_name,
                 }
+                task["criteria_results"] = evaluate_criteria_results(
+                    task["result_text"],
+                    task["result_json"],
+                    task.get("acceptance_criteria") or [],
+                )
             task["finished_at"] = _now_iso()
+            task["duration_ms"] = int((time.monotonic() - started_ts) * 1000)
         except Exception as exc:
             task["status"] = "failed"
             task["error_code"] = getattr(exc, "code", ErrorCode.EXECUTION_FAILED)
             task["error_message"] = getattr(exc, "message", str(exc))
             task["finished_at"] = _now_iso()
+            task["duration_ms"] = int((time.monotonic() - started_ts) * 1000)
         finally:
             if p["runtime"]["active_tasks"] > 0:
                 p["runtime"]["active_tasks"] -= 1
@@ -2253,7 +2313,229 @@ class MockBridgeStore:
             task["finished_at"] = _now_iso()
         return task
 
-    # ==================== Kanban Swarm Templates (Mock Parity) ====================
+    # ==================== Single-Shot Templates & Sync API (v3.0) ====================
+
+    def list_single_task_templates(self) -> List[Dict[str, Any]]:
+        return copy.deepcopy(BUILTIN_SINGLE_TASK_TEMPLATES) + copy.deepcopy(
+            self._custom_single_templates
+        )
+
+    def get_single_task_template(self, template_id: str) -> Dict[str, Any]:
+        tid = (template_id or "").strip().lower()
+        for t in self.list_single_task_templates():
+            if t["id"] == tid:
+                return t
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到单次任务模板 [{template_id}]")
+
+    def save_single_task_template(
+        self, template_id: str, payload: Dict[str, Any], *, is_create: bool = False
+    ) -> Dict[str, Any]:
+        slug = (template_id or "").strip().lower() or f"tpl-st-{uuid.uuid4().hex[:6]}"
+        if any(t["id"] == slug for t in BUILTIN_SINGLE_TASK_TEMPLATES):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "系统内置基准模板不可直接覆盖修改")
+        existing_idx = next(
+            (i for i, item in enumerate(self._custom_single_templates) if item["id"] == slug),
+            -1,
+        )
+        if is_create and existing_idx != -1:
+            raise_api_error(409, ErrorCode.CONFLICT, f"单次任务模板 [{slug}] 已存在")
+        if not is_create and existing_idx == -1:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义单次任务模板 [{slug}]")
+
+        merged = dict(self._custom_single_templates[existing_idx]) if existing_idx != -1 else {}
+        for k, v in (payload or {}).items():
+            if v is not None:
+                merged[k] = v
+
+        default_goal = str(merged.get("default_goal") or "").strip()
+        if not default_goal:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板默认任务目标不能为空")
+        default_title = str(merged.get("default_title") or "").strip()
+        default_boundaries = str(merged.get("default_boundaries") or "").strip()
+        clean_criteria = [
+            {"id": str(c.get("id") or f"c{idx + 1}"), "title": str(c.get("title") or "").strip()}
+            for idx, c in enumerate(merged.get("default_criteria") or [])
+            if isinstance(c, dict) and str(c.get("title") or "").strip()
+        ]
+        variables = normalize_variable_defs(
+            merged.get("variables") if isinstance(merged.get("variables"), list) else None,
+            [default_title, default_goal, default_boundaries, *(c["title"] for c in clean_criteria)],
+        )
+        record = {
+            "id": slug,
+            "name": str(merged.get("name") or slug).strip(),
+            "category": str(merged.get("category") or "通用任务").strip(),
+            "description": str(merged.get("description") or "").strip(),
+            "is_builtin": False,
+            "default_agent": str(merged.get("default_agent") or "incident-triage").strip(),
+            "default_title": default_title,
+            "default_goal": default_goal,
+            "default_boundaries": default_boundaries,
+            "default_criteria": clean_criteria,
+            "default_output_schema": dict(merged.get("default_output_schema") or {}),
+            "default_timeout_sec": max(5, min(3600, int(merged.get("default_timeout_sec") or DEFAULT_SINGLE_TASK_TIMEOUT_SEC))),
+            "variables": variables,
+            "updated_at": _now_iso(),
+        }
+        if existing_idx == -1:
+            self._custom_single_templates.append(record)
+        else:
+            self._custom_single_templates[existing_idx] = record
+        return copy.deepcopy(record)
+
+    def delete_single_task_template(self, template_id: str) -> bool:
+        slug = (template_id or "").strip().lower()
+        if any(t["id"] == slug for t in BUILTIN_SINGLE_TASK_TEMPLATES):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "系统内置基准模板不可删除")
+        kept = [item for item in self._custom_single_templates if item["id"] != slug]
+        if len(kept) == len(self._custom_single_templates):
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义单次任务模板 [{slug}]")
+        self._custom_single_templates = kept
+        return True
+
+    def list_single_tasks(
+        self,
+        *,
+        status: Optional[str] = None,
+        agent: Optional[str] = None,
+        trigger_source: Optional[str] = None,
+        q: Optional[str] = None,
+        limit: int = 80,
+    ) -> List[Dict[str, Any]]:
+        items = list(self.tasks.values())
+        items.sort(key=lambda x: x["created_at"], reverse=True)
+        if status and status.strip():
+            items = [x for x in items if x.get("status") == status.strip()]
+        if agent and agent.strip():
+            items = [x for x in items if x.get("agent") == agent.strip()]
+        if trigger_source and trigger_source.strip():
+            items = [x for x in items if x.get("trigger_source") == trigger_source.strip()]
+        if q and q.strip():
+            needle = q.strip().lower()
+            items = [
+                x
+                for x in items
+                if needle in str(x.get("task_id") or "").lower()
+                or needle in str(x.get("title") or "").lower()
+                or needle in str(x.get("goal") or "").lower()
+                or needle in str(x.get("input") or "").lower()
+            ]
+        return items[:limit]
+
+    def prepare_single_task_spec(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        tid = (payload.get("template_id") or "").strip().lower() or None
+        trigger_source = str(payload.get("trigger_source") or "manual")
+        tpl: Optional[Dict[str, Any]] = None
+        resolved_vars: Dict[str, str] = {}
+        if tid:
+            tpl = self.get_single_task_template(tid)
+            resolved_vars = resolve_template_variables(
+                tpl.get("variables") or [],
+                payload.get("variables"),
+                expand_macros=(trigger_source == "schedule"),
+                template_id=tid,
+            )
+
+        agent = str(payload.get("agent") or (tpl.get("default_agent") if tpl else "") or "").strip()
+        if not agent:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "agent（目标智能体）为必填项")
+
+        raw_goal = payload.get("goal") if str(payload.get("goal") or "").strip() else (tpl.get("default_goal") if tpl else "")
+        final_goal = render_single_pass(str(raw_goal or "").strip(), resolved_vars).strip()
+        if not final_goal:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "goal（任务目标）为必填项")
+
+        raw_title = payload.get("title") if str(payload.get("title") or "").strip() else (tpl.get("default_title") if tpl else "")
+        final_title = render_single_pass(str(raw_title or "").strip(), resolved_vars).strip()
+
+        raw_boundaries = (
+            payload.get("boundaries")
+            if payload.get("boundaries") is not None
+            else (tpl.get("default_boundaries") if tpl else "")
+        )
+        final_boundaries = render_single_pass(str(raw_boundaries or "").strip(), resolved_vars).strip()
+
+        raw_criteria = (
+            payload.get("acceptance_criteria")
+            if payload.get("acceptance_criteria") is not None
+            else (tpl.get("default_criteria") if tpl else [])
+        )
+        final_criteria: List[Dict[str, str]] = []
+        for idx, c in enumerate(raw_criteria or []):
+            if not isinstance(c, dict):
+                continue
+            ct = render_single_pass(str(c.get("title") or "").strip(), resolved_vars).strip()
+            if ct:
+                final_criteria.append({"id": str(c.get("id") or f"c{idx + 1}"), "title": ct})
+
+        final_schema = payload.get("output_schema")
+        if final_schema is None and tpl:
+            final_schema = tpl.get("default_output_schema") or {}
+
+        final_timeout = int(
+            payload.get("timeout_sec")
+            or (tpl.get("default_timeout_sec") if tpl else None)
+            or DEFAULT_SINGLE_TASK_TIMEOUT_SEC
+        )
+        final_timeout = max(5, min(3600, final_timeout))
+
+        prompt = compose_single_task_prompt(
+            goal=final_goal,
+            boundaries=final_boundaries,
+            acceptance_criteria=final_criteria,
+        )
+        return {
+            "agent": agent,
+            "title": final_title or final_goal.splitlines()[0][:60],
+            "goal": final_goal,
+            "boundaries": final_boundaries,
+            "acceptance_criteria": final_criteria,
+            "template_id": tid,
+            "variables": resolved_vars,
+            "output_schema": final_schema or {},
+            "timeout_sec": final_timeout,
+            "input": prompt,
+        }
+
+    def submit_single_task(
+        self, payload: Dict[str, Any], user: CurrentUser, *, trigger_source: str = "manual"
+    ) -> Tuple[int, Dict[str, Any]]:
+        spec = self.prepare_single_task_spec({**payload, "trigger_source": trigger_source})
+        submit_payload = {
+            **spec,
+            "idempotency_key": payload.get("idempotency_key"),
+            "caller": f"{'schedule' if trigger_source == 'schedule' else 'single_console'}:{user.user_id}",
+            "trigger_source": trigger_source,
+            "schedule_id": payload.get("schedule_id"),
+        }
+        return self.submit_task(submit_payload, user)
+
+    async def execute_single_task_sync(
+        self, payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        spec = self.prepare_single_task_spec({**payload, "trigger_source": "api"})
+        idem = (payload.get("idempotency_key") or "").strip()
+        if idem and idem in self._idempotency_index:
+            return {**self.tasks[self._idempotency_index[idem]], "deduplicated": True}
+
+        async with self._single_sync_sem:
+            submit_payload = {
+                **spec,
+                "idempotency_key": idem or None,
+                "caller": f"api_single_sync:{user.user_id}",
+                "trigger_source": "api",
+            }
+            _code, task = self.submit_task(submit_payload, user)
+            task_id = task["task_id"]
+            deadline = time.monotonic() + float(spec["timeout_sec"]) + 5.0
+            while time.monotonic() < deadline:
+                cur = self.tasks.get(task_id)
+                if cur and cur["status"] in ("succeeded", "failed", "timeout", "cancelled"):
+                    return cur
+                await asyncio.sleep(0.15)
+            return self.tasks[task_id]
+
+    # ==================== Kanban Swarm Templates & Sync Mock (v2.2 / v3.0) ====================
 
     _BUILTIN_SWARM_TEMPLATES: List[Dict[str, Any]] = [
         {
@@ -2264,8 +2546,8 @@ class MockBridgeStore:
             "mission_type": "incident_triage",
             "description": "由多智能体直接沿用各自已配置 Profile 权限并行查证身份/告警时间线与终端/安全产品策略，经合规复核后输出带证据引用的逐项验收研判报告。",
             "is_builtin": True,
-            "default_goal": "研判目标告警是否涉及真实账号或主机失陷，确认受影响对象并给出原始证据引用与缺口说明。",
-            "default_background": "请补充告警摘要、已知外联 IOC（IP/域名/文件哈希）、关联主机或账号线索：",
+            "default_goal": "围绕安全事件「{{event_name}}」（事件编号：{{event_id}}），在 {{time_window}} 时间窗内研判是否涉及真实账号或主机失陷，确认受影响对象并给出原始证据引用与缺口说明。",
+            "default_background": "事件名称：{{event_name}}\n事件编号：{{event_id}}\n核查时间窗：{{time_window}}\n请补充告警摘要、已知外联 IOC（IP/域名/文件哈希）、关联主机或账号线索：",
             "default_scope": {
                 "tenant": "default",
                 "targets": [],
@@ -2283,8 +2565,31 @@ class MockBridgeStore:
             ],
             "default_verifier": "biz-consult",
             "default_synthesizer": "incident-triage",
-            "default_timeout_sec": 900,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [
+                {
+                    "key": "event_name",
+                    "label": "事件名称",
+                    "required": False,
+                    "default_value": "",
+                    "placeholder": "例如：prod-app-07 异常 PowerShell 外联告警",
+                },
+                {
+                    "key": "event_id",
+                    "label": "事件编号",
+                    "required": False,
+                    "default_value": "",
+                    "placeholder": "例如：INC-2026-0418",
+                },
+                {
+                    "key": "time_window",
+                    "label": "核查时间窗",
+                    "required": False,
+                    "default_value": "近 24 小时",
+                    "placeholder": "例如：近 24 小时 / 近 7 天",
+                },
+            ],
+            "updated_at": "2026-12-05 08:00:00",
         },
         {
             "id": "tpl-waf-false-positive",
@@ -2313,8 +2618,9 @@ class MockBridgeStore:
             ],
             "default_verifier": "biz-consult",
             "default_synthesizer": "sec-product-ops",
-            "default_timeout_sec": 720,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [],
+            "updated_at": "2026-12-05 08:00:00",
         },
         {
             "id": "tpl-biz-compliance-audit",
@@ -2343,8 +2649,9 @@ class MockBridgeStore:
             ],
             "default_verifier": "incident-triage",
             "default_synthesizer": "biz-consult",
-            "default_timeout_sec": 900,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [],
+            "updated_at": "2026-12-05 08:00:00",
         },
     ]
 
@@ -2375,6 +2682,12 @@ class MockBridgeStore:
             raise_api_error(409, ErrorCode.CONFLICT, f"任务模板 [{slug}] 已存在")
         if not is_create and existing_idx == -1:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义任务模板 [{slug}]")
+        default_goal = str(payload.get("default_goal") or "").strip()
+        default_bg = str(payload.get("default_background") or "").strip()
+        variables = normalize_variable_defs(
+            payload.get("variables") if isinstance(payload.get("variables"), list) else None,
+            [default_goal, default_bg],
+        )
         record = {
             "id": slug,
             "name": str(payload.get("name") or slug).strip(),
@@ -2383,14 +2696,15 @@ class MockBridgeStore:
             "mission_type": str(payload.get("mission_type") or "incident_triage").strip(),
             "description": str(payload.get("description") or "").strip(),
             "is_builtin": False,
-            "default_goal": str(payload.get("default_goal") or "").strip(),
-            "default_background": str(payload.get("default_background") or "").strip(),
+            "default_goal": default_goal,
+            "default_background": default_bg,
             "default_scope": dict(payload.get("default_scope") or {}),
             "default_criteria": list(payload.get("default_criteria") or []),
             "default_workers": list(payload.get("default_workers") or []),
             "default_verifier": str(payload.get("default_verifier") or "biz-consult"),
             "default_synthesizer": str(payload.get("default_synthesizer") or "incident-triage"),
-            "default_timeout_sec": int(payload.get("default_timeout_sec") or 900),
+            "default_timeout_sec": int(payload.get("default_timeout_sec") or DEFAULT_SWARM_TIMEOUT_SEC),
+            "variables": variables,
             "updated_at": _now_iso(),
         }
         if existing_idx == -1:
@@ -2409,6 +2723,408 @@ class MockBridgeStore:
             raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义任务模板 [{slug}]")
         self._custom_swarm_templates = kept
         return True
+
+    def list_mock_swarms(self, view: str = "active", q: Optional[str] = None) -> Dict[str, Any]:
+        items = list(self.swarms.values())
+        if view == "archived":
+            items = [s for s in items if s.get("archived_at")]
+        elif view == "active":
+            items = [s for s in items if not s.get("archived_at")]
+        if q and q.strip():
+            needle = q.strip().lower()
+            items = [
+                s
+                for s in items
+                if needle in str(s.get("title") or "").lower()
+                or needle in str(s.get("original_goal") or "").lower()
+            ]
+        items.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
+        return {"items": items, "total": len(items), "page": 1, "page_size": 20}
+
+    def create_mock_swarm(
+        self, payload: Dict[str, Any], user: CurrentUser, *, status: str = "running"
+    ) -> Dict[str, Any]:
+        tpl: Optional[Dict[str, Any]] = None
+        resolved_vars: Dict[str, str] = {}
+        tid = (payload.get("template_id") or "").strip().lower() or None
+        if tid:
+            tpl = self.get_swarm_template(tid)
+            resolved_vars = resolve_template_variables(
+                tpl.get("variables") or [],
+                payload.get("variables"),
+                expand_macros=(payload.get("source_type") == "schedule"),
+                template_id=tid,
+            )
+
+        raw_goal = payload.get("goal") if str(payload.get("goal") or "").strip() else (tpl.get("default_goal") if tpl else "")
+        final_goal = render_single_pass(str(raw_goal or "").strip(), resolved_vars).strip()
+        if not final_goal:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "goal（协作任务目标）为必填项")
+
+        raw_bg = payload.get("background") if str(payload.get("background") or "").strip() else (tpl.get("default_background") if tpl else "")
+        final_bg = render_single_pass(str(raw_bg or "").strip(), resolved_vars).strip()
+
+        raw_title = str(payload.get("title") or "").strip()
+        if not raw_title and tpl:
+            ev = resolved_vars.get("event_name") or resolved_vars.get("event_id") or ""
+            raw_title = f"{tpl['name']} · {ev}" if ev else tpl["name"]
+        final_title = render_single_pass(raw_title or final_goal[:40], resolved_vars)
+
+        criteria = [
+            {"id": str(c.get("id") or f"c{i + 1}"), "title": render_single_pass(str(c.get("title") or ""), resolved_vars)}
+            for i, c in enumerate(payload.get("criteria") or (tpl.get("default_criteria") if tpl else []) or [])
+            if isinstance(c, dict) and str(c.get("title") or "").strip()
+        ]
+        workers = payload.get("workers") or (tpl.get("default_workers") if tpl else None) or [
+            {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+            {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+        ]
+        verifier = str(payload.get("verifier") or (tpl.get("default_verifier") if tpl else None) or "biz-consult")
+        synthesizer = str(payload.get("synthesizer") or (tpl.get("default_synthesizer") if tpl else None) or "incident-triage")
+        timeout_sec = int(payload.get("timeout_sec") or (tpl.get("default_timeout_sec") if tpl else None) or DEFAULT_SWARM_TIMEOUT_SEC)
+
+        swarm_id = f"swarm-{uuid.uuid4().hex[:8]}"
+        now = _now_iso()
+        criteria_results = [
+            {"id": c["id"], "title": c["title"], "status": "satisfied" if status == "completed" else "pending", "evidence_refs": ["siem_query:matched=14"], "gap_note": ""}
+            for c in criteria
+        ]
+        nodes: List[Dict[str, Any]] = []
+        w_ids: List[str] = []
+        for idx, w in enumerate(workers):
+            nid = f"node-w{idx + 1}"
+            w_ids.append(nid)
+            nodes.append({
+                "id": nid,
+                "role_kind": "worker",
+                "profile": w.get("profile") or "incident-triage",
+                "title": w.get("title") or f"子任务 {idx + 1}",
+                "status": "completed" if status == "completed" else "running",
+                "dependencies": [],
+                "attempt": 1,
+                "started_at": now,
+                "finished_at": now if status == "completed" else None,
+                "error_message": None,
+                "result_summary": f"[{w.get('profile')}] 已完成核查并提交原始证据引用。",
+                "is_critical_path": idx == 0,
+            })
+        v_id = "node-verifier"
+        nodes.append({
+            "id": v_id,
+            "role_kind": "verifier",
+            "profile": verifier,
+            "title": "跨智能体合规与证据链复核",
+            "status": "completed" if status == "completed" else "blocked",
+            "dependencies": w_ids,
+            "attempt": 1,
+            "started_at": now,
+            "finished_at": now if status == "completed" else None,
+            "error_message": None,
+            "result_summary": "已对逐条验收条件进行交叉核对。",
+            "is_critical_path": True,
+        })
+        nodes.append({
+            "id": "node-synthesizer",
+            "role_kind": "synthesizer",
+            "profile": synthesizer,
+            "title": "最终协作结论归并输出",
+            "status": "completed" if status == "completed" else "blocked",
+            "dependencies": [v_id],
+            "attempt": 1,
+            "started_at": now,
+            "finished_at": now if status == "completed" else None,
+            "error_message": None,
+            "result_summary": f"围绕「{final_title}」已完成多智能体联合研判与证据收敛。",
+            "is_critical_path": True,
+        })
+        detail: Dict[str, Any] = {
+            "id": swarm_id,
+            "title": final_title,
+            "board_id": f"msn-{swarm_id[-6:]}",
+            "mission_type": str(payload.get("mission_type") or (tpl.get("mission_type") if tpl else "incident_triage")),
+            "status": status,
+            "original_goal": final_goal,
+            "background": final_bg,
+            "source_type": str(payload.get("source_type") or "manual"),
+            "source_id": payload.get("source_id"),
+            "source_url": payload.get("source_url"),
+            "related_objects": list(payload.get("related_objects") or []),
+            "parent_swarm_ids": list(payload.get("parent_swarm_ids") or []),
+            "scope": dict(payload.get("scope") or (tpl.get("default_scope") if tpl else {})),
+            "criteria": criteria,
+            "timeout_sec": timeout_sec,
+            "creator_id": user.user_id,
+            "created_at": now,
+            "updated_at": now,
+            "cancelled_at": None,
+            "archived_at": None,
+            "node_counts": {
+                "total": len(nodes),
+                "completed": len(nodes) if status == "completed" else 0,
+                "running": 0 if status == "completed" else len(w_ids),
+                "blocked": 0 if status == "completed" else 2,
+                "failed": 0,
+            },
+            "progress_pct": 100 if status == "completed" else 20,
+            "criteria_summary": {
+                "total": len(criteria_results),
+                "satisfied": len(criteria_results) if status == "completed" else 0,
+                "gap": 0,
+                "unsatisfied": 0,
+                "pending": 0 if status == "completed" else len(criteria_results),
+            },
+            "nodes": nodes,
+            "edges": [{"from": w_id, "to": v_id} for w_id in w_ids] + [{"from": v_id, "to": "node-synthesizer"}],
+            "timeline": [{"ts": now, "kind": "swarm_created", "actor": user.user_id, "message": f"创建协作任务 {final_title}"}],
+            "final_result": {
+                "verdict": "已完成联合核查：存在高置信度异常链路，建议经人工审核后按只读清单处置。",
+                "summary": f"多智能体（{', '.join(w['profile'] for w in workers)} → {verifier} → {synthesizer}）已完成协同研判与证据交叉验证。",
+                "criteria_results": criteria_results,
+                "unresolved_items": [],
+                "evidence_refs": ["siem_query:matched=14", "threat_intel_lookup:185.220.101.42"],
+                "raw_markdown": f"## 协作任务最终报告 · {final_title}\n\n- **目标**：{final_goal}\n- **状态**：已完成协作闭环与逐项验收。\n",
+            }
+            if status == "completed"
+            else None,
+            "degraded_notes": [],
+        }
+        self.swarms[swarm_id] = detail
+        return copy.deepcopy(detail)
+
+    async def execute_swarm_sync(
+        self, payload: Dict[str, Any], user: CurrentUser
+    ) -> Dict[str, Any]:
+        async with self._swarm_sync_sem:
+            await asyncio.sleep(0.5)
+            detail = self.create_mock_swarm(
+                {**payload, "source_type": "api" if payload.get("source_type", "manual") == "manual" else payload.get("source_type")},
+                user,
+                status="completed",
+            )
+            final_res = detail.get("final_result") or {}
+            return {
+                "swarm_id": detail["id"],
+                "status": detail["status"],
+                "verdict": final_res.get("verdict"),
+                "summary": final_res.get("summary"),
+                "criteria_results": final_res.get("criteria_results") or [],
+                "unresolved_items": final_res.get("unresolved_items") or [],
+                "evidence_refs": final_res.get("evidence_refs") or [],
+                "swarm": detail,
+            }
+
+    # ==================== Scheduled Tasks Mock Parity (v3.0) ====================
+
+    def _mock_parse_cron_field(
+        self, raw: str, min_val: int, max_val: int, field_name: str, *, normalize_dow: bool = False
+    ) -> Set[int]:
+        token = (raw or "").strip()
+        if not token:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"Cron {field_name} 不能为空")
+        values: Set[int] = set()
+        for part in token.split(","):
+            part = part.strip()
+            step = 1
+            if "/" in part:
+                base, s_val = part.split("/", 1)
+                if not s_val.isdigit() or int(s_val) <= 0:
+                    raise_api_error(400, ErrorCode.BAD_REQUEST, f"Cron {field_name} 步长非法：{part}")
+                step = int(s_val)
+            else:
+                base = part
+            if base == "*":
+                start, end = min_val, max_val
+            elif "-" in base:
+                a, b = base.split("-", 1)
+                if not (a.isdigit() and b.isdigit()):
+                    raise_api_error(400, ErrorCode.BAD_REQUEST, f"Cron {field_name} 区间非法：{part}")
+                start, end = int(a), int(b)
+            elif base.isdigit():
+                start = int(base)
+                end = max_val if "/" in part else start
+            else:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"Cron {field_name} 数值非法：{part}")
+            upper = 7 if normalize_dow else max_val
+            if start < min_val or end > upper or start > end:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"Cron {field_name} 取值越界：{part}")
+            for v in range(start, end + 1, step):
+                values.add(0 if (normalize_dow and v == 7) else v)
+        return values
+
+    def preview_cron(self, cron_expr: str, tz_name: str = "Asia/Shanghai", count: int = 3) -> List[str]:
+        parts = (cron_expr or "").strip().split()
+        if len(parts) != 5:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "Cron 表达式必须为 5 段格式：分 时 日 月 周")
+        minutes = self._mock_parse_cron_field(parts[0], 0, 59, "分钟")
+        hours = self._mock_parse_cron_field(parts[1], 0, 23, "小时")
+        doms = self._mock_parse_cron_field(parts[2], 1, 31, "日期")
+        months = self._mock_parse_cron_field(parts[3], 1, 12, "月份")
+        dows = self._mock_parse_cron_field(parts[4], 0, 6, "星期", normalize_dow=True)
+        dom_wild = parts[2].strip() == "*"
+        dow_wild = parts[4].strip() == "*"
+        try:
+            tz = ZoneInfo(tz_name or "Asia/Shanghai")
+        except Exception:
+            tz = ZoneInfo("Asia/Shanghai")
+        cursor = datetime.now(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
+        limit_dt = cursor + timedelta(days=366)
+        out: List[str] = []
+        while cursor <= limit_dt and len(out) < count:
+            if cursor.month not in months:
+                nm = cursor.month + 1
+                ny = cursor.year + (1 if nm > 12 else 0)
+                cursor = cursor.replace(year=ny, month=1 if nm > 12 else nm, day=1, hour=0, minute=0)
+                continue
+            cron_dow = (cursor.weekday() + 1) % 7
+            day_ok = (
+                True
+                if (dom_wild and dow_wild)
+                else (cron_dow in dows if dom_wild else (cursor.day in doms if dow_wild else (cursor.day in doms or cron_dow in dows)))
+            )
+            if not day_ok:
+                cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+                continue
+            if cursor.hour not in hours:
+                cursor = (cursor + timedelta(hours=1)).replace(minute=0)
+                continue
+            if cursor.minute not in minutes:
+                cursor = cursor + timedelta(minutes=1)
+                continue
+            out.append(cursor.strftime("%Y-%m-%d %H:%M:%S"))
+            cursor = cursor + timedelta(minutes=1)
+        return out
+
+    def create_scheduled_task(self, payload: Dict[str, Any], user: CurrentUser) -> Dict[str, Any]:
+        target_type = payload["target_type"]
+        source_mode = payload.get("source_mode") or "template"
+        upcoming = self.preview_cron(payload["cron_expr"], payload.get("timezone") or "Asia/Shanghai", count=1)
+        sid = f"sch-{uuid.uuid4().hex[:8]}"
+        now = _now_iso()
+        default_timeout = DEFAULT_SINGLE_TASK_TIMEOUT_SEC if target_type == "single" else DEFAULT_SWARM_TIMEOUT_SEC
+        record = {
+            "id": sid,
+            "name": str(payload["name"]).strip(),
+            "description": str(payload.get("description") or "").strip(),
+            "enabled": bool(payload.get("enabled", True)),
+            "target_type": target_type,
+            "source_mode": source_mode,
+            "template_id": (payload.get("template_id") or "").strip().lower() or None,
+            "variables": dict(payload.get("variables") or {}),
+            "custom_payload": dict(payload.get("custom_payload") or {}),
+            "cron_expr": str(payload["cron_expr"]).strip(),
+            "timezone": str(payload.get("timezone") or "Asia/Shanghai"),
+            "overlap_policy": str(payload.get("overlap_policy") or "skip"),
+            "timeout_sec": int(payload.get("timeout_sec") or default_timeout),
+            "last_run_at": None,
+            "last_status": None,
+            "last_target_id": None,
+            "next_run_at": upcoming[0] if (upcoming and payload.get("enabled", True)) else None,
+            "creator_id": user.user_id,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.scheduled_tasks[sid] = record
+        self.schedule_runs[sid] = []
+        return copy.deepcopy(record)
+
+    def update_scheduled_task(self, schedule_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
+        sched = self.scheduled_tasks.get(schedule_id)
+        if not sched:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+        for k, v in patch.items():
+            if v is not None:
+                sched[k] = v
+        upcoming = self.preview_cron(sched["cron_expr"], sched.get("timezone") or "Asia/Shanghai", count=1)
+        sched["next_run_at"] = upcoming[0] if (upcoming and sched.get("enabled", True)) else None
+        sched["updated_at"] = _now_iso()
+        return copy.deepcopy(sched)
+
+    def delete_scheduled_task(self, schedule_id: str) -> bool:
+        if schedule_id not in self.scheduled_tasks:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+        self.scheduled_tasks.pop(schedule_id, None)
+        self.schedule_runs.pop(schedule_id, None)
+        return True
+
+    async def trigger_scheduled_task(self, schedule_id: str, user: CurrentUser) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        sched = self.scheduled_tasks.get(schedule_id)
+        if not sched:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+        rendered_vars = expand_time_macros_in_vars(sched.get("variables") or {}, tz_name=sched.get("timezone") or "Asia/Shanghai")
+        now = _now_iso()
+        if sched["target_type"] == "single":
+            if sched["source_mode"] == "template":
+                _code, task = self.submit_single_task(
+                    {
+                        "template_id": sched.get("template_id"),
+                        "variables": rendered_vars,
+                        "timeout_sec": sched.get("timeout_sec"),
+                        "schedule_id": sched["id"],
+                    },
+                    user,
+                    trigger_source="schedule",
+                )
+            else:
+                cp = dict(sched.get("custom_payload") or {})
+                for key in ("title", "goal", "boundaries"):
+                    if isinstance(cp.get(key), str):
+                        cp[key] = expand_time_macros_in_text(cp[key], tz_name=sched.get("timezone") or "Asia/Shanghai")
+                _code, task = self.submit_single_task(
+                    {
+                        **cp,
+                        "timeout_sec": sched.get("timeout_sec"),
+                        "schedule_id": sched["id"],
+                    },
+                    user,
+                    trigger_source="schedule",
+                )
+            target_id = task["task_id"]
+        else:
+            if sched["source_mode"] == "template":
+                swarm = self.create_mock_swarm(
+                    {
+                        "template_id": sched.get("template_id"),
+                        "variables": rendered_vars,
+                        "source_type": "schedule",
+                        "source_id": sched["id"],
+                        "timeout_sec": sched.get("timeout_sec"),
+                    },
+                    user,
+                    status="completed",
+                )
+            else:
+                cp = dict(sched.get("custom_payload") or {})
+                for key in ("title", "goal", "background"):
+                    if isinstance(cp.get(key), str):
+                        cp[key] = expand_time_macros_in_text(cp[key], tz_name=sched.get("timezone") or "Asia/Shanghai")
+                swarm = self.create_mock_swarm(
+                    {
+                        **cp,
+                        "source_type": "schedule",
+                        "source_id": sched["id"],
+                        "timeout_sec": sched.get("timeout_sec"),
+                    },
+                    user,
+                    status="completed",
+                )
+            target_id = swarm["id"]
+
+        run_rec = {
+            "id": f"srun-{uuid.uuid4().hex[:10]}",
+            "schedule_id": sched["id"],
+            "trigger_mode": "manual",
+            "status": "triggered",
+            "target_type": sched["target_type"],
+            "target_id": target_id,
+            "rendered_variables": rendered_vars,
+            "error_message": None,
+            "triggered_at": now,
+        }
+        self.schedule_runs.setdefault(sched["id"], []).insert(0, run_rec)
+        sched["last_run_at"] = now
+        sched["last_status"] = "triggered"
+        sched["last_target_id"] = target_id
+        return copy.deepcopy(run_rec), copy.deepcopy(sched)
 
 
 mock_bridge = MockBridgeStore()

@@ -1,6 +1,14 @@
 # Hermes SecOps Studio — 项目工程规范 (`AGENTS.md`)
 
-本文件定义本仓库的架构边界、运行时红线、安全约束、编码约定及验证门禁。所有开发者与自动化编码 Agent 在修改代码前必须遵守以下规范。
+本文件定义本仓库的项目定位、架构边界、运行时红线、安全约束、编码约定及验证门禁。所有开发者与自动化编码 Agent 在修改代码前必须遵守以下规范。
+
+---
+
+## 0. 项目定位与生产复刻说明
+
+- **Demo 验证定位**：本项目是一个用于**验证安全运营智能体产品想法、交互体验与业务需求的 Demo 原型系统**（面向内部单管理员验证使用，无需堆砌复杂多角色 RBAC 权限设置），重点打通「对话工作台 / 统一任务中心（单次任务、协作任务、定时任务）/ 智能体管理 / 技能、工具与知识库治理」的端到端业务闭环。
+- **生产环境复刻指引**：真实生产环境下无需照搬本 Demo 的单机 SQLite、单管理员模式或进程内轻量调度实现，只需要**参考本项目的前端设计、核心代码与配套需求说明文档（PRD）**，结合企业生产基础设施（如高可用数据库、分布式调度/队列、企业统一鉴权与网关限流）即可完整复刻实现。
+- **方案与需求文档同步要求**：后续所有重要功能演进的方案文档（统一沉淀在 `docs/`），均须额外补充可独立交付的**产品需求规格说明（PRD）**，清晰界定业务流程、页面交互、字段约束、API 契约与生产改造清单。
 
 ---
 
@@ -64,19 +72,24 @@
 
 ## 5. 风险驱动验证工程规范（完成门禁）
 
-代码改动完成后，必须按风险分层执行验证并留存可审计证据（完整可持续验证 SOP 见 `.verification/SKILL.md`），**禁止未经命令实跑口头宣称通过**：
+代码改动完成后，必须同步更新受影响的验证资产、按风险分层实跑验证并留存可审计证据（完整可持续验证 SOP 见 `.verification/SKILL.md`），**禁止未经命令实跑口头宣称通过，严禁通过放宽断言或删用例掩盖失败**：
 
 1. **识别受影响域（L5）**：
    ```bash
-   python3 scripts/verify.py check-diff [--files <改动文件列表>]
+   .venv/bin/python scripts/verify.py check-diff [--files <改动文件列表>]
    ```
-   若提示 `[Map Drift Notice]`，先同步更新 `.verification/features.md` 与 `scripts/verify.py`。
-2. **按受影响层执行验证**：
+   若提示 `[Map Drift Notice]`，先同步更新 `.verification/features.md` 与 `scripts/verify.py`（`DOMAIN_RULES`）。
+2. **随代码改动同步更新验证工程（严禁“只改功能不补测”）**：
+   - 新增能力、接口契约、状态机/安全边界或修复缺陷时，须同步在 L4（`tests/test_high_risk_boundaries.py`）或 L1（`tests/test_v12_e2e.py` 对应 `--group`）补充回归用例；
+   - 变更锁定版本、端口、核心依赖或容器拓扑时，须同步更新 `scripts/verify.py` 的 `doctor` 检查项与 L4 一致性校验；
+   - 新增持久化表、KV 键或本地存储目录时，须同步更新 `.verification/features.md` 与 `scripts/verify.py` 的 `cleanup`（`vrf-` 清理与种子守卫）；下线旧功能时同步清理过期映射与僵尸用例。
+3. **按受影响层执行验证**：
+   - 修改 `backend/`、`bridge/` 或 `server.ts` 后，**须先重启对应服务**再执行在线层验证（`L3` / `L1`），避免测到内存旧进程；
    - 前端 / 代理改动：必跑 **L0**（`npm run lint` + `npm run build`）与 **L1 `--group preview`**；
    - 后端 / Bridge / API 改动：必跑 **L3 `doctor`** 与对应域的 **L1 `--group <域>`**；
-   - 进程池 / 任务状态机 / 存储游标 / OpenViking / 容器改动：必跑 **L4-lite**（`python3 scripts/verify.py run --layer L4`）；
-   - 重大变更或发布前：执行全量 `python3 scripts/verify.py run --layer all`。
-3. **测试隔离与清理**：
+   - 进程池 / 任务状态机 / 存储游标 / OpenViking / 容器改动：必跑 **L4-lite**（`.venv/bin/python scripts/verify.py run --layer L4`）；
+   - 重大变更或发布前：执行全量 `.venv/bin/python scripts/verify.py run --layer all`。
+4. **测试隔离与清理**：
    - 所有自动化测试创建的临时资源统一使用 **`vrf-`** 前缀；
-   - 验证完成后必须执行 `python3 scripts/verify.py cleanup`，确认 `profiles_ok: true` 且 `kbs_ok: true`；
+   - 验证完成后必须执行 `.venv/bin/python scripts/verify.py cleanup`，确认 `profiles_ok: true`、`kbs_ok: true` 且 `catalog_ok: true`；
    - 脱敏证据统一落盘在 `artifacts/verify/latest/`（已 `.gitignore`，严禁提交或落盘明文 Token）。

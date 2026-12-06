@@ -1377,6 +1377,273 @@ async def tc_g7_task_list_404_and_disabled_agent(client: httpx.AsyncClient) -> s
     return f"tasks list({len(tlist)}), missing=404, disabled profile task=503 AGENT_UNAVAILABLE"
 
 
+async def tc_g8_single_task_templates_variables_and_execute_api(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Built-in templates include "事件研判" with default 600s timeout; built-in delete/update blocked with 400
+    tpl_res = await client.get("/api/v1/single-tasks/templates")
+    assert tpl_res.status_code == 200, tpl_res.text
+    tpls = tpl_res.json()["items"]
+    incident_tpl = next((t for t in tpls if t["id"] == "tpl-single-incident-triage"), None)
+    assert incident_tpl is not None and incident_tpl["default_timeout_sec"] == 600, tpls
+    assert (await client.delete("/api/v1/single-tasks/templates/tpl-single-incident-triage")).status_code == 400
+    assert (
+        await client.put(
+            "/api/v1/single-tasks/templates/tpl-single-incident-triage",
+            json={"name": "不允许篡改", "default_agent": "incident-triage", "default_goal": "x"},
+        )
+    ).status_code == 400
+
+    # 2. Custom template CRUD -> console submit with variable substitution & goal/boundaries/criteria
+    tpl_id = f"vrf-tpl-st-{uniq}"
+    cr_tpl = await client.post(
+        "/api/v1/single-tasks/templates",
+        json={
+            "id": tpl_id,
+            "name": f"vrf-单次变量模板-{uniq}",
+            "category": "安全核查",
+            "description": "E2E 验证单次模板预设变量替换",
+            "default_agent": "incident-triage",
+            "default_title": "vrf-核查 {{target_host}}",
+            "default_goal": "针对主机 {{target_host}} 开展 {{check_scope}} 安全排查",
+            "default_boundaries": "仅针对 {{target_host}} 执行只读排查",
+            "default_criteria": [
+                {"id": "c1", "title": "确认 {{target_host}} 关键进程与外联状态"},
+                {"id": "c2", "title": "输出人工跟进建议"},
+            ],
+            "default_timeout_sec": 600,
+        },
+    )
+    assert cr_tpl.status_code == 201, cr_tpl.text
+    tpl_obj = cr_tpl.json()["template"]
+    var_keys = {v["key"] for v in tpl_obj.get("variables", [])}
+    assert {"target_host", "check_scope"}.issubset(var_keys), tpl_obj
+
+    try:
+        # Update custom template
+        up_tpl = await client.put(
+            f"/api/v1/single-tasks/templates/{tpl_id}",
+            json={
+                "name": f"vrf-单次变量模板-已更新-{uniq}",
+                "category": "安全核查",
+                "default_agent": "incident-triage",
+                "default_goal": "针对主机 {{target_host}} 开展 {{check_scope}} 深度排查",
+                "default_boundaries": "仅针对 {{target_host}} 执行只读排查",
+                "default_criteria": [{"id": "c1", "title": "核验 {{target_host}} 关键证据"}],
+                "default_timeout_sec": 600,
+            },
+        )
+        assert up_tpl.status_code == 200 and "深度排查" in up_tpl.json()["template"]["default_goal"]
+
+        # Submit console single task using custom template + variables (default 600s)
+        sub = await client.post(
+            "/api/v1/single-tasks",
+            json={
+                "template_id": tpl_id,
+                "variables": {"target_host": "10.88.77.66", "check_scope": "近24小时外联"},
+                "idempotency_key": f"vrf-st-tpl-{uniq}",
+            },
+        )
+        assert sub.status_code == 202, sub.text
+        st_rec = sub.json()["task"]
+        assert st_rec["timeout_sec"] == 600
+        assert "10.88.77.66" in st_rec["goal"] and "近24小时外联" in st_rec["goal"]
+        assert "10.88.77.66" in st_rec["boundaries"]
+        assert st_rec["trigger_source"] == "manual"
+        tid = st_rec["task_id"]
+
+        final = None
+        for _ in range(120):
+            cur = (await client.get(f"/api/v1/single-tasks/{tid}")).json()["task"]
+            if cur["status"] in ("succeeded", "failed", "cancelled"):
+                final = cur
+                break
+            await asyncio.sleep(0.5)
+        assert final and final["status"] == "succeeded", final
+        assert len(final.get("criteria_results") or []) == 1, final
+
+        # 3. Built-in "事件研判" sync API: empty event_name & event_id -> 400; event_id only -> 200
+        bad_sync = await client.post(
+            "/api/v1/single-tasks/execute",
+            json={
+                "template_id": "tpl-single-incident-triage",
+                "variables": {"time_window": "近 24 小时"},
+            },
+        )
+        assert bad_sync.status_code == 400 and bad_sync.json()["code"] == "BAD_REQUEST", bad_sync.text
+
+        ok_sync = await client.post(
+            "/api/v1/single-tasks/execute",
+            json={
+                "template_id": "tpl-single-incident-triage",
+                "variables": {"event_id": f"vrf-INC-{uniq}"},
+                "idempotency_key": f"vrf-st-sync-{uniq}",
+                "timeout_sec": 60,
+            },
+            timeout=90.0,
+        )
+        assert ok_sync.status_code == 200, ok_sync.text
+        sync_task = ok_sync.json()["task"]
+        assert sync_task["status"] == "succeeded"
+        assert sync_task["trigger_source"] == "api"
+        assert f"vrf-INC-{uniq}" in sync_task["title"] and f"vrf-INC-{uniq}" in sync_task["goal"]
+        assert len(sync_task.get("criteria_results") or []) == 3
+    finally:
+        del_r = await client.delete(f"/api/v1/single-tasks/templates/{tpl_id}")
+        assert del_r.status_code == 200
+
+    return f"single template CRUD, variable substitution (600s), & 事件研判 sync API ({sync_task['task_id']}) verified"
+
+
+async def tc_g9_single_task_sync_concurrency_and_ui_modules(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Fire 4 concurrent sync single-task calls against concurrency=3 semaphore
+    async def _run_one(idx: int) -> Dict[str, Any]:
+        r = await client.post(
+            "/api/v1/single-tasks/execute",
+            json={
+                "template_id": "tpl-single-policy-check",
+                "variables": {"asset_target": f"vrf-conc-asset-{uniq}-{idx}"},
+                "idempotency_key": f"vrf-conc-{uniq}-{idx}",
+                "timeout_sec": 60,
+            },
+            timeout=120.0,
+        )
+        assert r.status_code == 200, (idx, r.status_code, r.text)
+        return r.json()["task"]
+
+    results = await asyncio.gather(*[_run_one(i) for i in range(4)])
+    assert all(t["status"] == "succeeded" and t["trigger_source"] == "api" for t in results), results
+
+    # Verify filter by trigger_source=api & keyword
+    flt = await client.get("/api/v1/single-tasks", params={"trigger_source": "api", "q": f"vrf-conc-asset-{uniq}"})
+    assert flt.status_code == 200 and len(flt.json()["items"]) == 4, flt.text
+
+    # 2. Verify Vite serves all unified Task Center Vue modules (and TaskDebugView removed)
+    h = "ais-dev-preview-check.asia-northeast1.run.app"
+    headers = {"Host": h, "Origin": f"https://{h}", "Referer": f"https://{h}/"}
+    task_modules = [
+        "/src/App.vue",
+        "/src/components/tasks/TaskCenterView.vue",
+        "/src/components/tasks/SingleTaskView.vue",
+        "/src/components/tasks/SingleTaskCreateDrawer.vue",
+        "/src/components/tasks/SingleTaskTemplateModal.vue",
+        "/src/components/tasks/ScheduledTaskView.vue",
+        "/src/components/tasks/ScheduledTaskDrawer.vue",
+        "/src/components/tasks/TaskApiGuideModal.vue",
+    ]
+    for path in task_modules:
+        r = await client.get(path, headers=headers)
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        if path == "/src/App.vue":
+            assert "TaskCenterView" in r.text and "TaskDebugView" not in r.text
+
+    return f"4 concurrent sync API executions succeeded under limit=3 & {len(task_modules)} Task Center UI modules loaded (200)"
+
+
+async def tc_g10_scheduled_tasks_cron_macros_and_trigger_e2e(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Cron preview + malformed cron rejection
+    prev = await client.post(
+        "/api/v1/scheduled-tasks/preview-cron",
+        json={"cron_expr": "0 9 * * *", "timezone": "Asia/Shanghai", "count": 3},
+    )
+    assert prev.status_code == 200 and len(prev.json()["next_runs"]) == 3, prev.text
+    bad_prev = await client.post(
+        "/api/v1/scheduled-tasks/preview-cron",
+        json={"cron_expr": "not-a-cron"},
+    )
+    assert bad_prev.status_code == 400, bad_prev.text
+
+    single_sched_id = ""
+    swarm_sched_id = ""
+    created_swarm_id = ""
+    try:
+        # 2. Single-shot schedule (bound template + {{today}} macro, default 600s)
+        cr_s = await client.post(
+            "/api/v1/scheduled-tasks",
+            json={
+                "name": f"vrf-单次定时-{uniq}",
+                "description": "E2E 验证单次定时任务模板变量与时间宏",
+                "enabled": True,
+                "target_type": "single",
+                "source_mode": "template",
+                "template_id": "tpl-single-policy-check",
+                "variables": {"asset_target": "vrf-sched-asset-{{today}}"},
+                "cron_expr": "0 9 * * *",
+                "timezone": "Asia/Shanghai",
+                "overlap_policy": "skip",
+            },
+        )
+        assert cr_s.status_code == 201, cr_s.text
+        sched_s = cr_s.json()["schedule"]
+        single_sched_id = sched_s["id"]
+        assert sched_s["timeout_sec"] == 600 and sched_s["next_run_at"], sched_s
+
+        # Toggle disable -> next_run_at cleared; re-enable -> restored
+        p_off = await client.patch(f"/api/v1/scheduled-tasks/{single_sched_id}", json={"enabled": False})
+        assert p_off.status_code == 200 and p_off.json()["schedule"]["next_run_at"] is None
+        p_on = await client.patch(f"/api/v1/scheduled-tasks/{single_sched_id}", json={"enabled": True})
+        assert p_on.status_code == 200 and p_on.json()["schedule"]["next_run_at"]
+
+        # Manual trigger -> verify target single task & runs log
+        trig_s = await client.post(f"/api/v1/scheduled-tasks/{single_sched_id}/trigger")
+        assert trig_s.status_code == 200, trig_s.text
+        run_s = trig_s.json()["run"]
+        assert run_s["status"] == "triggered" and run_s["target_id"], run_s
+        assert "{{" not in (run_s.get("rendered_variables") or {}).get("asset_target", ""), run_s
+
+        target_single = await client.get(f"/api/v1/single-tasks/{run_s['target_id']}")
+        assert target_single.status_code == 200, target_single.text
+        ts_obj = target_single.json()["task"]
+        assert ts_obj["trigger_source"] == "schedule" and ts_obj["schedule_id"] == single_sched_id, ts_obj
+
+        runs_res = await client.get(f"/api/v1/scheduled-tasks/{single_sched_id}/runs")
+        assert runs_res.status_code == 200 and len(runs_res.json()["items"]) >= 1
+
+        # 3. Swarm schedule (custom form, default 1800s) -> trigger creates swarm
+        cr_w = await client.post(
+            "/api/v1/scheduled-tasks",
+            json={
+                "name": f"vrf-协作定时-{uniq}",
+                "description": "E2E 验证协作定时自定义触发",
+                "enabled": True,
+                "target_type": "swarm",
+                "source_mode": "custom",
+                "custom_payload": {
+                    "title": f"vrf-定时协作任务-{uniq}",
+                    "goal": "定时核查 {{today}} 安全态势",
+                    "workers": [{"profile": "incident-triage", "title": "态势节点"}],
+                    "verifier": "biz-consult",
+                    "synthesizer": "incident-triage",
+                },
+                "cron_expr": "0 10 * * *",
+                "timezone": "Asia/Shanghai",
+                "overlap_policy": "skip",
+            },
+        )
+        assert cr_w.status_code == 201, cr_w.text
+        sched_w = cr_w.json()["schedule"]
+        swarm_sched_id = sched_w["id"]
+        assert sched_w["timeout_sec"] == 1800, sched_w
+
+        trig_w = await client.post(f"/api/v1/scheduled-tasks/{swarm_sched_id}/trigger")
+        assert trig_w.status_code == 200, trig_w.text
+        run_w = trig_w.json()["run"]
+        assert run_w["status"] == "triggered" and run_w["target_id"], run_w
+        created_swarm_id = run_w["target_id"]
+        sw_det = await client.get(f"/api/v1/swarms/{created_swarm_id}")
+        assert sw_det.status_code == 200 and sw_det.json()["swarm"]["timeout_sec"] == 1800
+    finally:
+        if created_swarm_id:
+            await client.post(f"/api/v1/swarms/{created_swarm_id}/control", json={"action": "cancel"})
+        if single_sched_id:
+            await client.delete(f"/api/v1/scheduled-tasks/{single_sched_id}")
+        if swarm_sched_id:
+            await client.delete(f"/api/v1/scheduled-tasks/{swarm_sched_id}")
+
+    return f"Cron preview, single/swarm schedules (600s/1800s), {{today}} macro, & manual triggers ({single_sched_id}, {swarm_sched_id}) verified"
+
+
 # ==================== Suite H: Providers, Pool, Snapshots & Audits ====================
 
 
@@ -1604,6 +1871,9 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/profiles/sec-product-ops/memories",
         "/api/v1/profiles/biz-consult/memories",
         "/api/v1/tasks",
+        "/api/v1/single-tasks/templates",
+        "/api/v1/single-tasks",
+        "/api/v1/scheduled-tasks",
         "/api/v1/swarms?view=active",
         "/api/v1/swarms?view=archived",
         "/api/v1/swarms/templates",
@@ -1620,7 +1890,7 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         if r.status_code >= 400:
             bad.append((ep, r.status_code))
     assert not bad, f"Page read endpoints returned 4xx/5xx: {bad}"
-    return f"all {len(endpoints)} read endpoints across 8 pages returned 200 (zero 400s)"
+    return f"all {len(endpoints)} read endpoints across 7 unified pages returned 200 (zero 400s)"
 
 
 # ==================== Suite J: Multi-Agent Kanban Swarm Workbench (v2.2) ====================
@@ -2215,6 +2485,60 @@ async def tc_j5_swarm_templates_and_dag_topology_e2e(client: httpx.AsyncClient) 
     return f"loaded {len(swarm_modules)} Swarm topology/template Vite modules & verified template->DAG links/node-inspector contract ({sid})"
 
 
+async def tc_j6_swarm_template_variables_and_sync_execute_api(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Verify built-in 事件研判 swarm template has default_timeout_sec=1800 and rejects missing variables
+    tpls = (await client.get("/api/v1/swarms/templates")).json()["items"]
+    inc_tpl = next((t for t in tpls if t["id"] == "tpl-incident-triage"), None)
+    assert inc_tpl is not None and inc_tpl["default_timeout_sec"] == 1800, tpls
+
+    bad_sync = await client.post(
+        "/api/v1/swarms/execute",
+        json={
+            "template_id": "tpl-incident-triage",
+            "variables": {"time_window": "近 24 小时"},
+            "board_prefix": "vrf-msn",
+        },
+    )
+    assert bad_sync.status_code == 400 and bad_sync.json()["code"] == "BAD_REQUEST", bad_sync.text
+
+    # 2. Verify async create without explicit timeout uses default 1800s
+    cr_def = await client.post(
+        "/api/v1/swarms",
+        json={
+            "template_id": "tpl-incident-triage",
+            "variables": {"event_id": f"vrf-INC-DEF-{uniq}"},
+            "board_prefix": "vrf-msn",
+            "idempotency_key": f"vrf-sw-def1800-{uniq}",
+        },
+    )
+    assert cr_def.status_code == 201, cr_def.text
+    def_swarm = cr_def.json()["swarm"]
+    assert def_swarm["timeout_sec"] == 1800 and f"vrf-INC-DEF-{uniq}" in def_swarm["original_goal"]
+    await client.post(f"/api/v1/swarms/{def_swarm['id']}/control", json={"action": "cancel"})
+
+    # 3. Synchronous blocking Swarm execution API (POST /api/v1/swarms/execute)
+    exec_res = await client.post(
+        "/api/v1/swarms/execute",
+        json={
+            "template_id": "tpl-incident-triage",
+            "variables": {"event_name": f"vrf-同步协作研判-{uniq}"},
+            "board_prefix": "vrf-msn",
+            "timeout_sec": 150,
+            "idempotency_key": f"vrf-sw-sync-{uniq}",
+        },
+        timeout=180.0,
+    )
+    assert exec_res.status_code == 200, exec_res.text
+    payload = exec_res.json()
+    assert payload["swarm_id"].startswith("vrf-msn-") and payload["status"] == "completed", payload
+    assert payload.get("verdict") and payload.get("summary"), payload
+    assert len(payload.get("criteria_results") or []) >= 1
+    assert payload["swarm"]["source_type"] == "api"
+
+    return f"Swarm default 1800s, 事件研判 var guard, & sync execute API ({payload['swarm_id']}) completed"
+
+
 # ==================== Suite K: Floating Assistant (TinyRobot + Page Context) ====================
 
 
@@ -2357,6 +2681,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-G5", "task", "单次任务调试台", "调试台默认 4 字段 Schema 与失败预设校验", tc_g6_task_ui_presets_schema),
         ("TC-G6", "task", "单次任务调试台", "任务超时自动触发 EXECUTION_TIMEOUT 与取消", tc_g7_task_timeout_execution),
         ("TC-G7", "task", "单次任务调试台", "任务列表查询、404 边界与停用 Profile 503 拦截", tc_g7_task_list_404_and_disabled_agent),
+        ("TC-G8", "task", "统一任务中心", "单次任务预设变量模板 CRUD、事件研判双变量校验与同步执行 API", tc_g8_single_task_templates_variables_and_execute_api),
+        ("TC-G9", "task", "统一任务中心", "单次任务同步 API 默认并发 3 限流压测与任务中心前端模块加载", tc_g9_single_task_sync_concurrency_and_ui_modules),
+        ("TC-G10", "task", "统一任务中心", "定时任务 Cron 预览、时间宏展开、启停切换与单次/协作手动触发闭环", tc_g10_scheduled_tasks_cron_macros_and_trigger_e2e),
         ("TC-H1", "profile", "运行时运维中心", "模型提供商只写凭据、0600 权限与 Git 忽略", tc_h1_provider_write_only_secret),
         ("TC-H2", "profile", "运行时运维中心", "ACP 进程池实时 PID 与内存 RSS 监控", tc_h2_runtime_processes),
         ("TC-H3", "profile", "运行时运维中心", "Git 配置快照生成与一键回滚还原", tc_h3_git_snapshot_rollback),
@@ -2366,12 +2693,13 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-I2", "preview", "前端与预览网关", "Preview 域名 Host 放行与全量 Vite 模块无报错加载", tc_i2_preview_host_and_vite_crawl),
         ("TC-I3", "preview", "前端与预览网关", "/@vite/client 无死链 HMR WebSocket 建连校验", tc_i3_vite_client_ws_disabled),
         ("TC-I4", "preview", "前端与预览网关", "反代逐跳头剥离与非 /ws/ 升级 404 防挂起", tc_i4_proxy_headers_and_ws_404_guard),
-        ("TC-I5", "preview", "前端与预览网关", "全部 8 个页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
+        ("TC-I5", "preview", "前端与预览网关", "全部 7 个统一页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
         ("TC-J1", "swarms", "多智能体协作任务", "原生 Kanban Swarm 全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
         ("TC-J4", "swarms", "多智能体协作任务", "协作任务幂等去重、列表筛选分页、派生继续调查与 400/404/409/503 边界", tc_j4_swarm_list_prefill_idempotency_and_guards),
         ("TC-J5", "swarms", "多智能体协作任务", "协作任务模板预填创建、交互式四阶段 DAG 拓扑边与右侧节点详情联动校验", tc_j5_swarm_templates_and_dag_topology_e2e),
+        ("TC-J6", "swarms", "多智能体协作任务", "协作任务 1800s 默认超时、模板变量校验与同步阻塞执行 API", tc_j6_swarm_template_variables_and_sync_execute_api),
         ("TC-K1", "floating-assistant", "悬浮助手", "TinyRobot 悬浮助手前端模块与页面上下文抓取模块加载校验", tc_k1_floating_assistant_vite_modules),
         ("TC-K2", "floating-assistant", "悬浮助手", "悬浮助手附带页面上下文消息 1:1 WS 流式交互与同步落盘校验", tc_k2_floating_assistant_page_context_sync),
     ]

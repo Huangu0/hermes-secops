@@ -27,12 +27,11 @@ export interface ViewQuickPrompt {
 
 export const VIEW_LABELS: Record<ViewId, string> = {
   chat: '对话',
-  swarms: '协作任务',
+  tasks: '任务',
   agents: '智能体',
   skills: '技能库',
   tools: '工具库',
   knowledge: '知识库',
-  tasks: '任务调试',
   models: '模型运维',
 };
 
@@ -336,22 +335,22 @@ export function parseMessageWithPageContext(
 
 export function getQuickPromptsForView(viewId: ViewId): ViewQuickPrompt[] {
   switch (viewId) {
-    case 'swarms':
+    case 'tasks':
       return [
         {
-          id: 'swarm-summary',
-          label: '总结协作任务进展与风险',
-          prompt: '请基于当前协作任务页面的内容，总结任务整体进展、关键风险点及当前瓶颈。',
+          id: 'task-summary',
+          label: '总结任务执行结果与验收',
+          prompt: '请基于当前任务中心展示的单次/协作/定时任务状态与验收详情，总结核心结论、风险点与未满足项。',
         },
         {
-          id: 'swarm-gaps',
-          label: '排查未满足验收项',
-          prompt: '请分析当前页面中未满足或证据不足的验收项，给出具体排查与补证建议。',
+          id: 'task-gaps',
+          label: '排查边界与证据缺口',
+          prompt: '请分析当前任务中未满足或证据不足的验收项，给出具体排查方向与边界调整建议。',
         },
         {
-          id: 'swarm-next',
-          label: '提炼下一步处置建议',
-          prompt: '请结合当前协作任务的证据与状态，列出按优先级排序的下一步安全运营动作。',
+          id: 'task-next',
+          label: '提炼模板与调度建议',
+          prompt: '请结合当前任务的参数、模板变量与定时执行历史，给出可沉淀为模板或定时巡检的优化建议。',
         },
       ];
     case 'agents':
@@ -424,24 +423,6 @@ export function getQuickPromptsForView(viewId: ViewId): ViewQuickPrompt[] {
           id: 'kb-gap',
           label: '识别知识覆盖盲区',
           prompt: '请根据当前知识库文档列表与召回内容，评估还有哪些安全运营场景需要补充知识文档。',
-        },
-      ];
-    case 'tasks':
-      return [
-        {
-          id: 'task-diagnose',
-          label: '分析任务结果与异常',
-          prompt: '请解读当前任务调试页面中的执行状态、输出结果或错误信息，定位根因并给出修复建议。',
-        },
-        {
-          id: 'task-schema',
-          label: '校验输出 Schema 合规',
-          prompt: '请核对当前任务的结构化输出与预期 Schema，指出字段缺失或格式风险。',
-        },
-        {
-          id: 'task-retry',
-          label: '优化输入提示词',
-          prompt: '请基于当前任务的输入和执行表现，给出更稳定的提示词或超时参数优化建议。',
         },
       ];
     case 'models':

@@ -70,7 +70,8 @@ const workers = ref<Array<{ profile: string; title: string }>>([
 ]);
 const verifier = ref('biz-consult');
 const synthesizer = ref('incident-triage');
-const timeoutSec = ref(900);
+const timeoutSec = ref(1800);
+const templateVarValues = ref<Record<string, string>>({});
 
 // Inline "Save as Template" panel state
 const showSaveTemplateBox = ref(false);
@@ -186,7 +187,53 @@ function applyTemplateConfig(
   }
   if (tpl.default_verifier) verifier.value = tpl.default_verifier;
   if (tpl.default_synthesizer) synthesizer.value = tpl.default_synthesizer;
-  if (tpl.default_timeout_sec) timeoutSec.value = tpl.default_timeout_sec;
+  timeoutSec.value = tpl.default_timeout_sec || 1800;
+
+  const initVars: Record<string, string> = {};
+  for (const v of tpl.variables || []) {
+    initVars[v.key] = v.default_value || '';
+  }
+  templateVarValues.value = initVars;
+}
+
+function substituteSwarmVar(text: string, vars: Record<string, string>): string {
+  if (!text || !text.includes('{{')) return text;
+  return text.replace(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,47})\s*\}\}/g, (full, key) =>
+    vars[key] && vars[key].trim() ? vars[key].trim() : full
+  );
+}
+
+function handleTemplateVarInput() {
+  const tpl = activeTemplate.value;
+  if (!tpl) return;
+  const vars = { ...templateVarValues.value };
+  if (tpl.id === 'tpl-incident-triage') {
+    const en = (vars.event_name || '').trim();
+    const ei = (vars.event_id || '').trim();
+    if (!en && ei) vars.event_name = `安全事件 ${ei}`;
+    if (!ei && en) vars.event_id = '待补充编号';
+  }
+  if (tpl.default_goal) {
+    goal.value = substituteSwarmVar(tpl.default_goal, vars);
+  }
+  const renderedBg = substituteSwarmVar(tpl.default_background || '', vars);
+  background.value = composeBackgroundWithContext(
+    preservedContextBackground.value,
+    renderedBg
+  );
+  if (tpl.default_criteria?.length) {
+    criteria.value = tpl.default_criteria.map((c, idx) => ({
+      id: c.id || `c${idx + 1}`,
+      title: substituteSwarmVar(c.title || '', vars),
+    }));
+  }
+  if (vars.time_window && vars.time_window.trim()) {
+    timeWindow.value = vars.time_window.trim();
+  }
+  const evTitle = (vars.event_name || vars.event_id || '').trim();
+  if (evTitle && tpl.name) {
+    title.value = `${tpl.name} · ${evTitle}`.slice(0, 100);
+  }
 }
 
 function applyPrefill(data: SwarmPrefillPayload) {
@@ -251,7 +298,16 @@ function applyPrefill(data: SwarmPrefillPayload) {
   }
   if (tpl?.default_verifier) verifier.value = tpl.default_verifier;
   if (tpl?.default_synthesizer) synthesizer.value = tpl.default_synthesizer;
-  if (tpl?.default_timeout_sec) timeoutSec.value = tpl.default_timeout_sec;
+  timeoutSec.value = tpl?.default_timeout_sec || 1800;
+
+  const initVars: Record<string, string> = {};
+  for (const v of tpl?.variables || []) {
+    initVars[v.key] = v.default_value || '';
+  }
+  if (props.launch?.sourceId && initVars.event_id !== undefined && !initVars.event_id) {
+    initVars.event_id = props.launch.sourceId;
+  }
+  templateVarValues.value = initVars;
 
   // Apply explicit client-side launch overrides (e.g. from ChatWorkspace handoff)
   if (props.launch?.title) {
@@ -374,8 +430,9 @@ async function handleSaveAsTemplate() {
       default_synthesizer: synthesizer.value,
       default_timeout_sec: Math.max(
         60,
-        Math.min(3600, Number(timeoutSec.value) || 900)
+        Math.min(3600, Number(timeoutSec.value) || 1800)
       ),
+      variables: activeTemplate.value?.variables || [],
     };
 
     let savedTpl: SwarmTemplateItem;
@@ -502,7 +559,7 @@ async function handleSubmit() {
       synthesizer: synthesizer.value,
       timeout_sec: Math.max(
         60,
-        Math.min(3600, Number(timeoutSec.value) || 900)
+        Math.min(3600, Number(timeoutSec.value) || 1800)
       ),
       idempotency_key: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     });
@@ -628,6 +685,36 @@ async function handleSubmit() {
                 >
                   · 已自动融合当前会话/告警上下文
                 </span>
+              </div>
+
+              <!-- Optional Template Variables -->
+              <div
+                v-if="activeTemplate?.variables && activeTemplate.variables.length > 0"
+                class="pt-2 border-t border-slate-200/80 dark:border-[#2a2f3c] space-y-2"
+              >
+                <div class="text-[11.5px] font-medium text-slate-700 dark:text-slate-200">
+                  模板变量快捷填充
+                  <span
+                    v-if="activeTemplate.id === 'tpl-incident-triage'"
+                    class="text-[11px] font-normal text-slate-500 ml-1"
+                  >
+                    （输入事件名称或事件编号即可自动填充下方目标与标准）
+                  </span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div v-for="v in activeTemplate.variables" :key="v.key">
+                    <label class="block text-[11px] text-slate-500 mb-0.5">
+                      {{ v.label }} <span class="font-mono">{{ v.key }}</span>
+                    </label>
+                    <input
+                      v-model="templateVarValues[v.key]"
+                      type="text"
+                      :placeholder="v.placeholder || `请输入 ${v.key}`"
+                      class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] text-[12px] focus:outline-none focus:border-[#1476ff]"
+                      @input="handleTemplateVarInput"
+                    />
+                  </div>
+                </div>
               </div>
             </section>
 

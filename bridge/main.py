@@ -25,10 +25,11 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, File, Header, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from backend.errors import ErrorCode, PlatformApiError, error_response, raise_api_error
+from bridge.acp_runner import AcpRunsService, task_record_to_run, validate_structured_output
 from bridge.config import (
     bridge_settings,
     cleanup_mcp_gateway_key_file,
@@ -49,8 +50,14 @@ from bridge.profile_distribution import (
     build_baseline_revisions,
     compute_upstream_diff,
 )
+from bridge.scheduler_service import compute_next_runs, scheduler_service
 from bridge.storage import storage, validate_slug
 from bridge.swarm_service import swarm_service
+from bridge.task_templates import (
+    DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
+    DEFAULT_SWARM_TIMEOUT_SEC,
+    DEFAULT_TASK_CONCURRENCY_LIMIT,
+)
 
 mcp_gateway_client = McpGatewayClient()
 
@@ -81,6 +88,82 @@ async def _sync_mcp_gateway_catalog() -> Dict[str, Any]:
     return merged
 
 
+async def _schedule_single_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
+    sched_id = str(payload["schedule_id"])
+    sched_name = str(payload.get("schedule_name") or sched_id)
+    if payload.get("source_mode") == "template":
+        _, rec, _ = runs_service.submit_single_task(
+            user_id=f"schedule:{sched_id}",
+            template_id=payload.get("template_id"),
+            variables=payload.get("variables") or {},
+            timeout_sec=payload.get("timeout_sec"),
+            caller_prefix="schedule",
+            trigger_source="schedule",
+            schedule_id=sched_id,
+        )
+        return rec
+    custom = dict(payload.get("custom_payload") or {})
+    _, rec, _ = runs_service.submit_single_task(
+        user_id=f"schedule:{sched_id}",
+        agent=custom.get("agent"),
+        title=custom.get("title") or f"[定时] {sched_name}",
+        goal=custom.get("goal"),
+        boundaries=custom.get("boundaries"),
+        acceptance_criteria=custom.get("acceptance_criteria"),
+        output_schema=custom.get("output_schema"),
+        timeout_sec=payload.get("timeout_sec"),
+        caller_prefix="schedule",
+        trigger_source="schedule",
+        schedule_id=sched_id,
+    )
+    return rec
+
+
+async def _schedule_swarm_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
+    sched_id = str(payload["schedule_id"])
+    sched_name = str(payload.get("schedule_name") or sched_id)
+    if payload.get("source_mode") == "template":
+        params = swarm_service.resolve_swarm_params(
+            template_id=payload.get("template_id"),
+            variables=payload.get("variables") or {},
+            timeout_sec=payload.get("timeout_sec"),
+            source_type="schedule",
+            source_id=sched_id,
+        )
+    else:
+        custom = dict(payload.get("custom_payload") or {})
+        params = swarm_service.resolve_swarm_params(
+            title=custom.get("title") or f"[定时] {sched_name}",
+            goal=custom.get("goal") or "",
+            background=custom.get("background") or "",
+            mission_type=custom.get("mission_type"),
+            scope=custom.get("scope"),
+            criteria=custom.get("criteria"),
+            workers=custom.get("workers"),
+            verifier=custom.get("verifier"),
+            synthesizer=custom.get("synthesizer"),
+            timeout_sec=payload.get("timeout_sec"),
+            source_type="schedule",
+            source_id=sched_id,
+        )
+    return await swarm_service.create_swarm(
+        **params,
+        idempotency_key=None,
+        creator_id=f"schedule:{sched_id}",
+    )
+
+
+def _schedule_active_checker(target_type: str, target_id: str) -> bool:
+    if target_type == "single":
+        rec = storage.get_task(target_id)
+        return bool(rec and rec.get("status") in ("running", "queued"))
+    try:
+        detail = swarm_service.get_swarm_detail(target_id)
+        return bool(detail and detail.get("status") in ("running", "queued"))
+    except Exception:
+        return False
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     logger.info(
@@ -96,9 +179,16 @@ async def lifespan(_app: FastAPI):
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
     asyncio.create_task(_sync_mcp_gateway_catalog())
     swarm_service.start_background_dispatcher()
+    scheduler_service.bind_executors(
+        single_trigger=_schedule_single_trigger,
+        swarm_trigger=_schedule_swarm_trigger,
+        active_checker=_schedule_active_checker,
+    )
+    scheduler_service.start()
     try:
         yield
     finally:
+        await scheduler_service.stop()
         await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
         await hermes_dashboard_client.close()
@@ -251,7 +341,7 @@ class CreateProfileBody(BaseModel):
     display_name: str
     description: str = ""
     tier: str = "on_demand"
-    task_concurrency_limit: int = 4
+    task_concurrency_limit: int = DEFAULT_TASK_CONCURRENCY_LIMIT
     model: str = "qwen3-72b-secops"
     provider_id: str = "prov-internal-gateway"
     reasoning_effort: str = "Medium"
@@ -365,8 +455,17 @@ class SubmitTaskBody(BaseModel):
     timeout_sec: int = 600
 
 
-# Active background task cancellation handles
-_running_task_handles: Dict[str, asyncio.Task] = {}
+class CreateRunBody(BaseModel):
+    agent: str
+    input: str
+    output_schema: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    timeout_sec: int = 600
+    wait: bool = False
+    stream: bool = False
+
+
+runs_service = AcpRunsService(mcp_builder=_build_session_mcp_servers)
 
 
 # ==================== Health ====================
@@ -1879,163 +1978,101 @@ async def apply_provider(
     return {"provider": prov, "applied_profiles": applied, "snapshot_id": snap_id}
 
 
-# ==================== 7. Single-Shot Tasks (Real ACP Execution) ====================
+# ==================== 7. Single-Shot Runs & Tasks (Official ACP SDK) ====================
 
 
 def _validate_structured_output(raw_text: str, output_schema: Dict[str, Any]) -> Any:
-    """Strip optional markdown JSON fences and enforce schema type + required keys."""
-    candidate = raw_text.strip()
-    fence_match = re.match(
-        r"^```(?:json)?\s*\n(.*?)\n```\s*$", candidate, re.DOTALL | re.IGNORECASE
+    return validate_structured_output(raw_text, output_schema)
+
+
+@app.get("/api/v1/runs")
+async def list_runs(
+    agent: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    rows = storage.list_tasks(limit=limit)
+    items = [task_record_to_run(r) for r in rows]
+    if agent:
+        items = [x for x in items if x["agent"] == agent]
+    if status:
+        items = [x for x in items if x["status"] == status]
+    return {"items": items}
+
+
+@app.post("/api/v1/runs")
+async def create_run(
+    body: CreateRunBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    status_code, record, _handle = runs_service.submit_run(
+        agent=body.agent,
+        user_input=body.input,
+        user_id=caller.user_id,
+        caller_prefix="api_runs",
+        id_prefix="run",
+        output_schema=body.output_schema,
+        idempotency_key=body.idempotency_key,
+        timeout_sec=body.timeout_sec,
     )
-    if fence_match:
-        candidate = fence_match.group(1).strip()
-    parsed = json.loads(candidate)
-    expected_type = output_schema.get("type")
-    if expected_type == "object" and not isinstance(parsed, dict):
-        raise ValueError(f"期望 JSON 对象(object)，实际得到 {type(parsed).__name__}")
-    if expected_type == "array" and not isinstance(parsed, list):
-        raise ValueError(f"期望 JSON 数组(array)，实际得到 {type(parsed).__name__}")
-    required_fields = output_schema.get("required") or []
-    if isinstance(parsed, dict) and isinstance(required_fields, list):
-        missing = [k for k in required_fields if k not in parsed]
-        if missing:
-            raise ValueError(f"缺少 Schema 必填字段：{', '.join(str(k) for k in missing)}")
-    return parsed
+    run_id = record["task_id"]
+
+    if body.stream:
+        return StreamingResponse(
+            runs_service.stream_sse(run_id, cancel_on_disconnect=(status_code == 202)),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Run-Id": run_id,
+            },
+        )
+
+    if body.wait:
+        finished = await runs_service.wait_for_run(run_id, timeout_sec=float(record["timeout_sec"]))
+        return JSONResponse(status_code=200, content={"run": task_record_to_run(finished)})
+
+    return JSONResponse(status_code=status_code, content={"run": task_record_to_run(record)})
 
 
-async def _execute_single_shot_task(task_id: str, user_id: str) -> None:
-    task = storage.get_task(task_id)
+@app.get("/api/v1/runs/{run_id}")
+async def get_run(
+    run_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    task = storage.get_task(run_id)
     if not task:
-        return
-    agent_name = task["agent"]
-    acquired = False
-    acp_session_id: Optional[str] = None
-    client = None
+        raise_api_error(404, ErrorCode.NOT_FOUND, "运行任务不存在")
+    return {"run": task_record_to_run(task)}
 
-    try:
-        if task["status"] == "queued":
-            await asyncio.sleep(1.0)
-            fresh = storage.get_task(task_id)
-            if not fresh or fresh["status"] == "cancelled":
-                return
-            storage.update_task(task_id, status="running", queue_position=0)
 
-        _, client = await process_pool.ensure_started(agent_name)
-        await process_pool.acquire_activity(agent_name, "task")
-        acquired = True
+@app.get("/api/v1/runs/{run_id}/events")
+async def stream_run_events(
+    run_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    task = storage.get_task(run_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "运行任务不存在")
+    return StreamingResponse(
+        runs_service.stream_sse(run_id, cancel_on_disconnect=False),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Run-Id": run_id,
+        },
+    )
 
-        acp_session_id = await client.new_session(
-            cwd=str(storage.profile_dir(agent_name)),
-            mcp_servers=_build_session_mcp_servers(agent_name),
-        )
-        process_pool.bind_session_audit_context(
-            agent_name, acp_session_id, "task", task_id, user_id
-        )
 
-        collected_chunks: List[str] = []
-
-        async def on_task_update(update: Dict[str, Any]) -> None:
-            kind = update.get("sessionUpdate") or update.get("session_update") or ""
-            if kind == "agent_message_chunk":
-                content = update.get("content") or {}
-                if content.get("text"):
-                    collected_chunks.append(str(content["text"]))
-
-        output_schema = task.get("output_schema") or {}
-        mem_ctx = await openviking_client.prefetch_memories(agent_name, task["input"])
-        prompt_text = (
-            f'<long_term_memories profile="{agent_name}">\n{mem_ctx}\n</long_term_memories>\n\n{task["input"]}'
-            if mem_ctx
-            else task["input"]
-        )
-        if output_schema:
-            schema_json = json.dumps(output_schema, ensure_ascii=False)
-            prompt_text = (
-                f"{prompt_text}\n\n"
-                "[STRUCTURED_OUTPUT_SCHEMA]\n"
-                "请严格仅输出符合以下 JSON Schema 的合法 JSON，不要附带额外解释或 Markdown 围栏：\n"
-                f"{schema_json}"
-            )
-
-        client.register_session_handler(acp_session_id, on_task_update)
-        try:
-            await client.prompt(
-                acp_session_id,
-                prompt_text,
-                timeout=float(task["timeout_sec"]),
-                output_schema=output_schema or None,
-            )
-        finally:
-            client.unregister_session_handler(acp_session_id)
-
-        raw_text = "".join(collected_chunks).strip()
-        if output_schema:
-            try:
-                parsed = _validate_structured_output(raw_text, output_schema)
-                storage.update_task(
-                    task_id,
-                    status="succeeded",
-                    result_text=raw_text,
-                    result_json=parsed,
-                    finished_at=_now_iso(),
-                )
-            except (json.JSONDecodeError, ValueError) as exc:
-                storage.update_task(
-                    task_id,
-                    status="failed",
-                    result_text=raw_text,
-                    error_code=ErrorCode.SCHEMA_PARSE_FAILED,
-                    error_message=f"智能体输出未通过 JSON Schema 校验：{exc}",
-                    finished_at=_now_iso(),
-                )
-        else:
-            storage.update_task(
-                task_id,
-                status="succeeded",
-                result_text=raw_text,
-                finished_at=_now_iso(),
-            )
-    except asyncio.CancelledError:
-        if client and acp_session_id:
-            await client.cancel_session(acp_session_id)
-        storage.update_task(
-            task_id,
-            status="cancelled",
-            error_code="CANCELLED",
-            error_message="任务已被调用方取消",
-            finished_at=_now_iso(),
-        )
-    except asyncio.TimeoutError:
-        if client and acp_session_id:
-            await client.cancel_session(acp_session_id)
-        storage.update_task(
-            task_id,
-            status="failed",
-            error_code=ErrorCode.EXECUTION_TIMEOUT,
-            error_message=f"单次任务执行超时（>{task['timeout_sec']}s）",
-            finished_at=_now_iso(),
-        )
-    except PlatformApiError as exc:
-        storage.update_task(
-            task_id,
-            status="failed",
-            error_code=exc.code,
-            error_message=exc.message,
-            finished_at=_now_iso(),
-        )
-    except Exception as exc:
-        storage.update_task(
-            task_id,
-            status="failed",
-            error_code=ErrorCode.EXECUTION_FAILED,
-            error_message=f"单次任务执行失败：{exc}",
-            finished_at=_now_iso(),
-        )
-    finally:
-        _running_task_handles.pop(task_id, None)
-        if acquired:
-            await process_pool.release_activity(agent_name, "task")
+@app.post("/api/v1/runs/{run_id}/cancel")
+async def cancel_run(
+    run_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = runs_service.cancel_run(run_id)
+    return {"run": task_record_to_run(updated)}
 
 
 @app.get("/api/v1/tasks")
@@ -2048,44 +2085,17 @@ async def submit_task(
     body: SubmitTaskBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    idem_key = (body.idempotency_key or "").strip()
-    if idem_key:
-        existing = storage.get_task_by_idempotency(idem_key)
-        if existing:
-            return JSONResponse(status_code=200, content={"task": existing})
-
-    cfg = storage.get_profile_config(body.agent)
-    if not cfg.get("enabled", True):
-        raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, f"智能体 [{body.agent}] 已停用")
-
-    active_cnt = storage.count_active_tasks_for_agent(cfg["name"])
-    limit = int(cfg.get("task_concurrency_limit", 4))
-    queued = active_cnt >= limit
-    queue_pos = (active_cnt - limit + 1) if queued else 0
-
-    task_id = f"task-{int(time.time() * 1000) % 10000000}"
-    task = {
-        "task_id": task_id,
-        "idempotency_key": idem_key or f"auto-{task_id}",
-        "agent": cfg["name"],
-        "caller": f"debug_console:{caller.user_id}",
-        "input": body.input,
-        "output_schema": body.output_schema or {},
-        "timeout_sec": min(1800, max(5, int(body.timeout_sec))),
-        "status": "queued" if queued else "running",
-        "queue_position": queue_pos,
-        "result_text": None,
-        "result_json": None,
-        "error_code": None,
-        "error_message": None,
-        "created_at": _now_iso(),
-        "finished_at": None,
-        "deduplicated": False,
-    }
-    storage.insert_task(task)
-    handle = asyncio.create_task(_execute_single_shot_task(task_id, caller.user_id))
-    _running_task_handles[task_id] = handle
-    return JSONResponse(status_code=202, content={"task": task})
+    status_code, record, _handle = runs_service.submit_run(
+        agent=body.agent,
+        user_input=body.input,
+        user_id=caller.user_id,
+        caller_prefix="debug_console",
+        id_prefix="task",
+        output_schema=body.output_schema,
+        idempotency_key=body.idempotency_key,
+        timeout_sec=body.timeout_sec,
+    )
+    return JSONResponse(status_code=status_code, content={"task": record})
 
 
 @app.get("/api/v1/tasks/{task_id}")
@@ -2102,19 +2112,7 @@ async def get_task(
 async def cancel_task(
     task_id: str, _caller: CallerContext = Depends(verify_bridge_caller)
 ):
-    task = storage.get_task(task_id)
-    if not task:
-        raise_api_error(404, ErrorCode.NOT_FOUND, "任务不存在")
-    handle = _running_task_handles.get(task_id)
-    if handle and not handle.done():
-        handle.cancel()
-    updated = storage.update_task(
-        task_id,
-        status="cancelled",
-        error_code="CANCELLED",
-        error_message="任务已被人工取消",
-        finished_at=_now_iso(),
-    )
+    updated = runs_service.cancel_run(task_id)
     return {"task": updated}
 
 
@@ -2173,12 +2171,174 @@ async def list_mgmt_audit(_caller: CallerContext = Depends(verify_bridge_caller)
     return {"items": storage.list_mgmt_audits()}
 
 
-# ==================== 9. Multi-Agent Kanban Swarm Center (v2.2) ====================
+# ==================== 8b. Single-Shot Tasks & Templates (v3.0) ====================
+
+
+class BridgeSingleTaskTemplateBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件研判"
+    description: str = ""
+    default_agent: str = "incident-triage"
+    default_title: str = ""
+    default_goal: str
+    default_boundaries: str = ""
+    default_criteria: List[Dict[str, str]] = []
+    default_output_schema: Dict[str, Any] = {}
+    default_timeout_sec: int = DEFAULT_SINGLE_TASK_TIMEOUT_SEC
+    variables: List[Dict[str, Any]] = []
+
+
+class BridgeSingleTaskSubmitBody(BaseModel):
+    agent: Optional[str] = None
+    title: Optional[str] = None
+    goal: Optional[str] = None
+    boundaries: Optional[str] = None
+    acceptance_criteria: Optional[List[Dict[str, str]]] = None
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    timeout_sec: Optional[int] = None
+
+
+@app.get("/api/v1/single-tasks/templates")
+async def list_single_task_templates(
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {"items": storage.list_single_task_templates()}
+
+
+@app.post("/api/v1/single-tasks/templates")
+async def create_single_task_template_auto(
+    body: BridgeSingleTaskTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    raw_id = (body.id or "").strip().lower() or f"tpl-st-{uuid.uuid4().hex[:6]}"
+    item = storage.save_single_task_template(raw_id, body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.post("/api/v1/single-tasks/templates/{template_id}")
+async def create_single_task_template(
+    template_id: str,
+    body: BridgeSingleTaskTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    item = storage.save_single_task_template(template_id, body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.put("/api/v1/single-tasks/templates/{template_id}")
+async def update_single_task_template(
+    template_id: str,
+    body: BridgeSingleTaskTemplateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    item = storage.save_single_task_template(
+        template_id, body.model_dump(exclude_unset=True), is_create=False
+    )
+    return {"template": item}
+
+
+@app.delete("/api/v1/single-tasks/templates/{template_id}")
+async def delete_single_task_template(
+    template_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    storage.delete_single_task_template(template_id)
+    return {"ok": True, "deleted": True}
+
+
+@app.get("/api/v1/single-tasks")
+async def list_single_tasks(
+    status: Optional[str] = Query(default=None),
+    agent: Optional[str] = Query(default=None),
+    trigger_source: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    limit: int = Query(default=80, ge=1, le=200),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    rows = storage.list_tasks(
+        limit=limit,
+        status=status,
+        agent=agent,
+        trigger_source=trigger_source,
+        q=q,
+    )
+    return {"items": [task_record_to_run(r) for r in rows]}
+
+
+@app.post("/api/v1/single-tasks")
+async def submit_single_task(
+    body: BridgeSingleTaskSubmitBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    status_code, record, _handle = runs_service.submit_single_task(
+        user_id=caller.user_id,
+        agent=body.agent,
+        title=body.title,
+        goal=body.goal,
+        boundaries=body.boundaries,
+        acceptance_criteria=body.acceptance_criteria,
+        template_id=body.template_id,
+        variables=body.variables,
+        output_schema=body.output_schema,
+        idempotency_key=body.idempotency_key,
+        timeout_sec=body.timeout_sec,
+        caller_prefix="single_console",
+        trigger_source="manual",
+    )
+    return JSONResponse(status_code=status_code, content={"task": task_record_to_run(record)})
+
+
+@app.post("/api/v1/single-tasks/execute")
+async def execute_single_task_sync(
+    body: BridgeSingleTaskSubmitBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    result = await runs_service.execute_single_task_sync(
+        user_id=caller.user_id,
+        agent=body.agent,
+        title=body.title,
+        goal=body.goal,
+        boundaries=body.boundaries,
+        acceptance_criteria=body.acceptance_criteria,
+        template_id=body.template_id,
+        variables=body.variables,
+        output_schema=body.output_schema,
+        idempotency_key=body.idempotency_key,
+        timeout_sec=body.timeout_sec,
+    )
+    return {"task": result}
+
+
+@app.get("/api/v1/single-tasks/{task_id}")
+async def get_single_task(
+    task_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    task = storage.get_task(task_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "单次任务不存在")
+    return {"task": task_record_to_run(task)}
+
+
+@app.post("/api/v1/single-tasks/{task_id}/cancel")
+async def cancel_single_task(
+    task_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = runs_service.cancel_run(task_id)
+    return {"task": task_record_to_run(updated)}
+
+
+# ==================== 9. Multi-Agent Kanban Swarm Center (v2.2 / v3.0) ====================
 
 
 class BridgeCreateSwarmBody(BaseModel):
     title: str = ""
-    goal: str
+    goal: str = ""
     background: str = ""
     mission_type: str = "incident_triage"
     source_type: str = "manual"
@@ -2188,12 +2348,14 @@ class BridgeCreateSwarmBody(BaseModel):
     scope: Dict[str, Any] = {}
     criteria: List[Dict[str, str]] = []
     workers: List[Dict[str, str]] = []
-    verifier: str = "biz-consult"
-    synthesizer: str = "incident-triage"
+    verifier: Optional[str] = None
+    synthesizer: Optional[str] = None
     parent_swarm_ids: List[str] = []
-    timeout_sec: int = 900
+    timeout_sec: Optional[int] = None
     idempotency_key: Optional[str] = None
     board_prefix: str = "msn"
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
 
 
 class BridgeSwarmCommentBody(BaseModel):
@@ -2219,7 +2381,8 @@ class BridgeSwarmTemplateBody(BaseModel):
     default_workers: List[Dict[str, str]] = []
     default_verifier: str = "biz-consult"
     default_synthesizer: str = "incident-triage"
-    default_timeout_sec: int = 900
+    default_timeout_sec: int = DEFAULT_SWARM_TIMEOUT_SEC
+    variables: List[Dict[str, Any]] = []
 
 
 @app.get("/api/v1/swarms/templates")
@@ -2257,7 +2420,7 @@ async def update_swarm_template(
     body: BridgeSwarmTemplateBody,
     _caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    item = swarm_service.update_template(template_id, body.model_dump())
+    item = swarm_service.update_template(template_id, body.model_dump(exclude_unset=True))
     return {"template": item}
 
 
@@ -2267,7 +2430,7 @@ async def delete_swarm_template(
     _caller: CallerContext = Depends(verify_bridge_caller),
 ):
     swarm_service.delete_template(template_id)
-    return {"ok": True}
+    return {"ok": True, "deleted": True}
 
 
 @app.get("/api/v1/swarms/prefill")
@@ -2311,31 +2474,98 @@ async def create_swarm(
     body: BridgeCreateSwarmBody,
     caller: CallerContext = Depends(verify_bridge_caller),
 ):
-    workers = body.workers or [
-        {"profile": "incident-triage", "title": "身份与告警时间线核查"},
-        {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
-    ]
-    item = await swarm_service.create_swarm(
+    if body.template_id:
+        params = swarm_service.resolve_swarm_params(
+            title=body.title,
+            goal=body.goal,
+            background=body.background,
+            mission_type=body.mission_type,
+            source_type=body.source_type,
+            source_id=body.source_id,
+            source_url=body.source_url,
+            related_objects=body.related_objects,
+            scope=body.scope,
+            criteria=body.criteria,
+            workers=body.workers,
+            verifier=body.verifier,
+            synthesizer=body.synthesizer,
+            parent_swarm_ids=body.parent_swarm_ids,
+            timeout_sec=body.timeout_sec,
+            template_id=body.template_id,
+            variables=body.variables,
+        )
+        item = await swarm_service.create_swarm(
+            **params,
+            idempotency_key=body.idempotency_key,
+            creator_id=caller.user_id,
+            board_prefix=body.board_prefix,
+        )
+    else:
+        workers = body.workers or [
+            {"profile": "incident-triage", "title": "身份与告警时间线核查"},
+            {"profile": "sec-product-ops", "title": "终端与安全策略核查"},
+        ]
+        item = await swarm_service.create_swarm(
+            title=body.title,
+            goal=body.goal,
+            background=body.background,
+            mission_type=body.mission_type,
+            source_type=body.source_type,
+            source_id=body.source_id,
+            source_url=body.source_url,
+            related_objects=body.related_objects,
+            scope=body.scope,
+            criteria=body.criteria,
+            workers=workers,
+            verifier=body.verifier or "biz-consult",
+            synthesizer=body.synthesizer or "incident-triage",
+            parent_swarm_ids=body.parent_swarm_ids,
+            timeout_sec=body.timeout_sec or DEFAULT_SWARM_TIMEOUT_SEC,
+            idempotency_key=body.idempotency_key,
+            creator_id=caller.user_id,
+            board_prefix=body.board_prefix,
+        )
+    return JSONResponse(status_code=201, content={"swarm": item})
+
+
+@app.post("/api/v1/swarms/execute")
+async def execute_swarm_sync(
+    body: BridgeCreateSwarmBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    final = await swarm_service.execute_swarm_sync(
+        creator_id=caller.user_id,
         title=body.title,
         goal=body.goal,
         background=body.background,
         mission_type=body.mission_type,
-        source_type=body.source_type,
+        source_type="api" if body.source_type == "manual" else body.source_type,
         source_id=body.source_id,
         source_url=body.source_url,
         related_objects=body.related_objects,
         scope=body.scope,
         criteria=body.criteria,
-        workers=workers,
+        workers=body.workers,
         verifier=body.verifier,
         synthesizer=body.synthesizer,
         parent_swarm_ids=body.parent_swarm_ids,
         timeout_sec=body.timeout_sec,
         idempotency_key=body.idempotency_key,
-        creator_id=caller.user_id,
+        template_id=body.template_id,
+        variables=body.variables,
         board_prefix=body.board_prefix,
     )
-    return JSONResponse(status_code=201, content={"swarm": item})
+    final_res = final.get("final_result") or {}
+    return {
+        "swarm_id": final["id"],
+        "status": final["status"],
+        "verdict": final_res.get("verdict"),
+        "summary": final_res.get("summary"),
+        "criteria_results": final_res.get("criteria_results") or [],
+        "unresolved_items": final_res.get("unresolved_items") or [],
+        "evidence_refs": final_res.get("evidence_refs") or [],
+        "swarm": final,
+    }
 
 
 @app.get("/api/v1/swarms/{swarm_id}")
@@ -2381,3 +2611,218 @@ async def control_swarm(
         title=body.title,
     )
     return {"swarm": detail}
+
+
+# ==================== 10. Scheduled Tasks (Internal Console Only) ====================
+
+
+class BridgeScheduledTaskBody(BaseModel):
+    name: str
+    description: str = ""
+    enabled: bool = True
+    target_type: str  # single | swarm
+    source_mode: str = "template"  # template | custom
+    template_id: Optional[str] = None
+    variables: Dict[str, Any] = {}
+    custom_payload: Dict[str, Any] = {}
+    cron_expr: str
+    timezone: str = "Asia/Shanghai"
+    overlap_policy: str = "skip"
+    timeout_sec: Optional[int] = None
+
+
+class BridgeScheduledTaskPatchBody(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    enabled: Optional[bool] = None
+    target_type: Optional[str] = None
+    source_mode: Optional[str] = None
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
+    custom_payload: Optional[Dict[str, Any]] = None
+    cron_expr: Optional[str] = None
+    timezone: Optional[str] = None
+    overlap_policy: Optional[str] = None
+    timeout_sec: Optional[int] = None
+
+
+class BridgeCronPreviewBody(BaseModel):
+    cron_expr: str
+    timezone: str = "Asia/Shanghai"
+    count: int = 3
+
+
+def _validate_schedule_fields(
+    *,
+    name: str,
+    target_type: str,
+    source_mode: str,
+    template_id: Optional[str],
+    custom_payload: Dict[str, Any],
+    cron_expr: str,
+    timezone: str,
+    overlap_policy: str,
+    timeout_sec: Optional[int],
+) -> Tuple[int, str]:
+    if not name.strip():
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "定时任务名称不能为空")
+    if target_type not in ("single", "swarm"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "target_type 必须为 single 或 swarm")
+    if source_mode not in ("template", "custom"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "source_mode 必须为 template 或 custom")
+    if overlap_policy not in ("skip", "allow"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "overlap_policy 必须为 skip 或 allow")
+
+    if source_mode == "template":
+        tid = (template_id or "").strip().lower()
+        if not tid:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板绑定模式下必须选择任务模板")
+        if target_type == "single":
+            storage.get_single_task_template(tid)
+        else:
+            storage.get_swarm_template(tid)
+    else:
+        if not str(custom_payload.get("goal") or "").strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "自定义模式下必须填写任务目标 goal")
+        if target_type == "single" and not str(custom_payload.get("agent") or "").strip():
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "单次自定义定时任务必须选择目标智能体")
+
+    upcoming = compute_next_runs(cron_expr, tz_name=timezone, count=1)
+    next_run_at = upcoming[0] if upcoming else ""
+    default_timeout = (
+        DEFAULT_SINGLE_TASK_TIMEOUT_SEC if target_type == "single" else DEFAULT_SWARM_TIMEOUT_SEC
+    )
+    resolved_timeout = max(5, min(3600, int(timeout_sec or default_timeout)))
+    return resolved_timeout, next_run_at
+
+
+@app.post("/api/v1/scheduled-tasks/preview-cron")
+async def preview_scheduled_task_cron(
+    body: BridgeCronPreviewBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    runs = compute_next_runs(
+        body.cron_expr, tz_name=body.timezone, count=max(1, min(10, body.count))
+    )
+    return {"next_runs": runs}
+
+
+@app.get("/api/v1/scheduled-tasks")
+async def list_scheduled_tasks(
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {"items": storage.list_scheduled_tasks()}
+
+
+@app.post("/api/v1/scheduled-tasks")
+async def create_scheduled_task(
+    body: BridgeScheduledTaskBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    resolved_timeout, next_run_at = _validate_schedule_fields(
+        name=body.name,
+        target_type=body.target_type,
+        source_mode=body.source_mode,
+        template_id=body.template_id,
+        custom_payload=body.custom_payload,
+        cron_expr=body.cron_expr,
+        timezone=body.timezone,
+        overlap_policy=body.overlap_policy,
+        timeout_sec=body.timeout_sec,
+    )
+    sched_id = f"sch-{uuid.uuid4().hex[:8]}"
+    created = storage.create_scheduled_task(
+        {
+            "id": sched_id,
+            "name": body.name.strip()[:80],
+            "description": body.description.strip()[:300],
+            "enabled": body.enabled,
+            "target_type": body.target_type,
+            "source_mode": body.source_mode,
+            "template_id": (body.template_id or "").strip().lower() or None,
+            "variables": body.variables or {},
+            "custom_payload": body.custom_payload or {},
+            "cron_expr": body.cron_expr.strip(),
+            "timezone": body.timezone.strip() or "Asia/Shanghai",
+            "overlap_policy": body.overlap_policy,
+            "timeout_sec": resolved_timeout,
+            "next_run_at": next_run_at if body.enabled else None,
+            "creator_id": caller.user_id,
+        }
+    )
+    return JSONResponse(status_code=201, content={"schedule": created})
+
+
+@app.get("/api/v1/scheduled-tasks/{schedule_id}")
+async def get_scheduled_task(
+    schedule_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    sched = storage.get_scheduled_task(schedule_id)
+    if not sched:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+    return {"schedule": sched, "runs": storage.list_schedule_runs(schedule_id)}
+
+
+@app.patch("/api/v1/scheduled-tasks/{schedule_id}")
+async def update_scheduled_task(
+    schedule_id: str,
+    body: BridgeScheduledTaskPatchBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    existing = storage.get_scheduled_task(schedule_id)
+    if not existing:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+
+    patch = body.model_dump(exclude_unset=True)
+    merged = {**existing, **patch}
+    resolved_timeout, next_run_at = _validate_schedule_fields(
+        name=str(merged.get("name") or ""),
+        target_type=str(merged.get("target_type") or "single"),
+        source_mode=str(merged.get("source_mode") or "template"),
+        template_id=merged.get("template_id"),
+        custom_payload=merged.get("custom_payload") or {},
+        cron_expr=str(merged.get("cron_expr") or ""),
+        timezone=str(merged.get("timezone") or "Asia/Shanghai"),
+        overlap_policy=str(merged.get("overlap_policy") or "skip"),
+        timeout_sec=merged.get("timeout_sec"),
+    )
+    patch["timeout_sec"] = resolved_timeout
+    if merged.get("enabled", True):
+        patch["next_run_at"] = next_run_at
+    else:
+        patch["next_run_at"] = None
+
+    updated = storage.update_scheduled_task(schedule_id, patch)
+    return {"schedule": updated}
+
+
+@app.delete("/api/v1/scheduled-tasks/{schedule_id}")
+async def delete_scheduled_task(
+    schedule_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    if not storage.delete_scheduled_task(schedule_id):
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/v1/scheduled-tasks/{schedule_id}/trigger")
+async def trigger_scheduled_task_now(
+    schedule_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    run_rec = await scheduler_service.trigger_schedule(schedule_id, trigger_mode="manual")
+    sched = storage.get_scheduled_task(schedule_id)
+    return {"run": run_rec, "schedule": sched}
+
+
+@app.get("/api/v1/scheduled-tasks/{schedule_id}/runs")
+async def list_scheduled_task_runs(
+    schedule_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    if not storage.get_scheduled_task(schedule_id):
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+    return {"items": storage.list_schedule_runs(schedule_id, limit=limit)}

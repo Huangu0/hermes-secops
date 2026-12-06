@@ -39,6 +39,7 @@ async def proxy_rest(
     path: str,
     user: CurrentUser,
     override_json: Optional[Dict] = None,
+    timeout_sec: float = 120.0,
 ) -> Response:
     """
     Transparent REST proxy to Runtime container agent-bridge (v1.2 §3.1).
@@ -57,7 +58,7 @@ async def proxy_rest(
 
     method = request.method.upper()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=10.0)) as client:
             if override_json is not None:
                 headers["Content-Type"] = "application/json"
                 upstream = await client.request(
@@ -98,6 +99,94 @@ async def proxy_rest(
         content=upstream.content,
         status_code=upstream.status_code,
         headers=resp_headers,
+    )
+
+
+async def proxy_sse(
+    request: Request,
+    path: str,
+    user: CurrentUser,
+    override_json: Optional[Dict] = None,
+    timeout_sec: float = 630.0,
+) -> Response:
+    """
+    Transparent Server-Sent Events (SSE) streaming proxy to agent-bridge.
+    Propagates error status codes cleanly before streaming starts and forwards
+    SSE chunks incrementally without buffering.
+    """
+    url = f"{settings.bridge_base_url}{path}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+
+    headers = build_bridge_headers(user)
+    method = request.method.upper()
+    body_bytes: Optional[bytes] = None
+    if override_json is not None:
+        headers["Content-Type"] = "application/json"
+    elif method not in ("GET", "HEAD", "DELETE"):
+        content_type = request.headers.get("content-type", "")
+        if content_type:
+            headers["Content-Type"] = content_type
+        body_bytes = await request.body()
+
+    client = httpx.AsyncClient(timeout=httpx.Timeout(timeout_sec, connect=10.0, read=timeout_sec))
+    try:
+        req = client.build_request(
+            method,
+            url,
+            headers=headers,
+            json=override_json if override_json is not None else None,
+            content=body_bytes if override_json is None else None,
+        )
+        upstream = await client.send(req, stream=True)
+    except httpx.ConnectError as exc:
+        await client.aclose()
+        raise_api_error(
+            502,
+            ErrorCode.BRIDGE_UNREACHABLE,
+            "无法连接 Runtime 容器内的 agent-bridge 服务",
+            {"bridge_base_url": settings.bridge_base_url, "error": str(exc)},
+        )
+    except httpx.TimeoutException as exc:
+        await client.aclose()
+        raise_api_error(
+            504,
+            ErrorCode.EXECUTION_TIMEOUT,
+            "请求 agent-bridge SSE 流超时",
+            {"error": str(exc)},
+        )
+
+    if upstream.status_code >= 400:
+        content = await upstream.aread()
+        resp_headers: Dict[str, str] = {}
+        if "content-type" in upstream.headers:
+            resp_headers["content-type"] = upstream.headers["content-type"]
+        status_code = upstream.status_code
+        await upstream.aclose()
+        await client.aclose()
+        return Response(content=content, status_code=status_code, headers=resp_headers)
+
+    passthrough_headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }
+    if "x-run-id" in upstream.headers:
+        passthrough_headers["X-Run-Id"] = upstream.headers["x-run-id"]
+
+    async def _gen() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in upstream.aiter_bytes():
+                if chunk:
+                    yield chunk
+        finally:
+            await upstream.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        _gen(),
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "text/event-stream"),
+        headers=passthrough_headers,
     )
 
 

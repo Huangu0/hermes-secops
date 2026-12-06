@@ -1,12 +1,13 @@
 export type ViewId =
   | 'chat'
-  | 'swarms'
+  | 'tasks'
   | 'agents'
   | 'skills'
   | 'tools'
   | 'knowledge'
-  | 'tasks'
   | 'models';
+
+export type TaskSubTab = 'single' | 'swarm' | 'schedule';
 
 export type CoreErrorCode =
   | 'AGENT_UNAVAILABLE'
@@ -749,6 +750,7 @@ export interface SwarmTemplateItem {
   default_verifier: string;
   default_synthesizer: string;
   default_timeout_sec: number;
+  variables?: TemplateVariableDef[];
   updated_at?: string;
 }
 
@@ -766,6 +768,7 @@ export interface SwarmTemplatePayload {
   default_verifier: string;
   default_synthesizer: string;
   default_timeout_sec: number;
+  variables?: TemplateVariableDef[];
 }
 
 export interface SwarmPrefillPayload {
@@ -784,7 +787,7 @@ export interface SwarmPrefillPayload {
 
 export interface SwarmCreatePayload {
   title?: string;
-  goal: string;
+  goal?: string;
   background?: string;
   mission_type?: string;
   source_type?: string;
@@ -792,13 +795,26 @@ export interface SwarmCreatePayload {
   source_url?: string | null;
   related_objects?: string[];
   scope?: SwarmScopeConfig;
-  criteria: Array<{ id: string; title: string }>;
-  workers: Array<{ profile: string; title: string }>;
-  verifier: string;
-  synthesizer: string;
+  criteria?: Array<{ id: string; title: string }>;
+  workers?: Array<{ profile: string; title: string }>;
+  verifier?: string;
+  synthesizer?: string;
   parent_swarm_ids?: string[];
   timeout_sec?: number;
   idempotency_key?: string;
+  template_id?: string | null;
+  variables?: Record<string, string>;
+}
+
+export interface SwarmExecuteResponse {
+  swarm_id: string;
+  status: SwarmStatus;
+  verdict?: string | null;
+  summary?: string | null;
+  criteria_results: SwarmCriterionItem[];
+  unresolved_items: string[];
+  evidence_refs: string[];
+  swarm: SwarmDetail;
 }
 
 export interface SwarmNodeLogPayload {
@@ -820,4 +836,135 @@ export interface PendingSwarmLaunch {
   goal?: string;
   background?: string;
 }
+
+// ==================== Unified Task Center (v3.0) ====================
+
+export interface TemplateVariableDef {
+  key: string;
+  label: string;
+  required: boolean;
+  default_value?: string;
+  placeholder?: string;
+}
+
+export interface SingleTaskCriterionResult {
+  id: string;
+  title: string;
+  status: 'satisfied' | 'unsatisfied' | 'insufficient_evidence' | 'pending' | string;
+  note?: string;
+}
+
+export interface SingleTaskTemplateItem {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  is_builtin: boolean;
+  default_agent: string;
+  default_title: string;
+  default_goal: string;
+  default_boundaries: string;
+  default_criteria: Array<{ id: string; title: string }>;
+  default_output_schema: Record<string, unknown>;
+  default_timeout_sec: number;
+  variables: TemplateVariableDef[];
+  updated_at?: string;
+}
+
+export interface SingleTaskTemplatePayload {
+  id?: string;
+  name: string;
+  category: string;
+  description: string;
+  default_agent: string;
+  default_title: string;
+  default_goal: string;
+  default_boundaries: string;
+  default_criteria: Array<{ id: string; title: string }>;
+  default_output_schema?: Record<string, unknown>;
+  default_timeout_sec: number;
+  variables?: TemplateVariableDef[];
+}
+
+export interface SingleTaskRunItem extends TaskRunItem {
+  run_id?: string;
+  title?: string;
+  goal?: string;
+  boundaries?: string;
+  acceptance_criteria?: Array<{ id: string; title: string }>;
+  criteria_results?: SingleTaskCriterionResult[];
+  template_id?: string | null;
+  variables?: Record<string, string>;
+  trigger_source?: 'manual' | 'api' | 'schedule' | string;
+  schedule_id?: string | null;
+  duration_ms?: number | null;
+  runtime_protocol?: string;
+}
+
+export interface SingleTaskSubmitPayload {
+  agent?: string;
+  title?: string;
+  goal?: string;
+  boundaries?: string;
+  acceptance_criteria?: Array<{ id: string; title: string }>;
+  template_id?: string | null;
+  variables?: Record<string, string>;
+  output_schema?: Record<string, unknown>;
+  idempotency_key?: string;
+  timeout_sec?: number;
+}
+
+export interface ScheduledTaskItem {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  target_type: 'single' | 'swarm';
+  source_mode: 'template' | 'custom';
+  template_id: string | null;
+  variables: Record<string, string>;
+  custom_payload: Record<string, unknown>;
+  cron_expr: string;
+  timezone: string;
+  overlap_policy: 'skip' | 'allow';
+  timeout_sec: number;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_run_status: string | null;
+  last_target_id: string | null;
+  running_run_id: string | null;
+  creator_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduledTaskPayload {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  target_type: 'single' | 'swarm';
+  source_mode: 'template' | 'custom';
+  template_id?: string | null;
+  variables?: Record<string, string>;
+  custom_payload?: Record<string, unknown>;
+  cron_expr: string;
+  timezone?: string;
+  overlap_policy?: 'skip' | 'allow';
+  timeout_sec?: number;
+}
+
+export type ScheduledTaskPatchPayload = Partial<ScheduledTaskPayload>;
+
+export interface ScheduleRunItem {
+  id: string;
+  schedule_id: string;
+  trigger_mode: 'cron' | 'manual' | string;
+  target_type: 'single' | 'swarm' | string;
+  target_id: string | null;
+  status: 'dispatched' | 'completed' | 'failed' | 'skipped_overlap' | string;
+  error_message: string;
+  triggered_at: string;
+  finished_at: string | null;
+}
+
 

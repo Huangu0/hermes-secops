@@ -122,11 +122,14 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/mock_bridge.py",
             "bridge/main.py",
             "bridge/swarm_service.py",
+            "bridge/task_templates.py",
             "bridge/storage.py",
             "bridge/config.py",
             "bridge/fake_openai_server.py",
             "src/api/endpoints.ts",
             "src/components/swarms/",
+            "src/components/tasks/TaskCenterView.vue",
+            "src/components/tasks/TaskApiGuideModal.vue",
         ],
         ["L0", "L1", "L3", "L4"],
     ),
@@ -136,9 +139,13 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "backend/main.py",
             "backend/mock_bridge.py",
             "bridge/main.py",
+            "bridge/acp_client.py",
+            "bridge/acp_runner.py",
+            "bridge/task_templates.py",
+            "bridge/scheduler_service.py",
             "bridge/fake_openai_server.py",
             "bridge/fake_acp_server.py",
-            "src/components/TaskDebugView.vue",
+            "src/components/tasks/",
         ],
         ["L0", "L1", "L4"],
     ),
@@ -583,6 +590,9 @@ def cmd_cleanup() -> int:
         "native_bindings": 0,
         "conversations": 0,
         "tasks": 0,
+        "single_task_templates": 0,
+        "scheduled_tasks": 0,
+        "schedule_runs": 0,
         "swarms": 0,
         "swarm_templates": 0,
         "shared_skills": 0,
@@ -639,9 +649,41 @@ def cmd_cleanup() -> int:
                 cur.execute(f"DELETE FROM conversations WHERE id IN ({placeholders})", conv_ids)
                 removed["conversations"] = len(conv_ids)
 
-            # Clean vrf- tasks
-            cur.execute("DELETE FROM tasks WHERE idempotency_key LIKE 'vrf-%'")
+            # Clean vrf- tasks (PK column in tasks is `task_id`)
+            task_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(tasks)").fetchall()}
+            task_conds = ["idempotency_key LIKE 'vrf-%'"]
+            if "title" in task_cols:
+                task_conds.append("title LIKE 'vrf-%'")
+            if "task_id" in task_cols:
+                task_conds.append("task_id LIKE 'vrf-%'")
+            cur.execute(f"DELETE FROM tasks WHERE {' OR '.join(task_conds)}")
             removed["tasks"] = cur.rowcount
+
+            # Clean vrf- scheduled_tasks & schedule_runs if tables exist
+            has_sched_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduled_tasks'"
+            ).fetchone()
+            if has_sched_tbl:
+                cur.execute(
+                    "SELECT id FROM scheduled_tasks WHERE id LIKE 'vrf-%' OR name LIKE 'vrf-%'"
+                )
+                sched_ids = [r[0] for r in cur.fetchall()]
+                if sched_ids:
+                    placeholders = ",".join("?" for _ in sched_ids)
+                    has_sruns_tbl = cur.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schedule_runs'"
+                    ).fetchone()
+                    if has_sruns_tbl:
+                        cur.execute(
+                            f"DELETE FROM schedule_runs WHERE schedule_id IN ({placeholders})",
+                            sched_ids,
+                        )
+                        removed["schedule_runs"] += cur.rowcount
+                    cur.execute(
+                        f"DELETE FROM scheduled_tasks WHERE id IN ({placeholders})",
+                        sched_ids,
+                    )
+                    removed["scheduled_tasks"] += cur.rowcount
 
             # Clean vrf- swarm_index rows & any matching board directories (table may not exist on older DBs)
             has_swarm_tbl = cur.execute(
@@ -661,27 +703,31 @@ def cmd_cleanup() -> int:
                     cur.execute(f"DELETE FROM swarm_index WHERE id IN ({placeholders})", swarm_ids)
                     removed["swarms"] = max(removed["swarms"], len(swarm_ids))
 
-            # Scrub any vrf- custom swarm templates from kv_state swarm_templates JSON
-            tpl_row = cur.execute("SELECT value FROM kv_state WHERE key = 'swarm_templates'").fetchone()
-            if tpl_row:
-                try:
-                    tpls = json.loads(tpl_row[0])
-                    if isinstance(tpls, list):
-                        kept_tpls = [
-                            t
-                            for t in tpls
-                            if isinstance(t, dict)
-                            and not str(t.get("id", "")).startswith("vrf-")
-                            and not str(t.get("name", "")).startswith("vrf-")
-                        ]
-                        if len(kept_tpls) != len(tpls):
-                            removed["swarm_templates"] += len(tpls) - len(kept_tpls)
-                            cur.execute(
-                                "UPDATE kv_state SET value = ? WHERE key = 'swarm_templates'",
-                                (json.dumps(kept_tpls, ensure_ascii=False),),
-                            )
-                except Exception:
-                    pass
+            # Scrub any vrf- custom swarm_templates & single_task_templates from kv_state JSON
+            for kv_key, stat_key in (
+                ("swarm_templates", "swarm_templates"),
+                ("single_task_templates", "single_task_templates"),
+            ):
+                tpl_row = cur.execute("SELECT value FROM kv_state WHERE key = ?", (kv_key,)).fetchone()
+                if tpl_row:
+                    try:
+                        tpls = json.loads(tpl_row[0])
+                        if isinstance(tpls, list):
+                            kept_tpls = [
+                                t
+                                for t in tpls
+                                if isinstance(t, dict)
+                                and not str(t.get("id", "")).startswith("vrf-")
+                                and not str(t.get("name", "")).startswith("vrf-")
+                            ]
+                            if len(kept_tpls) != len(tpls):
+                                removed[stat_key] += len(tpls) - len(kept_tpls)
+                                cur.execute(
+                                    "UPDATE kv_state SET value = ? WHERE key = ?",
+                                    (json.dumps(kept_tpls, ensure_ascii=False), kv_key),
+                                )
+                    except Exception:
+                        pass
 
             # Scrub any vrf- native_profile_bindings entries from kv_state
             bind_row = cur.execute("SELECT value FROM kv_state WHERE key = 'native_profile_bindings'").fetchone()

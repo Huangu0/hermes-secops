@@ -6,32 +6,31 @@ import {
   BookOpen,
   Bot,
   CheckCircle2,
+  ClipboardList,
   CloudUpload,
   Info,
   Layers,
   MessageSquare,
   Moon,
-  Network,
   Shield,
   Sliders,
   Sun,
-  Terminal,
   Wrench,
 } from 'lucide-vue-next';
 import { platformApi } from './api/endpoints';
 import type {
   PendingSwarmLaunch,
   PlatformMePayload,
+  TaskSubTab,
   ToastItem,
   ViewId,
 } from './types';
 import ChatWorkspace from './components/ChatWorkspace.vue';
-import SwarmCenterView from './components/swarms/SwarmCenterView.vue';
+import TaskCenterView from './components/tasks/TaskCenterView.vue';
 import AgentsView from './components/AgentsView.vue';
 import SkillsLibrary from './components/SkillsLibrary.vue';
 import ToolsMcpView from './components/ToolsMcpView.vue';
 import KnowledgeMemory from './components/KnowledgeMemory.vue';
-import TaskDebugView from './components/TaskDebugView.vue';
 import ModelsConfig from './components/ModelsConfig.vue';
 import PlanExportModal from './components/PlanExportModal.vue';
 import FloatingAssistant from './components/FloatingAssistant.vue';
@@ -49,6 +48,7 @@ const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
 const pendingChatProfile = ref<string | null>(null);
 const pendingSwarmLaunch = ref<PendingSwarmLaunch | null>(null);
+const taskInitialTab = ref<TaskSubTab>('single');
 
 const chatStore = useChatSessionStore();
 
@@ -87,13 +87,21 @@ onMounted(() => {
   loadMe();
   const params = new URLSearchParams(window.location.search);
   const viewParam = params.get('view');
-  if (viewParam === 'swarms') {
-    activeView.value = 'swarms';
+  if (viewParam === 'swarms' || viewParam === 'tasks') {
+    activeView.value = 'tasks';
+    const tabParam = params.get('tab');
+    if (tabParam === 'single' || tabParam === 'swarm' || tabParam === 'schedule') {
+      taskInitialTab.value = tabParam;
+    } else if (viewParam === 'swarms') {
+      taskInitialTab.value = 'swarm';
+    }
     const swarmId = params.get('swarm_id');
     const actionParam = params.get('action');
     if (swarmId) {
+      taskInitialTab.value = 'swarm';
       pendingSwarmLaunch.value = { action: 'detail', swarmId };
     } else if (actionParam === 'create') {
+      taskInitialTab.value = 'swarm';
       pendingSwarmLaunch.value = {
         action: 'create',
         templateId: params.get('template_id') || undefined,
@@ -109,33 +117,20 @@ onMounted(() => {
 
 const navItems = [
   { id: 'chat' as ViewId, label: '对话', icon: MessageSquare },
-  { id: 'swarms' as ViewId, label: '协作任务', icon: Network },
+  { id: 'tasks' as ViewId, label: '任务', icon: ClipboardList },
   { id: 'agents' as ViewId, label: '智能体', icon: Bot },
   { id: 'skills' as ViewId, label: '技能库', icon: Layers },
   { id: 'tools' as ViewId, label: '工具库', icon: Wrench },
   { id: 'knowledge' as ViewId, label: '知识库', icon: BookOpen },
-  { id: 'tasks' as ViewId, label: '任务调试', icon: Terminal },
   { id: 'models' as ViewId, label: '模型运维', icon: Sliders },
 ];
 
-const canManageSwarms = computed(() => true);
-
-const visibleNavItems = computed(() => {
-  const role = me.value?.user.role;
-  if (role === 'readonly') {
-    return navItems.filter(
-      (item) =>
-        item.id === 'chat' ||
-        item.id === 'swarms' ||
-        item.id === 'knowledge'
-    );
-  }
-  return navItems;
-});
+const visibleNavItems = computed(() => navItems);
 
 function handlePromoteSwarm(launch: PendingSwarmLaunch) {
+  taskInitialTab.value = 'swarm';
   pendingSwarmLaunch.value = { ...launch, action: 'create' };
-  activeView.value = 'swarms';
+  activeView.value = 'tasks';
 }
 
 function handleStartChat(profileName: string) {
@@ -150,10 +145,6 @@ function handleJumpMemory(profileName: string) {
 }
 
 function handleOpenAudit() {
-  if (me.value?.user.role === 'readonly') {
-    showToast('当前只读角色无权访问运维审计视图', 'warn');
-    return;
-  }
   modelsTab.value = 'audit';
   activeView.value = 'models';
 }
@@ -189,7 +180,7 @@ function handleOpenAudit() {
             v-if="me"
             class="hidden lg:inline text-[12px] text-slate-500 dark:text-slate-400"
           >
-            {{ me.user.username }} · {{ me.user.role }}
+            {{ me.user.username }}
           </span>
           <button
             type="button"
@@ -246,11 +237,11 @@ function handleOpenAudit() {
             @open-audit="handleOpenAudit"
             @promote-swarm="handlePromoteSwarm"
           />
-          <SwarmCenterView
-            v-else-if="activeView === 'swarms'"
-            :can-manage="canManageSwarms"
-            :pending-launch="pendingSwarmLaunch"
-            @consumed-launch="pendingSwarmLaunch = null"
+          <TaskCenterView
+            v-else-if="activeView === 'tasks'"
+            :initial-tab="taskInitialTab"
+            :pending-swarm-launch="pendingSwarmLaunch"
+            @consumed-swarm-launch="pendingSwarmLaunch = null"
             @toast="showToast"
           />
           <AgentsView
@@ -265,17 +256,13 @@ function handleOpenAudit() {
           />
           <ToolsMcpView
             v-else-if="activeView === 'tools'"
-            :user-role="me?.user.role"
+            user-role="platform_admin"
             @toast="showToast"
           />
           <KnowledgeMemory
             v-else-if="activeView === 'knowledge'"
             :initial-tab="knowledgeTab"
             :initial-profile="knowledgeProfile"
-            @toast="showToast"
-          />
-          <TaskDebugView
-            v-else-if="activeView === 'tasks'"
             @toast="showToast"
           />
           <ModelsConfig

@@ -16,6 +16,7 @@ import type {
   ProfileItem,
   SwarmTemplateItem,
   SwarmTemplatePayload,
+  TemplateVariableDef,
 } from '../../types';
 
 const props = defineProps<{
@@ -62,7 +63,8 @@ const formWorkers = ref<Array<{ profile: string; title: string }>>([
 ]);
 const formVerifier = ref('biz-consult');
 const formSynthesizer = ref('incident-triage');
-const formTimeoutSec = ref(900);
+const formTimeoutSec = ref(1800);
+const formVariables = ref<TemplateVariableDef[]>([]);
 
 const enabledProfiles = computed(() =>
   props.profiles.filter((p) => p.enabled)
@@ -133,7 +135,14 @@ function populateFormFromTemplate(tpl: SwarmTemplateItem) {
       : [{ profile: 'incident-triage', title: '并行核查子任务 1' }];
   formVerifier.value = tpl.default_verifier || 'biz-consult';
   formSynthesizer.value = tpl.default_synthesizer || 'incident-triage';
-  formTimeoutSec.value = tpl.default_timeout_sec || 900;
+  formTimeoutSec.value = tpl.default_timeout_sec || 1800;
+  formVariables.value = (tpl.variables || []).map((v) => ({
+    key: v.key,
+    label: v.label,
+    required: Boolean(v.required),
+    default_value: v.default_value || '',
+    placeholder: v.placeholder || '',
+  }));
 }
 
 function selectTemplate(tpl: SwarmTemplateItem) {
@@ -174,7 +183,8 @@ function startNewTemplate(baseTpl?: SwarmTemplateItem | null) {
     ];
     formVerifier.value = 'biz-consult';
     formSynthesizer.value = 'incident-triage';
-    formTimeoutSec.value = 900;
+    formTimeoutSec.value = 1800;
+    formVariables.value = [];
   }
 }
 
@@ -231,6 +241,22 @@ function addWorker() {
 function removeWorker(idx: number) {
   if (isReadOnlyBuiltin.value || formWorkers.value.length <= 1) return;
   formWorkers.value.splice(idx, 1);
+}
+
+function addTemplateVar() {
+  if (isReadOnlyBuiltin.value) return;
+  formVariables.value.push({
+    key: `var_${formVariables.value.length + 1}`,
+    label: `变量 ${formVariables.value.length + 1}`,
+    required: true,
+    default_value: '',
+    placeholder: '',
+  });
+}
+
+function removeTemplateVar(idx: number) {
+  if (isReadOnlyBuiltin.value) return;
+  formVariables.value.splice(idx, 1);
 }
 
 async function refreshTemplatesAndEmit(nextSelectId?: string) {
@@ -310,8 +336,17 @@ async function handleSave() {
     default_synthesizer: formSynthesizer.value,
     default_timeout_sec: Math.max(
       60,
-      Math.min(3600, Number(formTimeoutSec.value) || 900)
+      Math.min(3600, Number(formTimeoutSec.value) || 1800)
     ),
+    variables: formVariables.value
+      .map((v) => ({
+        key: v.key.trim(),
+        label: (v.label || v.key).trim(),
+        required: Boolean(v.required),
+        default_value: (v.default_value || '').trim(),
+        placeholder: (v.placeholder || '').trim(),
+      }))
+      .filter((v) => /^[a-zA-Z_][a-zA-Z0-9_]{0,47}$/.test(v.key)),
   };
 
   saving.value = true;
@@ -890,6 +925,68 @@ function handleUseCurrentTemplate() {
                       step="60"
                       class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] disabled:bg-slate-50 dark:disabled:bg-[#151821] text-[12.5px] tabular-nums"
                     />
+                  </div>
+                </div>
+              </section>
+
+              <!-- 6. Template Variables -->
+              <section class="space-y-2 pt-1 border-t border-slate-200 dark:border-[#2a2f3c]">
+                <div class="flex items-center justify-between">
+                  <span class="text-[12px] font-medium text-slate-700 dark:text-slate-300">
+                    预设占位变量 (<code v-pre class="font-mono">{{var}}</code>，供同步 API 与定时调度传参)
+                  </span>
+                  <button
+                    v-if="!isReadOnlyBuiltin"
+                    type="button"
+                    class="inline-flex items-center gap-1 text-[12px] text-[#1476ff] hover:underline"
+                    @click="addTemplateVar"
+                  >
+                    <Plus class="w-3.5 h-3.5" />
+                    新增变量
+                  </button>
+                </div>
+                <div v-if="formVariables.length === 0" class="text-[12px] text-slate-400">
+                  暂无预设变量（可在目标或背景描述中使用 <code v-pre class="font-mono">{{var_name}}</code> 并在此声明）。
+                </div>
+                <div v-else class="space-y-1.5">
+                  <div
+                    v-for="(v, idx) in formVariables"
+                    :key="idx"
+                    class="grid grid-cols-12 gap-2 items-center"
+                  >
+                    <input
+                      v-model="v.key"
+                      type="text"
+                      :disabled="isReadOnlyBuiltin"
+                      placeholder="key"
+                      class="col-span-3 h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] disabled:bg-slate-50 dark:disabled:bg-[#151821] text-[12px] font-mono"
+                    />
+                    <input
+                      v-model="v.label"
+                      type="text"
+                      :disabled="isReadOnlyBuiltin"
+                      placeholder="变量标签"
+                      class="col-span-3 h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] disabled:bg-slate-50 dark:disabled:bg-[#151821] text-[12px]"
+                    />
+                    <input
+                      v-model="v.default_value"
+                      type="text"
+                      :disabled="isReadOnlyBuiltin"
+                      placeholder="默认值（选填）"
+                      class="col-span-3 h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-white dark:bg-[#12151c] disabled:bg-slate-50 dark:disabled:bg-[#151821] text-[12px]"
+                    />
+                    <label class="col-span-2 inline-flex items-center gap-1 text-[11.5px] text-slate-600 dark:text-slate-300">
+                      <input v-model="v.required" type="checkbox" :disabled="isReadOnlyBuiltin" />
+                      <span>必填</span>
+                    </label>
+                    <button
+                      v-if="!isReadOnlyBuiltin"
+                      type="button"
+                      class="col-span-1 h-8 flex items-center justify-center text-slate-400 hover:text-rose-500"
+                      @click="removeTemplateVar(idx)"
+                    >
+                      <Trash2 class="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
               </section>

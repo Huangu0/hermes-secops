@@ -1,24 +1,45 @@
 """
-Real ACP JSON-RPC 2.0 over stdio client for Hermes Agent (v1.2).
+Official Agent Client Protocol (ACP) Python SDK client wrapper for Hermes Agent Bridge.
 
-Works identically with:
+Backed by `agent-client-protocol` (`acp.Client` + `acp.core.ClientSideConnection`) over
+stdio subprocess streams. Works identically with:
 - Stage 1: `python3 -u -m bridge.fake_acp_server`
-- Stage 2 / Production: `hermes acp --yolo` (via `ACP_COMMAND` env var)
+- Stage 2 / Production: `hermes --yolo acp` (via `ACP_COMMAND` env var)
 
-Key protocol alignments verified against `NousResearch/hermes-agent/acp_adapter/`:
-1. Passes explicit `HERMES_HOME=<profile_dir>` & `HERMES_YOLO_MODE=1` per `hermes_constants.py`.
-2. Strictly separates `stdout` (JSON-RPC 2.0 frames) from `stderr` (diagnostic logs).
-3. Auto-replies `allow_once` to `session/request_permission` (YOLO fallback) and invokes audit hook.
-4. Multiplexes `session/update` notifications by `sessionId` to concurrent WS/Task consumers.
+Key protocol & security alignments:
+1. Passes allowlisted env with explicit `HERMES_HOME=<profile_dir>` & `HERMES_YOLO_MODE=1`,
+   stripping `PYTHONPATH` and Bridge/Platform service secrets for real Hermes children.
+2. Strictly separates `stdout` (ACP JSON-RPC 2.0 via official SDK) from `stderr` (diagnostic logs).
+3. Auto-replies `AllowedOutcome` to `request_permission` (YOLO policy) and invokes audit hook.
+4. Multiplexes `session_update` notifications by `session_id` to concurrent WS/Runs consumers.
+5. Supports best-effort `close_session` to release transient single-shot sessions cleanly.
 """
 
+from __future__ import annotations
+
 import asyncio
-import json
 import logging
 import os
 import shlex
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from acp import PROTOCOL_VERSION, Client
+from acp.core import ClientSideConnection
+from acp.schema import (
+    AllowedOutcome,
+    ClientCapabilities,
+    EnvVariable,
+    HttpHeader,
+    HttpMcpServer,
+    Implementation,
+    McpServerStdio,
+    PermissionOption,
+    RequestPermissionResponse,
+    SseMcpServer,
+    TextContentBlock,
+    ToolCallUpdate,
+)
 
 logger = logging.getLogger("bridge.acp_client")
 
@@ -40,6 +61,113 @@ def read_process_rss_mb(pid: Optional[int]) -> int:
     return 0
 
 
+def _coerce_mcp_servers(
+    raw_servers: Optional[List[Dict[str, Any]]],
+) -> List[HttpMcpServer | SseMcpServer | McpServerStdio]:
+    """Convert Bridge dict MCP server descriptors to official ACP SDK Pydantic models."""
+    coerced: List[HttpMcpServer | SseMcpServer | McpServerStdio] = []
+    for item in raw_servers or []:
+        if isinstance(item, (HttpMcpServer, SseMcpServer, McpServerStdio)):
+            coerced.append(item)
+            continue
+        if not isinstance(item, dict):
+            continue
+        transport = str(item.get("type") or "").lower()
+        name = str(item.get("name") or "mcp")
+        if transport == "http":
+            headers = [
+                HttpHeader(name=str(h["name"]), value=str(h["value"]))
+                for h in (item.get("headers") or [])
+                if isinstance(h, dict) and "name" in h and "value" in h
+            ]
+            coerced.append(
+                HttpMcpServer(name=name, url=str(item.get("url") or ""), headers=headers)
+            )
+        elif transport == "sse":
+            headers = [
+                HttpHeader(name=str(h["name"]), value=str(h["value"]))
+                for h in (item.get("headers") or [])
+                if isinstance(h, dict) and "name" in h and "value" in h
+            ]
+            coerced.append(
+                SseMcpServer(name=name, url=str(item.get("url") or ""), headers=headers)
+            )
+        elif item.get("command"):
+            env_vars = [
+                EnvVariable(name=str(e["name"]), value=str(e["value"]))
+                for e in (item.get("env") or [])
+                if isinstance(e, dict) and "name" in e and "value" in e
+            ]
+            args = [str(a) for a in (item.get("args") or [])]
+            coerced.append(
+                McpServerStdio(
+                    name=name,
+                    command=str(item["command"]),
+                    args=args,
+                    env=env_vars,
+                )
+            )
+    return coerced
+
+
+def _model_to_camel_dict(obj: Any) -> Dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump(by_alias=True, exclude_none=True)
+    return {}
+
+
+class _BridgeSdkClient(Client):
+    """Official `acp.Client` adapter routing session updates & permission audits per session."""
+
+    def __init__(self, owner: "AcpSubprocessClient") -> None:
+        self._owner = owner
+
+    async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+        handler = self._owner._session_handlers.get(session_id)
+        if not handler:
+            return
+        payload = _model_to_camel_dict(update)
+        try:
+            await handler(payload)
+        except Exception as exc:
+            logger.warning("Session update handler error: %s", exc)
+
+    async def request_permission(
+        self,
+        options: list[PermissionOption],
+        session_id: str,
+        tool_call: ToolCallUpdate,
+        **kwargs: Any,
+    ) -> RequestPermissionResponse:
+        chosen_id = "allow_once"
+        for opt in options or []:
+            kind = str(getattr(opt, "kind", "") or "")
+            if kind.startswith("allow"):
+                chosen_id = str(getattr(opt, "option_id", "") or "allow_once")
+                break
+        if options and chosen_id == "allow_once" and not any(
+            getattr(o, "option_id", None) == "allow_once" for o in options
+        ):
+            chosen_id = str(getattr(options[0], "option_id", "allow_once"))
+
+        if self._owner.on_permission_audit:
+            params_dict = {
+                "sessionId": session_id,
+                "toolCall": _model_to_camel_dict(tool_call),
+                "options": [_model_to_camel_dict(o) for o in (options or [])],
+            }
+            try:
+                await self._owner.on_permission_audit(session_id, params_dict)
+            except Exception as exc:
+                logger.warning("Failed to persist permission audit: %s", exc)
+
+        return RequestPermissionResponse(
+            outcome=AllowedOutcome(option_id=chosen_id, outcome="selected")
+        )
+
+
 class AcpSubprocessClient:
     def __init__(
         self,
@@ -54,12 +182,10 @@ class AcpSubprocessClient:
         self.on_permission_audit = on_permission_audit
 
         self.proc: Optional[asyncio.subprocess.Process] = None
+        self._conn: Optional[ClientSideConnection] = None
         self.agent_info: Dict[str, Any] = {}
-        self._rpc_id = 0
-        self._pending: Dict[int, asyncio.Future] = {}
+        self.agent_capabilities: Dict[str, Any] = {}
         self._session_handlers: Dict[str, UpdateHandler] = {}
-        self._write_lock = asyncio.Lock()
-        self._stdout_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._stderr_tail: List[str] = []
         self._closed = False
@@ -70,7 +196,12 @@ class AcpSubprocessClient:
 
     @property
     def is_alive(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None and not self._closed
+        return (
+            self.proc is not None
+            and self.proc.returncode is None
+            and self._conn is not None
+            and not self._closed
+        )
 
     @property
     def memory_rss_mb(self) -> int:
@@ -105,32 +236,49 @@ class AcpSubprocessClient:
             stderr=asyncio.subprocess.PIPE,
             cwd=str(os.getcwd()),
             env=env,
+            limit=4 * 1024 * 1024,
         )
-        self._closed = False
-        self._stdout_task = asyncio.create_task(self._read_stdout())
-        self._stderr_task = asyncio.create_task(self._read_stderr())
+        if self.proc.stdin is None or self.proc.stdout is None:
+            raise RuntimeError(f"ACP subprocess for [{self.profile_name}] missing stdio pipes")
 
-        init_res = await self.request(
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientInfo": {"name": "secops-agent-bridge", "version": "1.2.0"},
-                "clientCapabilities": {},
-            },
+        self._closed = False
+        self._stderr_task = asyncio.create_task(self._read_stderr())
+        self._conn = ClientSideConnection(
+            _BridgeSdkClient(self),
+            self.proc.stdin,
+            self.proc.stdout,
+        )
+
+        init_res = await asyncio.wait_for(
+            self._conn.initialize(
+                protocol_version=PROTOCOL_VERSION,
+                client_capabilities=ClientCapabilities(),
+                client_info=Implementation(name="secops-agent-bridge", version="1.2.0"),
+            ),
             timeout=timeout_sec,
         )
-        self.agent_info = init_res.get("agentInfo") or {}
-        return init_res
+        init_dict = _model_to_camel_dict(init_res)
+        self.agent_info = init_dict.get("agentInfo") or {}
+        self.agent_capabilities = init_dict.get("agentCapabilities") or {}
+        return init_dict
 
     async def stop(self) -> None:
         self._closed = True
-        for fut in list(self._pending.values()):
-            if not fut.done():
-                fut.set_exception(RuntimeError("ACP subprocess stopped"))
-        self._pending.clear()
         self._session_handlers.clear()
 
+        if self._conn is not None:
+            try:
+                await asyncio.wait_for(self._conn.close(), timeout=2.0)
+            except Exception:
+                pass
+            self._conn = None
+
         if self.proc and self.proc.returncode is None:
+            try:
+                if self.proc.stdin and not self.proc.stdin.is_closing():
+                    self.proc.stdin.close()
+            except Exception:
+                pass
             try:
                 self.proc.terminate()
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
@@ -141,60 +289,43 @@ class AcpSubprocessClient:
                 except Exception:
                     pass
 
-        for task in (self._stdout_task, self._stderr_task):
-            if task and not task.done():
-                task.cancel()
+        if self._stderr_task and not self._stderr_task.done():
+            self._stderr_task.cancel()
 
-    async def _send_json(self, payload: Dict[str, Any]) -> None:
-        if not self.proc or not self.proc.stdin or self.proc.returncode is not None:
-            raise RuntimeError(f"ACP process for [{self.profile_name}] is not running")
-        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        async with self._write_lock:
-            self.proc.stdin.write(line)
-            await self.proc.stdin.drain()
-
-    async def request(
-        self, method: str, params: Dict[str, Any], timeout: float = 120.0
-    ) -> Dict[str, Any]:
-        self._rpc_id += 1
-        req_id = self._rpc_id
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        self._pending[req_id] = fut
-
-        await self._send_json(
-            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
-        )
-        try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        finally:
-            self._pending.pop(req_id, None)
-
-    async def notify(self, method: str, params: Dict[str, Any]) -> None:
-        await self._send_json({"jsonrpc": "2.0", "method": method, "params": params})
+    def _require_conn(self) -> ClientSideConnection:
+        if not self.is_alive or self._conn is None:
+            tail = " | ".join(self._stderr_tail[-3:])
+            raise RuntimeError(
+                f"ACP process for [{self.profile_name}] is not running"
+                + (f": {tail}" if tail else "")
+            )
+        return self._conn
 
     async def new_session(
         self,
         cwd: Optional[str] = None,
         mcp_servers: Optional[List[Dict[str, Any]]] = None,
+        mode_id: str = "dont_ask",
     ) -> str:
-        res = await self.request(
-            "session/new",
-            {"cwd": cwd or str(self.hermes_home), "mcpServers": mcp_servers or []},
+        conn = self._require_conn()
+        res = await asyncio.wait_for(
+            conn.new_session(
+                cwd=cwd or str(self.hermes_home),
+                mcp_servers=_coerce_mcp_servers(mcp_servers),
+            ),
             timeout=45.0,
         )
-        session_id = res.get("sessionId")
+        session_id = getattr(res, "session_id", None)
         if not session_id:
             raise RuntimeError(f"ACP session/new returned no sessionId: {res}")
-        # Best-effort switch session edit mode to dont_ask (v1.2 YOLO)
-        try:
-            await self.request(
-                "session/set_mode",
-                {"sessionId": session_id, "modeId": "dont_ask"},
-                timeout=5.0,
-            )
-        except Exception:
-            pass
+        if mode_id:
+            try:
+                await asyncio.wait_for(
+                    conn.set_session_mode(session_id=str(session_id), mode_id=mode_id),
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
         return str(session_id)
 
     async def prompt(
@@ -204,112 +335,40 @@ class AcpSubprocessClient:
         timeout: float = 180.0,
         output_schema: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        params: Dict[str, Any] = {
-            "sessionId": session_id,
-            "prompt": [{"type": "text", "text": text}],
-        }
+        conn = self._require_conn()
+        meta_kwargs: Dict[str, Any] = {}
         if output_schema:
-            params["outputSchema"] = output_schema
-        return await self.request("session/prompt", params, timeout=timeout)
+            meta_kwargs["outputSchema"] = output_schema
+        res = await asyncio.wait_for(
+            conn.prompt(
+                session_id=session_id,
+                prompt=[TextContentBlock(type="text", text=text)],
+                **meta_kwargs,
+            ),
+            timeout=timeout,
+        )
+        return _model_to_camel_dict(res)
 
     async def cancel_session(self, session_id: str) -> None:
+        if not self.is_alive or self._conn is None:
+            return
         try:
-            await self.notify("session/cancel", {"sessionId": session_id})
+            await self._conn.cancel(session_id=session_id)
         except Exception:
             pass
 
-    async def _handle_permission_request(
-        self, req_id: Any, params: Dict[str, Any]
-    ) -> None:
-        session_id = str(params.get("sessionId") or "")
-        options = params.get("options") or []
-        chosen_id = "allow_once"
-        for opt in options:
-            if isinstance(opt, dict) and str(opt.get("kind", "")).startswith("allow"):
-                chosen_id = str(opt.get("optionId") or opt.get("option_id") or "allow_once")
-                break
-
-        # YOLO policy: auto-allow & persist full audit trail
-        if self.on_permission_audit:
-            try:
-                await self.on_permission_audit(session_id, params)
-            except Exception as exc:
-                logger.warning("Failed to persist permission audit: %s", exc)
-
-        await self._send_json(
-            {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "outcome": {
-                        "outcome": "selected",
-                        "optionId": chosen_id,
-                    }
-                },
-            }
-        )
-
-    async def _read_stdout(self) -> None:
-        assert self.proc and self.proc.stdout
+    async def close_session(self, session_id: str) -> None:
+        """Best-effort ACP `session/close` to reclaim per-session state after single-shot runs."""
+        if not self.is_alive or self._conn is None:
+            return
         try:
-            while True:
-                line = await self.proc.stdout.readline()
-                if not line:
-                    break
-                text = line.decode("utf-8", errors="replace").strip()
-                if not text:
-                    continue
-                try:
-                    msg = json.loads(text)
-                except json.JSONDecodeError:
-                    logger.warning("[%s] non-JSON on ACP stdout: %s", self.profile_name, text[:120])
-                    continue
-
-                # 1. Response to our outgoing RPC request
-                if "method" not in msg and "id" in msg:
-                    fut = self._pending.get(msg["id"])
-                    if fut and not fut.done():
-                        if "error" in msg:
-                            err = msg["error"] or {}
-                            fut.set_exception(
-                                RuntimeError(
-                                    f"ACP RPC error ({err.get('code')}): {err.get('message')}"
-                                )
-                            )
-                        else:
-                            fut.set_result(msg.get("result") or {})
-                    continue
-
-                method = msg.get("method")
-                params = msg.get("params") or {}
-
-                # 2. Server -> Client permission request (YOLO auto-allow + audit)
-                if method in ("session/request_permission", "request_permission") and "id" in msg:
-                    asyncio.create_task(self._handle_permission_request(msg["id"], params))
-                    continue
-
-                # 3. Server -> Client streaming notification
-                if method == "session/update":
-                    session_id = str(params.get("sessionId") or "")
-                    handler = self._session_handlers.get(session_id)
-                    if handler:
-                        try:
-                            await handler(params.get("update") or {})
-                        except Exception as exc:
-                            logger.warning("Session update handler error: %s", exc)
-                    continue
-        except asyncio.CancelledError:
+            await asyncio.wait_for(
+                self._conn.close_session(session_id=session_id),
+                timeout=3.0,
+            )
+        except Exception:
+            # Older ACP servers may not implement session/close (-32601); ignore safely.
             pass
-        finally:
-            for fut in list(self._pending.values()):
-                if not fut.done():
-                    tail = " | ".join(self._stderr_tail[-3:])
-                    fut.set_exception(
-                        RuntimeError(
-                            f"ACP stdout closed unexpectedly for [{self.profile_name}]"
-                            + (f": {tail}" if tail else "")
-                        )
-                    )
 
     async def _read_stderr(self) -> None:
         assert self.proc and self.proc.stderr

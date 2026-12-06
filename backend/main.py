@@ -5,7 +5,7 @@ import sys
 from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Query, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from backend.config import settings
@@ -19,7 +19,7 @@ from backend.platform_deps import (
     require_platform_admin,
     resolve_deeplink_context,
 )
-from backend.remote_bridge import proxy_rest, proxy_ws_1to1
+from backend.remote_bridge import proxy_rest, proxy_sse, proxy_ws_1to1
 
 app = FastAPI(
     title="Hermes SecOps Platform Backend (v1.2)",
@@ -64,7 +64,7 @@ class CreateProfileBody(BaseModel):
     display_name: str
     description: str = ""
     tier: str = "on_demand"  # resident | on_demand
-    task_concurrency_limit: int = 4
+    task_concurrency_limit: int = 3
     model: str = "qwen3-72b-secops"
     provider_id: str = "prov-internal-gateway"
     reasoning_effort: str = "Medium"
@@ -178,9 +178,19 @@ class SubmitTaskBody(BaseModel):
     timeout_sec: int = 600
 
 
+class CreateRunBody(BaseModel):
+    agent: str
+    input: str
+    output_schema: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    timeout_sec: int = 600
+    wait: bool = False
+    stream: bool = False
+
+
 class CreateSwarmBody(BaseModel):
     title: str = ""
-    goal: str
+    goal: str = ""
     background: str = ""
     mission_type: str = "incident_triage"
     source_type: str = "manual"
@@ -190,12 +200,14 @@ class CreateSwarmBody(BaseModel):
     scope: Dict[str, Any] = {}
     criteria: List[Dict[str, str]] = []
     workers: List[Dict[str, str]] = []
-    verifier: str = "biz-consult"
-    synthesizer: str = "incident-triage"
+    verifier: Optional[str] = None
+    synthesizer: Optional[str] = None
     parent_swarm_ids: List[str] = []
-    timeout_sec: int = 900
+    timeout_sec: Optional[int] = None
     idempotency_key: Optional[str] = None
     board_prefix: str = "msn"
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
 
 
 class SwarmCommentBody(BaseModel):
@@ -221,7 +233,72 @@ class SwarmTemplateBody(BaseModel):
     default_workers: List[Dict[str, str]] = []
     default_verifier: str = "biz-consult"
     default_synthesizer: str = "incident-triage"
-    default_timeout_sec: int = 900
+    default_timeout_sec: int = 1800
+    variables: List[Dict[str, Any]] = []
+
+
+class SingleTaskTemplateBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件研判"
+    description: str = ""
+    default_agent: str = "incident-triage"
+    default_title: str = ""
+    default_goal: str = ""
+    default_boundaries: str = ""
+    default_criteria: List[Dict[str, str]] = []
+    default_output_schema: Dict[str, Any] = {}
+    default_timeout_sec: int = 600
+    variables: List[Dict[str, Any]] = []
+
+
+class SingleTaskSubmitBody(BaseModel):
+    agent: Optional[str] = None
+    title: Optional[str] = None
+    goal: Optional[str] = None
+    boundaries: Optional[str] = None
+    acceptance_criteria: Optional[List[Dict[str, str]]] = None
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    idempotency_key: Optional[str] = None
+    timeout_sec: Optional[int] = None
+
+
+class ScheduledTaskBody(BaseModel):
+    name: str
+    description: str = ""
+    enabled: bool = True
+    target_type: str  # single | swarm
+    source_mode: str = "template"  # template | custom
+    template_id: Optional[str] = None
+    variables: Dict[str, Any] = {}
+    custom_payload: Dict[str, Any] = {}
+    cron_expr: str
+    timezone: str = "Asia/Shanghai"
+    overlap_policy: str = "skip"
+    timeout_sec: Optional[int] = None
+
+
+class ScheduledTaskPatchBody(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    enabled: Optional[bool] = None
+    target_type: Optional[str] = None
+    source_mode: Optional[str] = None
+    template_id: Optional[str] = None
+    variables: Optional[Dict[str, Any]] = None
+    custom_payload: Optional[Dict[str, Any]] = None
+    cron_expr: Optional[str] = None
+    timezone: Optional[str] = None
+    overlap_policy: Optional[str] = None
+    timeout_sec: Optional[int] = None
+
+
+class CronPreviewBody(BaseModel):
+    cron_expr: str
+    timezone: str = "Asia/Shanghai"
+    count: int = 3
 
 
 # ==================== Health & Platform Meta ====================
@@ -946,7 +1023,120 @@ async def apply_provider(
     )
 
 
-# ==================== 7. Single-Shot Tasks (Debug / Future W5) ====================
+# ==================== 7. Single-Shot Runs & Tasks (Official ACP SDK) ====================
+
+
+def _mock_task_to_run(task: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "run_id": task["task_id"],
+        "runtime_protocol": "acp-sdk",
+        **task,
+    }
+
+
+@app.get("/api/v1/runs")
+async def list_runs(
+    request: Request,
+    agent: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/runs", user)
+    items = [_mock_task_to_run(x) for x in mock_bridge.tasks.values()]
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    if agent:
+        items = [x for x in items if x["agent"] == agent]
+    if status:
+        items = [x for x in items if x["status"] == status]
+    return {"items": items[:limit]}
+
+
+@app.post("/api/v1/runs")
+async def create_run(
+    request: Request,
+    body: CreateRunBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_platform_admin(user)
+    clamped_timeout = min(1800, max(5, int(body.timeout_sec)))
+    if settings.bridge_mode == "remote":
+        if body.stream:
+            return await proxy_sse(
+                request,
+                "/api/v1/runs",
+                user,
+                override_json=body.model_dump(),
+                timeout_sec=float(clamped_timeout + 30),
+            )
+        return await proxy_rest(
+            request,
+            "/api/v1/runs",
+            user,
+            override_json=body.model_dump(),
+            timeout_sec=float(clamped_timeout + 30) if body.wait else 120.0,
+        )
+
+    status_code, task = mock_bridge.submit_task(body.model_dump(), user)
+    run_obj = _mock_task_to_run(task)
+    if body.stream:
+        async def _mock_sse():
+            yield f"id: 1\nevent: run.started\ndata: {json.dumps({'seq': 1, 'event': 'run.started', 'run_id': run_obj['run_id'], 'agent': run_obj['agent']}, ensure_ascii=False)}\n\n"
+            yield f"id: 2\nevent: run.completed\ndata: {json.dumps({'seq': 2, 'event': 'run.completed', 'run_id': run_obj['run_id'], 'run': run_obj}, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _mock_sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Run-Id": run_obj["run_id"]},
+        )
+    return JSONResponse(status_code=200 if body.wait else status_code, content={"run": run_obj})
+
+
+@app.get("/api/v1/runs/{run_id}")
+async def get_run(
+    request: Request, run_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/runs/{run_id}", user)
+    task = mock_bridge.tasks.get(run_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "运行任务不存在")
+    return {"run": _mock_task_to_run(task)}
+
+
+@app.get("/api/v1/runs/{run_id}/events")
+async def stream_run_events(
+    request: Request, run_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_sse(request, f"/api/v1/runs/{run_id}/events", user)
+    task = mock_bridge.tasks.get(run_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "运行任务不存在")
+    run_obj = _mock_task_to_run(task)
+
+    async def _mock_sse():
+        yield f"id: 1\nevent: run.completed\ndata: {json.dumps({'seq': 1, 'event': 'run.completed', 'run_id': run_id, 'run': run_obj}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _mock_sse(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Run-Id": run_id},
+    )
+
+
+@app.post("/api/v1/runs/{run_id}/cancel")
+async def cancel_run(
+    request: Request, run_id: str, user: CurrentUser = Depends(get_current_user)
+):
+    require_platform_admin(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/runs/{run_id}/cancel", user)
+    return {"run": _mock_task_to_run(mock_bridge.cancel_task(run_id))}
 
 
 @app.get("/api/v1/tasks")
@@ -1116,7 +1306,7 @@ async def update_swarm_template(
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/swarms/templates/{template_id}", user)
-    item = mock_bridge.save_swarm_template(template_id, body.model_dump(), is_create=False)
+    item = mock_bridge.save_swarm_template(template_id, body.model_dump(exclude_unset=True), is_create=False)
     return {"template": item}
 
 
@@ -1129,7 +1319,7 @@ async def delete_swarm_template(
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/swarms/templates/{template_id}", user)
     mock_bridge.delete_swarm_template(template_id)
-    return {"ok": True}
+    return {"ok": True, "deleted": True}
 
 
 @app.get("/api/v1/swarms/prefill")
@@ -1155,6 +1345,7 @@ async def get_swarm_prefill(
         tpl = mock_bridge.get_swarm_template(template_id or "tpl-incident-triage")
         raw_scope = tpl.get("default_scope") or {}
         data = {
+            "template_id": tpl["id"],
             "template": tpl,
             "title": "",
             "goal": tpl.get("default_goal", "") if template_id else "",
@@ -1191,8 +1382,12 @@ async def get_swarm_prefill(
         )
         objs = [source_id]
         for m in re.findall(r"`([a-zA-Z0-9._:-]{4,64})`", alert_bg):
-            if m not in objs and len(objs) < 6:
+            if m not in objs and len(objs) < 8:
                 objs.append(m)
+        tpl_scope = tpl_obj.get("default_scope") if isinstance(tpl_obj, dict) else None
+        for t_obj in (tpl_scope.get("targets") if isinstance(tpl_scope, dict) else []) or []:
+            if t_obj and t_obj not in objs and len(objs) < 8:
+                objs.append(t_obj)
         data["related_objects"] = objs
         if isinstance(data.get("scope"), dict):
             data["scope"]["targets"] = objs
@@ -1202,11 +1397,13 @@ async def get_swarm_prefill(
 @app.get("/api/v1/swarms")
 async def list_swarms(
     request: Request,
+    view: str = "active",
+    q: Optional[str] = None,
     user: CurrentUser = Depends(get_current_user),
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/swarms", user)
-    return {"items": [], "total": 0, "page": 1, "page_size": 20}
+    return mock_bridge.list_mock_swarms(view=view, q=q)
 
 
 @app.post("/api/v1/swarms")
@@ -1217,7 +1414,26 @@ async def create_swarm(
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, "/api/v1/swarms", user)
-    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")
+    item = mock_bridge.create_mock_swarm(body.model_dump(), user, status="completed")
+    return JSONResponse(status_code=201, content={"swarm": item})
+
+
+@app.post("/api/v1/swarms/execute")
+async def execute_swarm_sync(
+    request: Request,
+    body: CreateSwarmBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    clamped = min(3600, max(60, int(body.timeout_sec or 1800)))
+    wait_budget = float(clamped + 630)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(
+            request,
+            "/api/v1/swarms/execute",
+            user,
+            timeout_sec=wait_budget,
+        )
+    return await mock_bridge.execute_swarm_sync(body.model_dump(), user)
 
 
 @app.get("/api/v1/swarms/{swarm_id}")
@@ -1228,7 +1444,10 @@ async def get_swarm_detail(
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}", user)
-    raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+    detail = mock_bridge.swarms.get(swarm_id)
+    if not detail:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+    return {"swarm": detail}
 
 
 @app.get("/api/v1/swarms/{swarm_id}/nodes/{task_id}/log")
@@ -1249,21 +1468,287 @@ async def get_swarm_node_log(
 async def post_swarm_comment(
     request: Request,
     swarm_id: str,
-    _body: SwarmCommentBody,
+    body: SwarmCommentBody,
     user: CurrentUser = Depends(get_current_user),
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}/comments", user)
-    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")
+    detail = mock_bridge.swarms.get(swarm_id)
+    if not detail:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+    detail.setdefault("timeline", []).append(
+        {"ts": "now", "kind": "comment", "actor": user.user_id, "message": body.content}
+    )
+    return {"swarm": detail}
 
 
 @app.post("/api/v1/swarms/{swarm_id}/control")
 async def control_swarm(
     request: Request,
     swarm_id: str,
-    _body: SwarmControlBody,
+    body: SwarmControlBody,
     user: CurrentUser = Depends(get_current_user),
 ):
     if settings.bridge_mode == "remote":
         return await proxy_rest(request, f"/api/v1/swarms/{swarm_id}/control", user)
-    raise_api_error(503, ErrorCode.AGENT_UNAVAILABLE, "Mock 模式不支持原生 Hermes Kanban Swarm 执行")
+    detail = mock_bridge.swarms.get(swarm_id)
+    if not detail:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到协作任务 [{swarm_id}]")
+    if body.action == "rename" and body.title:
+        detail["title"] = body.title.strip()
+    elif body.action == "cancel":
+        detail["status"] = "cancelled"
+    elif body.action == "archive":
+        detail["archived_at"] = "now"
+    elif body.action == "restore":
+        detail["archived_at"] = None
+    return {"swarm": detail}
+
+
+# ==================== 10. Single-Shot Task Center & Sync API (v3.0) ====================
+
+
+@app.get("/api/v1/single-tasks/templates")
+async def list_single_task_templates(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/single-tasks/templates", user)
+    return {"items": mock_bridge.list_single_task_templates()}
+
+
+@app.post("/api/v1/single-tasks/templates")
+async def create_single_task_template_auto(
+    request: Request,
+    body: SingleTaskTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/single-tasks/templates", user)
+    item = mock_bridge.save_single_task_template(body.id or "", body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.post("/api/v1/single-tasks/templates/{template_id}")
+async def create_single_task_template(
+    request: Request,
+    template_id: str,
+    body: SingleTaskTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/single-tasks/templates/{template_id}", user)
+    item = mock_bridge.save_single_task_template(template_id, body.model_dump(), is_create=True)
+    return JSONResponse(status_code=201, content={"template": item})
+
+
+@app.put("/api/v1/single-tasks/templates/{template_id}")
+async def update_single_task_template(
+    request: Request,
+    template_id: str,
+    body: SingleTaskTemplateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/single-tasks/templates/{template_id}", user)
+    item = mock_bridge.save_single_task_template(
+        template_id, body.model_dump(exclude_unset=True), is_create=False
+    )
+    return {"template": item}
+
+
+@app.delete("/api/v1/single-tasks/templates/{template_id}")
+async def delete_single_task_template(
+    request: Request,
+    template_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/single-tasks/templates/{template_id}", user)
+    mock_bridge.delete_single_task_template(template_id)
+    return {"ok": True, "deleted": True}
+
+
+@app.get("/api/v1/single-tasks")
+async def list_single_tasks(
+    request: Request,
+    status: Optional[str] = None,
+    agent: Optional[str] = None,
+    trigger_source: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(default=80, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/single-tasks", user)
+    items = [
+        _mock_task_to_run(t)
+        for t in mock_bridge.list_single_tasks(
+            status=status, agent=agent, trigger_source=trigger_source, q=q, limit=limit
+        )
+    ]
+    return {"items": items}
+
+
+@app.post("/api/v1/single-tasks")
+async def submit_single_task(
+    request: Request,
+    body: SingleTaskSubmitBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/single-tasks", user)
+    status_code, task = mock_bridge.submit_single_task(body.model_dump(), user, trigger_source="manual")
+    return JSONResponse(status_code=status_code, content={"task": _mock_task_to_run(task)})
+
+
+@app.post("/api/v1/single-tasks/execute")
+async def execute_single_task_sync(
+    request: Request,
+    body: SingleTaskSubmitBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    clamped = min(3600, max(5, int(body.timeout_sec or 600)))
+    wait_budget = float(clamped + 630)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(
+            request,
+            "/api/v1/single-tasks/execute",
+            user,
+            timeout_sec=wait_budget,
+        )
+    task = await mock_bridge.execute_single_task_sync(body.model_dump(), user)
+    return {"task": _mock_task_to_run(task)}
+
+
+@app.get("/api/v1/single-tasks/{task_id}")
+async def get_single_task(
+    request: Request,
+    task_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/single-tasks/{task_id}", user)
+    task = mock_bridge.tasks.get(task_id)
+    if not task:
+        raise_api_error(404, ErrorCode.NOT_FOUND, "单次任务不存在")
+    return {"task": _mock_task_to_run(task)}
+
+
+@app.post("/api/v1/single-tasks/{task_id}/cancel")
+async def cancel_single_task(
+    request: Request,
+    task_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/single-tasks/{task_id}/cancel", user)
+    return {"task": _mock_task_to_run(mock_bridge.cancel_task(task_id))}
+
+
+# ==================== 11. Scheduled Tasks (Internal Console Only, v3.0) ====================
+
+
+@app.post("/api/v1/scheduled-tasks/preview-cron")
+async def preview_scheduled_task_cron(
+    request: Request,
+    body: CronPreviewBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/scheduled-tasks/preview-cron", user)
+    return {
+        "next_runs": mock_bridge.preview_cron(
+            body.cron_expr, body.timezone, max(1, min(10, body.count))
+        )
+    }
+
+
+@app.get("/api/v1/scheduled-tasks")
+async def list_scheduled_tasks(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/scheduled-tasks", user)
+    items = list(mock_bridge.scheduled_tasks.values())
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    return {"items": items}
+
+
+@app.post("/api/v1/scheduled-tasks")
+async def create_scheduled_task(
+    request: Request,
+    body: ScheduledTaskBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/scheduled-tasks", user)
+    created = mock_bridge.create_scheduled_task(body.model_dump(), user)
+    return JSONResponse(status_code=201, content={"schedule": created})
+
+
+@app.get("/api/v1/scheduled-tasks/{schedule_id}")
+async def get_scheduled_task(
+    request: Request,
+    schedule_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
+    sched = mock_bridge.scheduled_tasks.get(schedule_id)
+    if not sched:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+    return {"schedule": sched, "runs": mock_bridge.schedule_runs.get(schedule_id, [])}
+
+
+@app.patch("/api/v1/scheduled-tasks/{schedule_id}")
+async def update_scheduled_task(
+    request: Request,
+    schedule_id: str,
+    body: ScheduledTaskPatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
+    updated = mock_bridge.update_scheduled_task(schedule_id, body.model_dump(exclude_unset=True))
+    return {"schedule": updated}
+
+
+@app.delete("/api/v1/scheduled-tasks/{schedule_id}")
+async def delete_scheduled_task(
+    request: Request,
+    schedule_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}", user)
+    mock_bridge.delete_scheduled_task(schedule_id)
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/v1/scheduled-tasks/{schedule_id}/trigger")
+async def trigger_scheduled_task_now(
+    request: Request,
+    schedule_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}/trigger", user)
+    run_rec, sched = await mock_bridge.trigger_scheduled_task(schedule_id, user)
+    return {"run": run_rec, "schedule": sched}
+
+
+@app.get("/api/v1/scheduled-tasks/{schedule_id}/runs")
+async def list_scheduled_task_runs(
+    request: Request,
+    schedule_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/scheduled-tasks/{schedule_id}/runs", user)
+    if schedule_id not in mock_bridge.scheduled_tasks:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
+    return {"items": mock_bridge.schedule_runs.get(schedule_id, [])[:limit]}

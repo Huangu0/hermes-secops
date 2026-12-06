@@ -23,11 +23,20 @@ import type {
   ProviderItem,
   RecallHitItem,
   RuntimeProcessItem,
+  ScheduledTaskItem,
+  ScheduledTaskPatchPayload,
+  ScheduledTaskPayload,
+  ScheduleRunItem,
   SharedSkillItem,
+  SingleTaskRunItem,
+  SingleTaskSubmitPayload,
+  SingleTaskTemplateItem,
+  SingleTaskTemplatePayload,
   UpstreamSyncRequest,
   UpstreamSyncResult,
   SwarmCreatePayload,
   SwarmDetail,
+  SwarmExecuteResponse,
   SwarmListItem,
   SwarmNodeLogPayload,
   SwarmPrefillPayload,
@@ -510,4 +519,101 @@ export const platformApi = {
       `/api/v1/swarms/${encodeURIComponent(swarmId)}/control`,
       { method: 'POST', body: JSON.stringify(payload) }
     ),
+  executeSwarmSync: (payload: SwarmCreatePayload) =>
+    apiRequest<SwarmExecuteResponse>('/api/v1/swarms/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // 10. Unified Single-Shot Task Center & Sync API (v3.0)
+  listSingleTaskTemplates: () =>
+    apiRequest<{ items: SingleTaskTemplateItem[] }>('/api/v1/single-tasks/templates'),
+  createSingleTaskTemplate: (payload: SingleTaskTemplatePayload) =>
+    apiRequest<{ template: SingleTaskTemplateItem }>('/api/v1/single-tasks/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSingleTaskTemplate: (templateId: string, payload: SingleTaskTemplatePayload) =>
+    apiRequest<{ template: SingleTaskTemplateItem }>(
+      `/api/v1/single-tasks/templates/${encodeURIComponent(templateId)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  deleteSingleTaskTemplate: (templateId: string) =>
+    apiRequest<{ ok: boolean; deleted?: boolean }>(
+      `/api/v1/single-tasks/templates/${encodeURIComponent(templateId)}`,
+      { method: 'DELETE' }
+    ),
+  listSingleTasks: (params?: {
+    status?: string;
+    agent?: string;
+    trigger_source?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.agent) qs.set('agent', params.agent);
+    if (params?.trigger_source) qs.set('trigger_source', params.trigger_source);
+    if (params?.q && params.q.trim()) qs.set('q', params.q.trim());
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: SingleTaskRunItem[] }>(`/api/v1/single-tasks${suffix}`);
+  },
+  submitSingleTask: (payload: SingleTaskSubmitPayload) =>
+    apiRequest<{ task: SingleTaskRunItem }>('/api/v1/single-tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  executeSingleTaskSync: (payload: SingleTaskSubmitPayload) =>
+    apiRequest<{ task: SingleTaskRunItem }>('/api/v1/single-tasks/execute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getSingleTask: (taskId: string) =>
+    apiRequest<{ task: SingleTaskRunItem }>(
+      `/api/v1/single-tasks/${encodeURIComponent(taskId)}`
+    ),
+  cancelSingleTask: (taskId: string) =>
+    apiRequest<{ task: SingleTaskRunItem }>(
+      `/api/v1/single-tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  // 11. Scheduled Tasks (Console Only, v3.0)
+  listScheduledTasks: () =>
+    apiRequest<{ items: ScheduledTaskItem[] }>('/api/v1/scheduled-tasks'),
+  createScheduledTask: (payload: ScheduledTaskPayload) =>
+    apiRequest<{ schedule: ScheduledTaskItem }>('/api/v1/scheduled-tasks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getScheduledTask: (scheduleId: string) =>
+    apiRequest<{ schedule: ScheduledTaskItem; runs: ScheduleRunItem[] }>(
+      `/api/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}`
+    ),
+  updateScheduledTask: (scheduleId: string, payload: ScheduledTaskPatchPayload) =>
+    apiRequest<{ schedule: ScheduledTaskItem }>(
+      `/api/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteScheduledTask: (scheduleId: string) =>
+    apiRequest<{ ok: boolean; deleted?: boolean }>(
+      `/api/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}`,
+      { method: 'DELETE' }
+    ),
+  triggerScheduledTask: (scheduleId: string) =>
+    apiRequest<{ run: ScheduleRunItem; schedule: ScheduledTaskItem }>(
+      `/api/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/trigger`,
+      { method: 'POST' }
+    ),
+  listScheduledTaskRuns: (scheduleId: string, limit = 50) =>
+    apiRequest<{ items: ScheduleRunItem[] }>(
+      `/api/v1/scheduled-tasks/${encodeURIComponent(scheduleId)}/runs?limit=${limit}`
+    ),
+  previewCron: (payload: { cron_expr: string; timezone?: string; count?: number }) =>
+    apiRequest<{ next_runs: string[] }>('/api/v1/scheduled-tasks/preview-cron', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };
+

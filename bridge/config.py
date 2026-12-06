@@ -30,7 +30,10 @@ class BridgeSettings:
     openviking_strict_remote: bool = False
     hermes_bin: str = ""
     swarm_dispatch_interval_sec: float = 3.0
-    swarm_default_timeout_sec: int = 900
+    swarm_default_timeout_sec: int = 1800
+    swarm_default_concurrency: int = 3
+    single_task_default_timeout_sec: int = 600
+    single_task_default_concurrency: int = 3
     hermes_native_home: Optional[Path] = None
     profiles_catalog_dir: Optional[Path] = None
     hermes_dashboard_url: str = ""
@@ -107,7 +110,16 @@ def load_bridge_settings() -> BridgeSettings:
         1.0, float(os.getenv("SWARM_DISPATCH_INTERVAL_SEC", "3.0"))
     )
     swarm_default_timeout_sec = max(
-        60, int(os.getenv("SWARM_DEFAULT_TIMEOUT_SEC", "900"))
+        60, min(3600, int(os.getenv("SWARM_DEFAULT_TIMEOUT_SEC", "1800")))
+    )
+    swarm_default_concurrency = max(
+        1, int(os.getenv("SWARM_CONCURRENCY_LIMIT", "3"))
+    )
+    single_task_default_timeout_sec = max(
+        5, min(3600, int(os.getenv("SINGLE_TASK_DEFAULT_TIMEOUT_SEC", "600")))
+    )
+    single_task_default_concurrency = max(
+        1, int(os.getenv("SINGLE_TASK_CONCURRENCY_LIMIT", "3"))
     )
 
     raw_native_home = os.getenv("HERMES_NATIVE_HOME", "").strip()
@@ -164,6 +176,9 @@ def load_bridge_settings() -> BridgeSettings:
         hermes_bin=hermes_bin,
         swarm_dispatch_interval_sec=swarm_dispatch_interval_sec,
         swarm_default_timeout_sec=swarm_default_timeout_sec,
+        swarm_default_concurrency=swarm_default_concurrency,
+        single_task_default_timeout_sec=single_task_default_timeout_sec,
+        single_task_default_concurrency=single_task_default_concurrency,
         hermes_native_home=hermes_native_home,
         profiles_catalog_dir=profiles_catalog_dir,
         hermes_dashboard_url=hermes_dashboard_url,

@@ -384,6 +384,7 @@ function proxyHttpToFastApi(req: express.Request, res: express.Response): void {
       proxyRes.pipe(res);
     }
   );
+  proxyReq.setTimeout(0);
 
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
@@ -463,6 +464,9 @@ async function startServer(): Promise<void> {
   });
 
   const server = http.createServer(app);
+  // Allow long-running synchronous single-shot (600s+) and swarm (1800s+) API executions
+  server.requestTimeout = 0;
+  server.timeout = 0;
 
   // Transparently pipe /ws/* WebSocket upgrade requests to FastAPI (1:1 WS passthrough)
   server.on('upgrade', (req, socket, head) => {

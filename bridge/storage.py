@@ -33,6 +33,13 @@ from bridge.profile_distribution import (
     list_catalog_distributions,
     load_catalog_distribution,
 )
+from bridge.task_templates import (
+    DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
+    DEFAULT_SWARM_TIMEOUT_SEC,
+    DEFAULT_TASK_CONCURRENCY_LIMIT,
+    get_builtin_single_templates,
+    normalize_variable_defs,
+)
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
@@ -231,7 +238,7 @@ class BridgeStorage:
                     criteria_spec_json TEXT NOT NULL DEFAULT '[]',
                     parent_swarm_ids_json TEXT NOT NULL DEFAULT '[]',
                     profiles_json TEXT NOT NULL DEFAULT '[]',
-                    timeout_sec INTEGER NOT NULL DEFAULT 900,
+                    timeout_sec INTEGER NOT NULL DEFAULT 1800,
                     idempotency_key TEXT UNIQUE,
                     creator_id TEXT NOT NULL,
                     cancelled_at TEXT,
@@ -241,8 +248,63 @@ class BridgeStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_swarm_index_created
                     ON swarm_index (created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    target_type TEXT NOT NULL,
+                    source_mode TEXT NOT NULL DEFAULT 'template',
+                    template_id TEXT,
+                    variables_json TEXT NOT NULL DEFAULT '{}',
+                    custom_payload_json TEXT NOT NULL DEFAULT '{}',
+                    cron_expr TEXT NOT NULL,
+                    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+                    overlap_policy TEXT NOT NULL DEFAULT 'skip',
+                    timeout_sec INTEGER NOT NULL DEFAULT 600,
+                    last_run_at TEXT,
+                    last_status TEXT,
+                    last_target_id TEXT,
+                    next_run_at TEXT,
+                    creator_id TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS schedule_runs (
+                    id TEXT PRIMARY KEY,
+                    schedule_id TEXT NOT NULL,
+                    trigger_mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT,
+                    rendered_variables_json TEXT NOT NULL DEFAULT '{}',
+                    error_message TEXT,
+                    triggered_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedule_runs_sched_ts
+                    ON schedule_runs (schedule_id, triggered_at DESC);
                 """
             )
+            existing_task_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+            }
+            additive_task_cols = [
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("goal", "TEXT NOT NULL DEFAULT ''"),
+                ("boundaries", "TEXT NOT NULL DEFAULT ''"),
+                ("acceptance_criteria", "TEXT NOT NULL DEFAULT '[]'"),
+                ("template_id", "TEXT"),
+                ("variables_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("trigger_source", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("schedule_id", "TEXT"),
+                ("duration_ms", "INTEGER"),
+                ("criteria_results_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ]
+            for col_name, col_def in additive_task_cols:
+                if col_name not in existing_task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
 
     def _get_kv(self, key: str, default: Any = None) -> Any:
         with self._conn() as conn:
@@ -1123,7 +1185,8 @@ class BridgeStorage:
                 ),
                 "tier": (existing_cfg.get("tier") if existing_cfg else None) or "on_demand",
                 "task_concurrency_limit": (
-                    (existing_cfg.get("task_concurrency_limit") if existing_cfg else None) or 4
+                    (existing_cfg.get("task_concurrency_limit") if existing_cfg else None)
+                    or DEFAULT_TASK_CONCURRENCY_LIMIT
                 ),
                 "model": model_hint,
                 "provider_id": (
@@ -1189,7 +1252,9 @@ class BridgeStorage:
                         "display_name": pkg.get("display_name") or slug,
                         "description": pkg.get("description") or "",
                         "tier": pkg.get("tier") or "on_demand",
-                        "task_concurrency_limit": int(pkg.get("task_concurrency_limit") or 4),
+                        "task_concurrency_limit": int(
+                            pkg.get("task_concurrency_limit") or DEFAULT_TASK_CONCURRENCY_LIMIT
+                        ),
                         "model": pkg.get("model") or "qwen3-72b-secops",
                         "provider_id": pkg.get("provider_id") or "prov-internal-gateway",
                         "reasoning_effort": pkg.get("reasoning_effort") or "Medium",
@@ -1814,7 +1879,7 @@ class BridgeStorage:
                 "description": "负责 SIEM/EDR 高危告警研判、IOC 威胁情报富化与攻击链还原（常驻进程，只查不处置）。",
                 "enabled": True,
                 "tier": "resident",
-                "task_concurrency_limit": 4,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "qwen3-72b-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "High",
@@ -1854,7 +1919,7 @@ class BridgeStorage:
                 "description": "负责边界 WAF/EDR/防火墙规则排查、误报分析与产品策略建议（按需冷启）。",
                 "enabled": True,
                 "tier": "on_demand",
-                "task_concurrency_limit": 3,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "qwen3-72b-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "Medium",
@@ -1893,7 +1958,7 @@ class BridgeStorage:
                 "description": "面向研发与业务团队解答合规基线、API 鉴权规范与数据安全问题（按需冷启）。",
                 "enabled": True,
                 "tier": "on_demand",
-                "task_concurrency_limit": 4,
+                "task_concurrency_limit": DEFAULT_TASK_CONCURRENCY_LIMIT,
                 "model": "deepseek-r1-secops",
                 "provider_id": "prov-internal-gateway",
                 "reasoning_effort": "Low",
@@ -2683,8 +2748,20 @@ class BridgeStorage:
 
     def _row_to_task(self, row: sqlite3.Row, deduplicated: bool = False) -> Dict[str, Any]:
         d = dict(row)
-        d["output_schema"] = json.loads(d["output_schema"]) if d["output_schema"] else {}
-        d["result_json"] = json.loads(d["result_json"]) if d["result_json"] else None
+        d["output_schema"] = json.loads(d["output_schema"]) if d.get("output_schema") else {}
+        d["result_json"] = json.loads(d["result_json"]) if d.get("result_json") else None
+        raw_ac = d.get("acceptance_criteria")
+        d["acceptance_criteria"] = json.loads(raw_ac) if raw_ac else []
+        raw_vars = d.get("variables_json")
+        d["variables"] = json.loads(raw_vars) if raw_vars else {}
+        d.pop("variables_json", None)
+        raw_cres = d.get("criteria_results_json")
+        d["criteria_results"] = json.loads(raw_cres) if raw_cres else []
+        d.pop("criteria_results_json", None)
+        d["title"] = str(d.get("title") or "").strip()
+        d["goal"] = str(d.get("goal") or d.get("input") or "")
+        d["boundaries"] = str(d.get("boundaries") or "")
+        d["trigger_source"] = str(d.get("trigger_source") or "manual")
         d["deduplicated"] = deduplicated
         return d
 
@@ -2700,10 +2777,37 @@ class BridgeStorage:
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             return self._row_to_task(row) if row else None
 
-    def list_tasks(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_tasks(
+        self,
+        limit: int = 50,
+        *,
+        status: Optional[str] = None,
+        agent: Optional[str] = None,
+        trigger_source: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status.strip())
+        if agent and agent != "all":
+            clauses.append("agent = ?")
+            params.append(agent.strip())
+        if trigger_source and trigger_source != "all":
+            clauses.append("COALESCE(trigger_source, 'manual') = ?")
+            params.append(trigger_source.strip())
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append(
+                "(task_id LIKE ? OR COALESCE(title, '') LIKE ? OR COALESCE(goal, '') LIKE ? OR input LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(200, int(limit))))
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks ORDER BY rowid DESC LIMIT ?", (limit,)
+                f"SELECT * FROM tasks {where_sql} ORDER BY rowid DESC LIMIT ?", params
             ).fetchall()
             return [self._row_to_task(r) for r in rows]
 
@@ -2719,9 +2823,14 @@ class BridgeStorage:
         with self._conn() as conn:
             conn.execute(
                 """
-                INSERT INTO tasks
-                (task_id, idempotency_key, agent, caller, input, output_schema, timeout_sec, status, queue_position, result_text, result_json, error_code, error_message, created_at, finished_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (
+                    task_id, idempotency_key, agent, caller, input, output_schema,
+                    timeout_sec, status, queue_position, result_text, result_json,
+                    error_code, error_message, created_at, finished_at,
+                    title, goal, boundaries, acceptance_criteria, template_id,
+                    variables_json, trigger_source, schedule_id, duration_ms, criteria_results_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task["task_id"],
@@ -2741,19 +2850,362 @@ class BridgeStorage:
                     task.get("error_message"),
                     task["created_at"],
                     task.get("finished_at"),
+                    task.get("title") or "",
+                    task.get("goal") or task["input"],
+                    task.get("boundaries") or "",
+                    json.dumps(task.get("acceptance_criteria") or [], ensure_ascii=False),
+                    task.get("template_id"),
+                    json.dumps(task.get("variables") or {}, ensure_ascii=False),
+                    task.get("trigger_source") or "manual",
+                    task.get("schedule_id"),
+                    task.get("duration_ms"),
+                    json.dumps(task.get("criteria_results") or [], ensure_ascii=False),
                 ),
             )
 
     def update_task(self, task_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
         if not fields:
             return self.get_task(task_id)
-        if "result_json" in fields and fields["result_json"] is not None:
-            fields["result_json"] = json.dumps(fields["result_json"], ensure_ascii=False)
-        cols = ", ".join(f"{k} = ?" for k in fields.keys())
-        vals = list(fields.values()) + [task_id]
+        mapped: Dict[str, Any] = {}
+        for k, v in fields.items():
+            if k == "result_json":
+                mapped[k] = json.dumps(v, ensure_ascii=False) if v is not None else None
+            elif k == "acceptance_criteria":
+                mapped[k] = json.dumps(v or [], ensure_ascii=False)
+            elif k == "variables":
+                mapped["variables_json"] = json.dumps(v or {}, ensure_ascii=False)
+            elif k == "criteria_results":
+                mapped["criteria_results_json"] = json.dumps(v or [], ensure_ascii=False)
+            else:
+                mapped[k] = v
+        cols = ", ".join(f"{k} = ?" for k in mapped.keys())
+        vals = list(mapped.values()) + [task_id]
         with self._conn() as conn:
             conn.execute(f"UPDATE tasks SET {cols} WHERE task_id = ?", vals)
         return self.get_task(task_id)
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._conn() as conn:
+            cur = conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    # ==================== Single-Shot Task Templates ====================
+
+    def list_single_task_templates(self) -> List[Dict[str, Any]]:
+        builtins = get_builtin_single_templates()
+        custom = self._get_kv("single_task_templates", [])
+        if not isinstance(custom, list):
+            custom = []
+        builtin_ids = {t["id"] for t in builtins}
+        result = list(builtins)
+        for item in custom:
+            if isinstance(item, dict) and item.get("id") and item["id"] not in builtin_ids:
+                normalized = copy.deepcopy(item)
+                normalized["is_builtin"] = False
+                normalized["variables"] = normalize_variable_defs(
+                    normalized.get("variables"),
+                    [
+                        normalized.get("default_title", ""),
+                        normalized.get("default_goal", ""),
+                        normalized.get("default_boundaries", ""),
+                        *(c.get("title", "") for c in (normalized.get("default_criteria") or []) if isinstance(c, dict)),
+                    ],
+                )
+                result.append(normalized)
+        return result
+
+    def get_single_task_template(self, template_id: str) -> Dict[str, Any]:
+        tid = (template_id or "").strip().lower()
+        for tpl in self.list_single_task_templates():
+            if tpl["id"] == tid:
+                return tpl
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到单次任务模板 [{template_id}]")
+
+    def save_single_task_template(
+        self,
+        template_id: str,
+        payload: Dict[str, Any],
+        *,
+        is_create: bool = False,
+    ) -> Dict[str, Any]:
+        slug = validate_slug(template_id, "单次任务模板标识")
+        builtin_ids = {t["id"] for t in get_builtin_single_templates()}
+        if slug in builtin_ids:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"系统内置基准模板 [{slug}] 不可直接修改，请复制为自定义模板后保存",
+            )
+
+        custom_list = self._get_kv("single_task_templates", [])
+        if not isinstance(custom_list, list):
+            custom_list = []
+
+        existing_idx = next(
+            (i for i, item in enumerate(custom_list) if isinstance(item, dict) and item.get("id") == slug),
+            -1,
+        )
+        if is_create and existing_idx != -1:
+            raise_api_error(409, ErrorCode.CONFLICT, f"单次任务模板标识 [{slug}] 已存在")
+        if not is_create and existing_idx == -1:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义单次任务模板 [{slug}]")
+
+        merged = dict(custom_list[existing_idx]) if existing_idx != -1 else {}
+        for k, v in (payload or {}).items():
+            if v is not None:
+                merged[k] = v
+
+        name = str(merged.get("name") or "").strip()[:80]
+        if not name:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板名称不能为空")
+        category = str(merged.get("category") or "通用任务").strip()[:32]
+        description = str(merged.get("description") or "").strip()[:300]
+        default_agent = validate_slug(str(merged.get("default_agent") or "incident-triage"), "默认智能体")
+        default_title = str(merged.get("default_title") or "").strip()[:120]
+        default_goal = str(merged.get("default_goal") or "").strip()[:4000]
+        if not default_goal:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板默认任务目标不能为空")
+        default_boundaries = str(merged.get("default_boundaries") or "").strip()[:2000]
+
+        raw_criteria = merged.get("default_criteria")
+        if not isinstance(raw_criteria, list):
+            raw_criteria = []
+        clean_criteria: List[Dict[str, str]] = []
+        for idx, c in enumerate(raw_criteria):
+            if not isinstance(c, dict):
+                continue
+            ctitle = str(c.get("title") or "").strip()[:200]
+            if ctitle:
+                cid = str(c.get("id") or f"c{idx + 1}").strip()[:16] or f"c{idx + 1}"
+                clean_criteria.append({"id": cid, "title": ctitle})
+
+        raw_schema = merged.get("default_output_schema")
+        if not isinstance(raw_schema, dict):
+            raw_schema = {}
+
+        timeout_sec = max(5, min(3600, int(merged.get("default_timeout_sec") or DEFAULT_SINGLE_TASK_TIMEOUT_SEC)))
+        variables = normalize_variable_defs(
+            merged.get("variables") if isinstance(merged.get("variables"), list) else None,
+            [
+                default_title,
+                default_goal,
+                default_boundaries,
+                *(c["title"] for c in clean_criteria),
+            ],
+        )
+
+        record: Dict[str, Any] = {
+            "id": slug,
+            "name": name,
+            "category": category,
+            "description": description or f"{category}单智能体任务模板",
+            "is_builtin": False,
+            "default_agent": default_agent,
+            "default_title": default_title,
+            "default_goal": default_goal,
+            "default_boundaries": default_boundaries,
+            "default_criteria": clean_criteria,
+            "default_output_schema": raw_schema,
+            "default_timeout_sec": timeout_sec,
+            "variables": variables,
+            "updated_at": _now_iso(),
+        }
+        if existing_idx == -1:
+            custom_list.append(record)
+        else:
+            custom_list[existing_idx] = record
+        self._set_kv("single_task_templates", custom_list)
+        return copy.deepcopy(record)
+
+    def delete_single_task_template(self, template_id: str) -> bool:
+        slug = validate_slug(template_id, "单次任务模板标识")
+        builtin_ids = {t["id"] for t in get_builtin_single_templates()}
+        if slug in builtin_ids:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"系统内置基准模板 [{slug}] 不可删除")
+        custom_list = self._get_kv("single_task_templates", [])
+        if not isinstance(custom_list, list):
+            custom_list = []
+        kept = [item for item in custom_list if not (isinstance(item, dict) and item.get("id") == slug)]
+        if len(kept) == len(custom_list):
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自定义单次任务模板 [{slug}]")
+        self._set_kv("single_task_templates", kept)
+        return True
+
+    # ==================== Scheduled Tasks (SQLite) ====================
+
+    def _row_to_schedule(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "description": row["description"] or "",
+            "enabled": bool(row["enabled"]),
+            "target_type": row["target_type"],
+            "source_mode": row["source_mode"],
+            "template_id": row["template_id"],
+            "variables": json.loads(row["variables_json"] or "{}"),
+            "custom_payload": json.loads(row["custom_payload_json"] or "{}"),
+            "cron_expr": row["cron_expr"],
+            "timezone": row["timezone"] or "Asia/Shanghai",
+            "overlap_policy": row["overlap_policy"] or "skip",
+            "timeout_sec": int(row["timeout_sec"] or DEFAULT_SINGLE_TASK_TIMEOUT_SEC),
+            "last_run_at": row["last_run_at"],
+            "last_status": row["last_status"],
+            "last_target_id": row["last_target_id"],
+            "next_run_at": row["next_run_at"],
+            "creator_id": row["creator_id"] or "admin",
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def list_scheduled_tasks(self) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scheduled_tasks ORDER BY created_at DESC, id DESC"
+            ).fetchall()
+            return [self._row_to_schedule(r) for r in rows]
+
+    def get_scheduled_task(self, schedule_id: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_tasks WHERE id = ?", (schedule_id,)
+            ).fetchone()
+            return self._row_to_schedule(row) if row else None
+
+    def create_scheduled_task(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        now = _now_iso()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_tasks (
+                    id, name, description, enabled, target_type, source_mode,
+                    template_id, variables_json, custom_payload_json,
+                    cron_expr, timezone, overlap_policy, timeout_sec,
+                    last_run_at, last_status, last_target_id, next_run_at,
+                    creator_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["id"],
+                    item["name"],
+                    item.get("description") or "",
+                    1 if item.get("enabled", True) else 0,
+                    item["target_type"],
+                    item["source_mode"],
+                    item.get("template_id"),
+                    json.dumps(item.get("variables") or {}, ensure_ascii=False),
+                    json.dumps(item.get("custom_payload") or {}, ensure_ascii=False),
+                    item["cron_expr"],
+                    item.get("timezone") or "Asia/Shanghai",
+                    item.get("overlap_policy") or "skip",
+                    int(item.get("timeout_sec") or DEFAULT_SINGLE_TASK_TIMEOUT_SEC),
+                    item.get("last_run_at"),
+                    item.get("last_status"),
+                    item.get("last_target_id"),
+                    item.get("next_run_at"),
+                    item.get("creator_id") or "admin",
+                    now,
+                    now,
+                ),
+            )
+        return self.get_scheduled_task(item["id"])  # type: ignore[return-value]
+
+    def update_scheduled_task(self, schedule_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        existing = self.get_scheduled_task(schedule_id)
+        if not existing:
+            return None
+        mapped: Dict[str, Any] = {"updated_at": _now_iso()}
+        simple_cols = (
+            "name",
+            "description",
+            "target_type",
+            "source_mode",
+            "cron_expr",
+            "timezone",
+            "overlap_policy",
+        )
+        for col in simple_cols:
+            if col in patch and patch[col] is not None:
+                mapped[col] = patch[col]
+        for col in ("template_id", "next_run_at"):
+            if col in patch:
+                mapped[col] = patch[col]
+        if "enabled" in patch and patch["enabled"] is not None:
+            mapped["enabled"] = 1 if patch["enabled"] else 0
+        if "timeout_sec" in patch and patch["timeout_sec"] is not None:
+            mapped["timeout_sec"] = max(5, min(3600, int(patch["timeout_sec"])))
+        if "variables" in patch and patch["variables"] is not None:
+            mapped["variables_json"] = json.dumps(patch["variables"], ensure_ascii=False)
+        if "custom_payload" in patch and patch["custom_payload"] is not None:
+            mapped["custom_payload_json"] = json.dumps(patch["custom_payload"], ensure_ascii=False)
+
+        cols = ", ".join(f"{k} = ?" for k in mapped.keys())
+        vals = list(mapped.values()) + [schedule_id]
+        with self._conn() as conn:
+            conn.execute(f"UPDATE scheduled_tasks SET {cols} WHERE id = ?", vals)
+        return self.get_scheduled_task(schedule_id)
+
+    def update_scheduled_task_runtime(self, schedule_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {"last_run_at", "last_status", "last_target_id", "next_run_at"}
+        filtered = {k: v for k, v in fields.items() if k in allowed}
+        if not filtered:
+            return self.get_scheduled_task(schedule_id)
+        filtered["updated_at"] = _now_iso()
+        cols = ", ".join(f"{k} = ?" for k in filtered.keys())
+        vals = list(filtered.values()) + [schedule_id]
+        with self._conn() as conn:
+            conn.execute(f"UPDATE scheduled_tasks SET {cols} WHERE id = ?", vals)
+        return self.get_scheduled_task(schedule_id)
+
+    def delete_scheduled_task(self, schedule_id: str) -> bool:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM schedule_runs WHERE schedule_id = ?", (schedule_id,))
+            cur = conn.execute("DELETE FROM scheduled_tasks WHERE id = ?", (schedule_id,))
+            return cur.rowcount > 0
+
+    def insert_schedule_run(self, run_rec: Dict[str, Any]) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO schedule_runs (
+                    id, schedule_id, trigger_mode, status, target_type,
+                    target_id, rendered_variables_json, error_message, triggered_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_rec["id"],
+                    run_rec["schedule_id"],
+                    run_rec["trigger_mode"],
+                    run_rec["status"],
+                    run_rec["target_type"],
+                    run_rec.get("target_id"),
+                    json.dumps(run_rec.get("rendered_variables") or {}, ensure_ascii=False),
+                    run_rec.get("error_message"),
+                    run_rec["triggered_at"],
+                ),
+            )
+
+    def list_schedule_runs(self, schedule_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM schedule_runs WHERE schedule_id = ? ORDER BY triggered_at DESC, rowid DESC LIMIT ?",
+                (schedule_id, max(1, min(200, int(limit)))),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "schedule_id": r["schedule_id"],
+                    "trigger_mode": r["trigger_mode"],
+                    "status": r["status"],
+                    "target_type": r["target_type"],
+                    "target_id": r["target_id"],
+                    "rendered_variables": json.loads(r["rendered_variables_json"] or "{}"),
+                    "error_message": r["error_message"],
+                    "triggered_at": r["triggered_at"],
+                }
+                for r in rows
+            ]
 
     # ==================== Kanban Swarm Index (v2.2) ====================
 
@@ -2774,7 +3226,7 @@ class BridgeStorage:
             "criteria_spec": json.loads(row["criteria_spec_json"] or "[]"),
             "parent_swarm_ids": json.loads(row["parent_swarm_ids_json"] or "[]"),
             "profiles": json.loads(row["profiles_json"] or "[]"),
-            "timeout_sec": int(row["timeout_sec"] or 900),
+            "timeout_sec": int(row["timeout_sec"] or DEFAULT_SWARM_TIMEOUT_SEC),
             "idempotency_key": row["idempotency_key"],
             "creator_id": row["creator_id"],
             "cancelled_at": row["cancelled_at"],
@@ -2813,7 +3265,7 @@ class BridgeStorage:
                     json.dumps(item.get("criteria_spec") or [], ensure_ascii=False),
                     json.dumps(item.get("parent_swarm_ids") or [], ensure_ascii=False),
                     json.dumps(item.get("profiles") or [], ensure_ascii=False),
-                    int(item.get("timeout_sec") or 900),
+                    int(item.get("timeout_sec") or DEFAULT_SWARM_TIMEOUT_SEC),
                     item.get("idempotency_key"),
                     item["creator_id"],
                     item.get("cancelled_at"),
@@ -2903,8 +3355,8 @@ class BridgeStorage:
             "mission_type": "incident_triage",
             "description": "由多智能体直接沿用各自已配置 Profile 权限并行查证身份/告警时间线与终端/安全产品策略，经合规复核后输出带证据引用的逐项验收研判报告。",
             "is_builtin": True,
-            "default_goal": "研判目标告警是否涉及真实账号或主机失陷，确认受影响对象并给出原始证据引用与缺口说明。",
-            "default_background": "请补充告警摘要、已知外联 IOC（IP/域名/文件哈希）、关联主机或账号线索：",
+            "default_goal": "围绕安全事件「{{event_name}}」（事件编号：{{event_id}}），在 {{time_window}} 时间窗内研判是否涉及真实账号或主机失陷，确认受影响对象并给出原始证据引用与缺口说明。",
+            "default_background": "事件名称：{{event_name}}\n事件编号：{{event_id}}\n核查时间窗：{{time_window}}\n请补充告警摘要、已知外联 IOC（IP/域名/文件哈希）、关联主机或账号线索：",
             "default_scope": {
                 "tenant": "default",
                 "targets": [],
@@ -2922,8 +3374,31 @@ class BridgeStorage:
             ],
             "default_verifier": "biz-consult",
             "default_synthesizer": "incident-triage",
-            "default_timeout_sec": 900,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [
+                {
+                    "key": "event_name",
+                    "label": "事件名称",
+                    "required": False,
+                    "default_value": "",
+                    "placeholder": "例如：prod-app-07 异常 PowerShell 外联告警",
+                },
+                {
+                    "key": "event_id",
+                    "label": "事件编号",
+                    "required": False,
+                    "default_value": "",
+                    "placeholder": "例如：INC-2026-0418",
+                },
+                {
+                    "key": "time_window",
+                    "label": "核查时间窗",
+                    "required": False,
+                    "default_value": "近 24 小时",
+                    "placeholder": "例如：近 24 小时 / 近 7 天",
+                },
+            ],
+            "updated_at": "2026-12-05 08:00:00",
         },
         {
             "id": "tpl-waf-false-positive",
@@ -2952,8 +3427,9 @@ class BridgeStorage:
             ],
             "default_verifier": "biz-consult",
             "default_synthesizer": "sec-product-ops",
-            "default_timeout_sec": 720,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [],
+            "updated_at": "2026-12-05 08:00:00",
         },
         {
             "id": "tpl-biz-compliance-audit",
@@ -2982,8 +3458,9 @@ class BridgeStorage:
             ],
             "default_verifier": "incident-triage",
             "default_synthesizer": "biz-consult",
-            "default_timeout_sec": 900,
-            "updated_at": "2026-11-28 08:00:00",
+            "default_timeout_sec": DEFAULT_SWARM_TIMEOUT_SEC,
+            "variables": [],
+            "updated_at": "2026-12-05 08:00:00",
         },
     ]
 
@@ -2999,6 +3476,14 @@ class BridgeStorage:
                 normalized = copy.deepcopy(item)
                 normalized["is_builtin"] = False
                 normalized.setdefault("label", normalized.get("category") or "自定义模板")
+                normalized["variables"] = normalize_variable_defs(
+                    normalized.get("variables"),
+                    [
+                        normalized.get("default_goal", ""),
+                        normalized.get("default_background", ""),
+                        str((normalized.get("default_scope") or {}).get("time_window") or ""),
+                    ],
+                )
                 result.append(normalized)
         return result
 
@@ -3100,7 +3585,16 @@ class BridgeStorage:
             str(merged.get("default_synthesizer") or "incident-triage"),
             "汇总节点 Profile",
         )
-        timeout_sec = max(60, min(3600, int(merged.get("default_timeout_sec") or 900)))
+        timeout_sec = max(60, min(3600, int(merged.get("default_timeout_sec") or DEFAULT_SWARM_TIMEOUT_SEC)))
+        variables = normalize_variable_defs(
+            merged.get("variables") if isinstance(merged.get("variables"), list) else None,
+            [
+                default_goal,
+                default_background,
+                default_scope.get("time_window", ""),
+                *(c["title"] for c in clean_criteria),
+            ],
+        )
 
         record: Dict[str, Any] = {
             "id": slug,
@@ -3118,6 +3612,7 @@ class BridgeStorage:
             "default_verifier": verifier_slug,
             "default_synthesizer": synth_slug,
             "default_timeout_sec": timeout_sec,
+            "variables": variables,
             "updated_at": _now_iso(),
         }
         if existing_idx == -1:
