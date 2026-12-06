@@ -3,6 +3,7 @@ import copy
 from datetime import datetime, timedelta
 import hashlib
 import json
+import sqlite3
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -11,6 +12,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.errors import ErrorCode, raise_api_error
 from backend.platform_deps import CurrentUser
+from bridge.incident_service import IncidentService, VERDICT_OUTPUT_SCHEMA
 from bridge.task_templates import (
     BUILTIN_SINGLE_TASK_TEMPLATES,
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
@@ -3503,9 +3505,258 @@ class MockBridgeStore:
             run["status"] = "succeeded"
             run["current_node_id"] = None
             run["finished_at"] = now
+        self._sync_mock_approval_to_incidents(apr)
+        if getattr(self, "_incident_svc", None) is not None:
+            self._incident_svc.on_playbook_approval_decided(apr["run_id"], apr)
+            self._incident_svc.on_playbook_run_finished(
+                apr["run_id"], "succeeded", apr.get("playbook_name") or ""
+            )
         return copy.deepcopy(apr)
+
+    # ==================== Alert & Incident Hub (v5.0, 1:1 Mock Parity) ====================
+
+    def _ensure_mock_incidents(self) -> IncidentService:
+        if not hasattr(self, "_incident_svc") or self._incident_svc is None:
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS playbook_approvals (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    playbook_id TEXT NOT NULL,
+                    playbook_name TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    node_label TEXT NOT NULL,
+                    action_summary TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    assignee_role TEXT NOT NULL DEFAULT 'platform_admin',
+                    sla_timeout_sec INTEGER NOT NULL DEFAULT 1800,
+                    decided_by TEXT,
+                    decision_comment TEXT,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                );
+                """
+            )
+
+            class _MemStorageAdapter:
+                def __init__(self, c: sqlite3.Connection) -> None:
+                    self._c = c
+
+                def _conn(self) -> sqlite3.Connection:
+                    return self._c
+
+                def _row_to_playbook_approval(self, row: sqlite3.Row) -> Dict[str, Any]:
+                    try:
+                        evidence = json.loads(row["evidence_json"] or "{}")
+                    except Exception:
+                        evidence = {}
+                    return {
+                        "id": str(row["id"]),
+                        "run_id": str(row["run_id"]),
+                        "playbook_id": str(row["playbook_id"]),
+                        "playbook_name": str(row["playbook_name"]),
+                        "node_id": str(row["node_id"]),
+                        "node_label": str(row["node_label"]),
+                        "action_summary": str(row["action_summary"] or ""),
+                        "evidence": evidence,
+                        "status": str(row["status"] or "pending"),
+                        "assignee_role": str(row["assignee_role"] or "platform_admin"),
+                        "sla_timeout_sec": int(row["sla_timeout_sec"] or 1800),
+                        "decided_by": row["decided_by"],
+                        "decision_comment": row["decision_comment"],
+                        "created_at": str(row["created_at"]),
+                        "decided_at": row["decided_at"],
+                    }
+
+            self._incident_mem_conn = conn
+            self._incident_svc = IncidentService(_MemStorageAdapter(conn))
+        return self._incident_svc
+
+    def _sync_mock_approval_to_incidents(self, apr: Dict[str, Any]) -> None:
+        svc = self._ensure_mock_incidents()
+        with svc._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO playbook_approvals (
+                    id, run_id, playbook_id, playbook_name, node_id, node_label,
+                    action_summary, evidence_json, status, assignee_role,
+                    sla_timeout_sec, decided_by, decision_comment, created_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    status = excluded.status,
+                    decided_by = excluded.decided_by,
+                    decision_comment = excluded.decision_comment,
+                    decided_at = excluded.decided_at
+                """,
+                (
+                    apr["id"],
+                    apr["run_id"],
+                    apr["playbook_id"],
+                    apr["playbook_name"],
+                    apr["node_id"],
+                    apr["node_label"],
+                    apr["action_summary"],
+                    json.dumps(apr.get("evidence") or {}, ensure_ascii=False),
+                    apr["status"],
+                    apr.get("assignee_role") or "platform_admin",
+                    int(apr.get("sla_timeout_sec") or 1800),
+                    apr.get("decided_by"),
+                    apr.get("decision_comment"),
+                    apr["created_at"],
+                    apr.get("decided_at"),
+                ),
+            )
+
+    def build_incident_deeplink_context(self, incident_id: str) -> Dict[str, str]:
+        return self._ensure_mock_incidents().build_deeplink_context(incident_id)
+
+    def trigger_mock_incident_triage(
+        self,
+        incident_id: str,
+        *,
+        mode: str,
+        agent: str,
+        note: str,
+        user: CurrentUser,
+    ) -> Dict[str, Any]:
+        svc = self._ensure_mock_incidents()
+        detail = svc.get_incident_detail(incident_id)
+        inc = detail["incident"]
+        ctx_block = svc.build_deeplink_context(incident_id)["context_markdown"]
+        extra_note = f"\n\n### 值班补充要求\n{note.strip()}" if note.strip() else ""
+        if mode == "swarm":
+            swarm = self.create_swarm(
+                {
+                    "title": f"事件会诊 · {inc['title']}"[:80],
+                    "goal": f"围绕安全事件 {inc['id']} 开展多智能体联合研判",
+                    "background": ctx_block + extra_note,
+                    "mission_type": "incident_triage",
+                    "source_type": "incident",
+                    "source_id": inc["id"],
+                },
+                user,
+            )
+            link = svc.add_link(
+                incident_id,
+                link_type="swarm",
+                target_id=swarm["id"],
+                title=swarm.get("title") or swarm["id"],
+                meta={"mode": "swarm"},
+                operator=user.user_id,
+                auto_advance_status="triaging",
+                timeline_summary=f"发起多智能体联合会诊（Swarm: {swarm['id']}）",
+            )
+            return {"mode": "swarm", "swarm": swarm, "link": link}
+
+        _, task = self.submit_task(
+            {
+                "agent": agent or "incident-triage",
+                "title": f"事件研判 · {inc['title']}"[:80],
+                "goal": ctx_block + extra_note,
+                "input": ctx_block + extra_note,
+                "output_schema": VERDICT_OUTPUT_SCHEMA,
+                "trigger_source": "incident",
+            },
+            user,
+        )
+        link = svc.add_link(
+            incident_id,
+            link_type="task",
+            target_id=task["task_id"],
+            title=task.get("title") or task["task_id"],
+            meta={"mode": "single", "agent": agent or "incident-triage"},
+            operator=user.user_id,
+            auto_advance_status="triaging",
+            timeline_summary=f"发起单次 AI 研判任务（智能体：{agent or 'incident-triage'}，任务 {task['task_id']}）",
+        )
+        svc.update_verdict(
+            incident_id,
+            {
+                "verdict": "true_positive" if inc["severity"] in ("critical", "high") else "suspicious",
+                "confidence": 0.91,
+                "recommended_severity": inc["severity"],
+                "summary": f"智能体 {agent or 'incident-triage'} 完成事件初步研判，建议结合剧本执行受控处置。",
+                "evidence": [f"来源单次任务 {task['task_id']} 结构化输出"],
+                "recommended_actions": ["核查受影响资产与 IOC 关联关系", "触发 DBOS 处置剧本进行审批处置"],
+                "source_type": "task",
+                "source_id": task["task_id"],
+                "agent": agent or "incident-triage",
+            },
+            operator=agent or "incident-triage",
+            actor_type="agent",
+        )
+        return {"mode": "single", "task": task, "link": link}
+
+    def trigger_mock_incident_playbook(
+        self,
+        incident_id: str,
+        *,
+        playbook_id: str,
+        variables: Dict[str, Any],
+        selected_iocs: List[str],
+        operator: str,
+    ) -> Dict[str, Any]:
+        svc = self._ensure_mock_incidents()
+        detail = svc.get_incident_detail(incident_id)
+        inc = detail["incident"]
+        arts = detail["artifacts"]
+        pb = self.get_playbook(playbook_id)
+        ext_ips = [a["value"] for a in arts if a["artifact_type"] == "ipv4" and not a["is_internal"]]
+        ioc_list = selected_iocs or [a["value"] for a in arts if not a["is_internal"]][:10] or [a["value"] for a in arts][:10]
+        merged_vars = {
+            "incident_id": inc["id"],
+            "alert_id": inc["source_id"] or inc["id"],
+            "severity": inc["severity"].upper(),
+            "src_ip": ext_ips[0] if ext_ips else "185.220.101.42",
+            "host": inc["affected_assets"][0] if inc["affected_assets"] else "prod-app-07.corp.local",
+            "ioc_list": ioc_list,
+            **(variables or {}),
+        }
+        run = self.start_mock_playbook_run(
+            pb["id"],
+            variables=merged_vars,
+            trigger_source="incident",
+            operator=operator,
+        )
+        link = svc.add_link(
+            incident_id,
+            link_type="playbook_run",
+            target_id=run["id"],
+            title=f"{pb['name']} ({run['id']})",
+            meta={"playbook_id": pb["id"], "playbook_name": pb["name"]},
+            operator=operator,
+            auto_advance_status="containing",
+            timeline_summary=f"触发处置剧本 [{pb['name']}]（运行 ID：{run['id']}）",
+        )
+        for apr in self.playbook_approvals.values():
+            if apr.get("run_id") == run["id"]:
+                self._sync_mock_approval_to_incidents(apr)
+                svc.on_playbook_approval_created(run["id"], apr)
+        return {"run": run, "link": link}
+
+    def archive_mock_incident_kb(
+        self, incident_id: str, *, kb_id: str, operator: str
+    ) -> Dict[str, Any]:
+        svc = self._ensure_mock_incidents()
+        filename, md_content = svc.build_kb_archive_markdown(incident_id)
+        doc = self.add_kb_document(kb_id, filename, md_content.encode("utf-8"))
+        doc_uri = str(doc.get("uri") or doc.get("id") or filename)
+        link = svc.add_link(
+            incident_id,
+            link_type="kb_doc",
+            target_id=doc_uri,
+            title=f"复盘报告：{filename}",
+            meta={"kb_id": kb_id, "filename": filename},
+            operator=operator,
+            timeline_summary=f"事件复盘报告已归档至知识库 [{kb_id}]（{filename}）",
+        )
+        return {"document": doc, "link": link}
 
 
 mock_bridge = MockBridgeStore()
+
 
 

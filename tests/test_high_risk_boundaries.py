@@ -3189,6 +3189,180 @@ async def b26_playbook_storage_seed_and_scheduler_target() -> str:
     return "verified seed playbook guard, publish versioning, monotonic run seq, HITL approval state, & scheduler target_type=playbook"
 
 
+async def b27_ioc_extractor_refang_and_false_positive_guards() -> str:
+    from bridge.ioc_extractor import extract_iocs, normalize_artifact_value, refang_text
+
+    # 1. Refang defanged protocols/dots/brackets
+    sample = (
+        "排查发现主机 10.24.8.41 访问 hxxps://evil-c2[.]example[.]net/stage.bin "
+        "与 198[.]51[.]100[.]77，邮箱 attacker[at]evil-c2[.]example[.]net，"
+        "SHA256=44d88612fea8a8f36de82e1278abb02f44d88612fea8a8f36de82e1278abb02f，"
+        "漏洞 CVE-2024-3400；忽略版本 v1.2.3.4、脚本 config.yaml / run.exe / app.py。"
+    )
+    refanged = refang_text(sample)
+    assert "https://evil-c2.example.net/stage.bin" in refanged, refanged
+    assert "198.51.100.77" in refanged, refanged
+    assert "attacker@evil-c2.example.net" in refanged, refanged
+
+    # 2. Extract and check types, internal/external flags, & false-positive suppression
+    iocs = extract_iocs(sample, source="unit_test")
+    by_type: Dict[str, List[Dict[str, Any]]] = {}
+    for item in iocs:
+        by_type.setdefault(item["artifact_type"], []).append(item)
+
+    ips = {x["normalized_value"]: x for x in by_type.get("ipv4", [])}
+    assert "10.24.8.41" in ips and ips["10.24.8.41"]["is_internal"] is True, ips
+    assert "198.51.100.77" in ips and ips["198.51.100.77"]["is_internal"] is False, ips
+    assert "1.2.3.4" not in ips, f"Software version v1.2.3.4 should not be extracted as IPv4: {ips}"
+
+    domains = {x["normalized_value"] for x in by_type.get("domain", [])}
+    assert "evil-c2.example.net" in domains, domains
+    for fp in ("config.yaml", "run.exe", "app.py"):
+        assert fp not in domains, f"File extension false positive extracted: {fp}"
+
+    assert any(x["normalized_value"] == "CVE-2024-3400" for x in by_type.get("cve", [])), by_type
+    assert any(
+        x["normalized_value"] == "44d88612fea8a8f36de82e1278abb02f44d88612fea8a8f36de82e1278abb02f"
+        for x in by_type.get("sha256", [])
+    ), by_type
+    assert any(x["normalized_value"] == "attacker@evil-c2.example.net" for x in by_type.get("email", [])), by_type
+
+    # 3. Normalization determinism
+    assert normalize_artifact_value("domain", "Evil-C2[.]Example[.]Net.") == ("evil-c2.example.net", False)
+    assert normalize_artifact_value("cve", "cve-2024-3400") == ("CVE-2024-3400", False)
+    return f"verified refang, {len(iocs)} extracted IOCs across 6+ types, internal/external flags, & zero version/file false positives"
+
+
+async def b28_incident_state_machine_folding_correlation_and_mock_parity() -> str:
+    from bridge.incident_service import IncidentService
+
+    with tempfile.TemporaryDirectory(prefix="vrf-inc-b28-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            svc = IncidentService(st)
+
+            # 1. Seed integrity: 2 seed incidents & 4 seed alerts
+            inc_list = svc.list_incidents()["items"]
+            inc_ids = {i["id"] for i in inc_list}
+            assert {"seed-inc-powershell-c2", "seed-inc-waf-sqli"}.issubset(inc_ids), inc_ids
+
+            alt_list = svc.list_alerts()["items"]
+            alt_ids = {a["id"] for a in alt_list}
+            assert {
+                "seed-alt-edr-ps-001",
+                "seed-alt-siem-c2-002",
+                "seed-alt-waf-sqli-003",
+                "seed-alt-dns-tunnel-004",
+            }.issubset(alt_ids), alt_ids
+
+            # 2. Alert fingerprint folding + severity escalation
+            sc1, alt1, folded1, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-测试折叠告警",
+                    "source": "EDR",
+                    "severity": "high",
+                    "rule_id": "vrf-rule-fold",
+                    "asset": "srv-b28-01",
+                    "src_ip": "10.9.9.10",
+                    "dst_ip": "198.51.100.88",
+                    "description": "外联 hxxp://198[.]51[.]100[.]88/beacon",
+                }
+            )
+            assert sc1 == 201 and folded1 is False and alt1["hit_count"] == 1
+            sc2, alt2, folded2, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-测试折叠告警",
+                    "source": "EDR",
+                    "severity": "critical",
+                    "rule_id": "vrf-rule-fold",
+                    "asset": "srv-b28-01",
+                    "src_ip": "10.9.9.10",
+                    "dst_ip": "198.51.100.88",
+                    "description": "二次触发外联",
+                }
+            )
+            assert sc2 == 200 and folded2 is True and alt2["id"] == alt1["id"]
+            assert alt2["hit_count"] == 2 and alt2["severity"] == "critical"
+
+            # 3. Promote alert -> incident + auto IOC extraction + cross-incident correlation
+            promo_inc, _promo_alt = svc.promote_alert(alt1["id"], operator="vrf-admin")
+            inc_id = promo_inc["id"]
+            det = svc.get_incident_detail(inc_id)
+            assert any(art["normalized_value"] == "198.51.100.88" for art in det["artifacts"]), det["artifacts"]
+
+            inc2 = svc.create_incident(
+                {
+                    "title": "vrf-跨事件关联测试",
+                    "summary": "同一 C2 节点 198.51.100.88 再次命中",
+                    "severity": "high",
+                },
+                operator="vrf-admin",
+            )
+            det2 = svc.get_incident_detail(inc2["id"])
+            matched_art = next(
+                (art for art in det2["artifacts"] if art["normalized_value"] == "198.51.100.88"),
+                None,
+            )
+            assert matched_art is not None and matched_art["related_incident_count"] >= 1, matched_art
+
+            # 4. State machine guard: invalid open -> resolved rejected with 400 BAD_REQUEST
+            rejected = False
+            try:
+                svc.update_incident(inc_id, {"status": "resolved"}, operator="vrf-admin")
+            except PlatformApiError as exc:
+                rejected = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+            assert rejected, "Invalid transition open -> resolved must return 400 BAD_REQUEST"
+
+            # Valid transitions: open -> triaging -> resolved -> closed
+            svc.update_incident(inc_id, {"status": "triaging"}, operator="vrf-admin")
+            svc.update_incident(inc_id, {"status": "resolved", "resolution_summary": "已封禁"}, operator="vrf-admin")
+            closed = svc.update_incident(inc_id, {"status": "closed"}, operator="vrf-admin")
+            assert closed["status"] == "closed" and closed["closed_at"], closed
+
+            # Invalid closed -> resolved rejected with 400 BAD_REQUEST
+            closed_rej = False
+            try:
+                svc.update_incident(inc_id, {"status": "resolved"}, operator="vrf-admin")
+            except PlatformApiError as exc:
+                closed_rej = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+            assert closed_rej, "Invalid transition closed -> resolved must return 400 BAD_REQUEST"
+
+            # 5. Verdict + KB postmortem builder
+            svc.update_verdict(
+                inc2["id"],
+                {"verdict": "true_positive", "confidence": 0.92, "summary": "确认真实 C2 外联"},
+                operator="incident-triage",
+                actor_type="agent",
+            )
+            fname, md = svc.build_kb_archive_markdown(inc2["id"])
+            assert fname.endswith(".md") and "198.51.100.88" in md and "确认真实 C2 外联" in md
+
+    # 6. MockBridgeStore 1:1 parity check
+    from backend.mock_bridge import MockBridgeStore
+
+    mb = MockBridgeStore()
+    mb_svc = mb._ensure_mock_incidents()
+    mb_incs = mb_svc.list_incidents()
+    assert len(mb_incs["items"]) >= 2 and "summary" in mb_incs
+    _sc, mb_alt, _fld, _ = mb_svc.ingest_alert(
+        {"title": "vrf-mock-alert", "source": "WAF", "severity": "high", "src_ip": "203.0.113.55"},
+        operator="vrf-admin",
+    )
+    mb_pro_inc, _ = mb_svc.promote_alert(mb_alt["id"], operator="vrf-admin")
+    mb_det = mb_svc.get_incident_detail(mb_pro_inc["id"])
+    assert mb_det["incident"]["id"] == mb_pro_inc["id"]
+    assert any(a["normalized_value"] == "203.0.113.55" for a in mb_det["artifacts"])
+    return "verified seeds, alert folding, state machine guards, cross-incident IOC correlation, postmortem markdown, & MockBridge 1:1 parity"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -3221,6 +3395,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B24", "统一任务中心模板变量渲染、事件研判双变量守卫、600s/1800s 超时与并发 3 限流及 Cron 防重入调度", b24_task_center_templates_scheduler_and_timeouts),
         ("L4-B25", "剧本编排 14 类节点目录、DAG 环路/孤立节点校验与安全 AST 表达式沙箱拦截", b25_playbook_dsl_validation_and_safe_expr_sandbox),
         ("L4-B26", "剧本种子模板保护、版本快照、HITL 审批状态机与定时调度 target_type=playbook 闭环", b26_playbook_storage_seed_and_scheduler_target),
+        ("L4-B27", "IOC 自动提取器 defang 还原、6 类指标解析、内外网识别与版本号/文件后缀防误报", b27_ioc_extractor_refang_and_false_positive_guards),
+        ("L4-B28", "安全事件中心种子保护、告警指纹折叠、状态机非法流转拦截、跨事件 IOC 关联与 MockBridge 1:1 契约", b28_incident_state_machine_folding_correlation_and_mock_parity),
     ]
 
     results: List[BoundaryResult] = []

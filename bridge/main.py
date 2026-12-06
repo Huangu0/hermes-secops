@@ -53,8 +53,9 @@ from bridge.profile_distribution import (
     build_baseline_revisions,
     compute_upstream_diff,
 )
+from bridge.incident_service import VERDICT_OUTPUT_SCHEMA
 from bridge.scheduler_service import compute_next_runs, scheduler_service
-from bridge.storage import storage, validate_slug
+from bridge.storage import incident_service, storage, validate_slug
 from bridge.swarm_service import swarm_service
 from bridge.task_templates import (
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
@@ -577,6 +578,20 @@ async def create_conversation(
         source_id=body.source_id,
         initial_context=body.initial_context,
     )
+    if body.source_type == "incident" and body.source_id:
+        try:
+            incident_service.add_link(
+                body.source_id,
+                link_type="conversation",
+                target_id=conv["id"],
+                title=conv.get("title") or f"事件研判对话 ({body.profile})",
+                meta={"profile": body.profile},
+                operator=caller.user_id,
+                auto_advance_status="triaging",
+                timeline_summary=f"发起事件研判对话（智能体：{body.profile}，会话 {conv['id']}）",
+            )
+        except Exception:
+            pass
     return {"conversation": conv}
 
 
@@ -3222,4 +3237,485 @@ async def ws_playbook_run_stream(
         pass
     finally:
         playbook_event_bus.unsubscribe(run_id, q)
+
+
+# ==================== 11. Alert & Incident Hub (v5.0) ====================
+
+
+class BridgeAlertCreateBody(BaseModel):
+    id: Optional[str] = None
+    external_id: Optional[str] = None
+    fingerprint: Optional[str] = None
+    source: str = "manual"
+    rule_id: str = ""
+    rule_name: str = ""
+    title: str
+    description: str = ""
+    severity: str = "medium"
+    asset: str = ""
+    src_ip: str = ""
+    dst_ip: str = ""
+    mitre_tactic: str = ""
+    mitre_technique: str = ""
+    raw_payload: Dict[str, Any] = {}
+    auto_promote: bool = False
+    dedup_key: Optional[str] = None
+
+
+class BridgeAlertPatchBody(BaseModel):
+    status: Optional[str] = None
+    severity: Optional[str] = None
+
+
+class BridgeAlertPromoteBody(BaseModel):
+    target_incident_id: Optional[str] = None
+    title: Optional[str] = None
+    category: Optional[str] = None
+    dedup_key: Optional[str] = None
+
+
+class BridgeIncidentCreateBody(BaseModel):
+    id: Optional[str] = None
+    title: str
+    summary: str = ""
+    category: str = "intrusion"
+    severity: str = "high"
+    priority: Optional[str] = None
+    source_type: str = "manual"
+    source_id: Optional[str] = None
+    dedup_key: Optional[str] = None
+    affected_assets: List[str] = []
+    mitre_techniques: List[str] = []
+    tags: List[str] = []
+    assignee: Optional[str] = None
+    raw_text: Optional[str] = None
+    artifacts: List[Dict[str, Any]] = []
+
+
+class BridgeIncidentPatchBody(BaseModel):
+    title: Optional[str] = None
+    summary: Optional[str] = None
+    category: Optional[str] = None
+    severity: Optional[str] = None
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assignee: Optional[str] = None
+    tags: Optional[List[str]] = None
+    affected_assets: Optional[List[str]] = None
+    resolution_summary: Optional[str] = None
+
+
+class BridgeIncidentCommentBody(BaseModel):
+    content: str
+    actor_type: str = "user"
+    event_type: str = "comment"
+
+
+class BridgeIncidentArtifactsBody(BaseModel):
+    artifacts: List[Dict[str, Any]] = []
+    actor_type: str = "user"
+
+
+class BridgeIncidentVerdictBody(BaseModel):
+    verdict: str
+    confidence: Optional[float] = None
+    recommended_severity: Optional[str] = None
+    summary: str
+    evidence: List[str] = []
+    recommended_actions: List[str] = []
+    extracted_iocs: List[Dict[str, Any]] = []
+    source_type: Optional[str] = None
+    source_id: Optional[str] = None
+    agent: Optional[str] = None
+
+
+class BridgeIncidentTriageBody(BaseModel):
+    mode: str = "single"  # single | swarm
+    agent: str = "incident-triage"
+    note: str = ""
+
+
+class BridgeIncidentRunPlaybookBody(BaseModel):
+    playbook_id: str = "tpl-pb-high-risk-triage"
+    variables: Dict[str, Any] = {}
+    selected_iocs: List[str] = []
+
+
+class BridgeIncidentArchiveKbBody(BaseModel):
+    kb_id: str = "kb-soc-runbooks"
+
+
+async def _watch_triage_task_and_sync_verdict(
+    incident_id: str,
+    task_id: str,
+    agent_name: str,
+) -> None:
+    try:
+        finished = await runs_service.wait_for_run(task_id, timeout_sec=180.0)
+        if not finished or finished.get("status") != "succeeded":
+            return
+        res_json = finished.get("result_json")
+        res_text = str(finished.get("result_text") or "").strip()
+        if isinstance(res_json, dict) and res_json.get("verdict"):
+            raw_v = str(res_json.get("verdict")).lower()
+            mapped_v = (
+                "true_positive"
+                if raw_v in ("malicious", "true_positive", "confirmed")
+                else ("false_positive" if raw_v in ("false_positive", "benign") else "suspicious")
+            )
+            incident_service.update_verdict(
+                incident_id,
+                {
+                    "verdict": mapped_v,
+                    "confidence": res_json.get("confidence", 0.85),
+                    "recommended_severity": res_json.get("recommended_severity"),
+                    "summary": str(res_json.get("summary") or res_text or "单次任务研判完成"),
+                    "evidence": res_json.get("evidence") or [],
+                    "recommended_actions": res_json.get("recommended_actions") or [],
+                    "extracted_iocs": res_json.get("extracted_iocs") or [],
+                    "source_type": "task",
+                    "source_id": task_id,
+                    "agent": agent_name,
+                },
+                operator=agent_name,
+                actor_type="agent",
+            )
+        elif res_text:
+            incident_service.add_comment(
+                incident_id,
+                content=f"单次研判任务 [{task_id}] 已完成：{res_text[:500]}",
+                operator=agent_name,
+                actor_type="agent",
+                event_type="agent_finding",
+            )
+    except Exception as exc:
+        logger.debug("Triage task sync skipped for %s/%s: %s", incident_id, task_id, exc)
+
+
+@app.get("/api/v1/alerts")
+async def list_alerts_route(
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    source: Optional[str] = None,
+    incident_id: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=300),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return incident_service.list_alerts(
+        status=status,
+        severity=severity,
+        source=source,
+        incident_id=incident_id,
+        q=q,
+        limit=limit,
+    )
+
+
+@app.post("/api/v1/alerts")
+async def create_alert_route(
+    body: BridgeAlertCreateBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    status_code, alert, folded, promoted_inc = incident_service.ingest_alert(
+        body.model_dump(exclude_none=True),
+        operator=caller.user_id,
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "alert": alert,
+            "folded": folded,
+            "incident": promoted_inc,
+        },
+    )
+
+
+@app.get("/api/v1/alerts/{alert_id}")
+async def get_alert_route(
+    alert_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {"alert": incident_service.get_alert(alert_id)}
+
+
+@app.patch("/api/v1/alerts/{alert_id}")
+async def patch_alert_route(
+    alert_id: str,
+    body: BridgeAlertPatchBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = incident_service.update_alert(
+        alert_id, status=body.status, severity=body.severity
+    )
+    return {"alert": updated}
+
+
+@app.post("/api/v1/alerts/{alert_id}/promote")
+async def promote_alert_route(
+    alert_id: str,
+    body: BridgeAlertPromoteBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    inc, alt = incident_service.promote_alert(
+        alert_id,
+        target_incident_id=body.target_incident_id,
+        title=body.title,
+        category=body.category,
+        dedup_key=body.dedup_key,
+        operator=caller.user_id,
+    )
+    return JSONResponse(status_code=201, content={"incident": inc, "alert": alt})
+
+
+@app.get("/api/v1/incidents")
+async def list_incidents_route(
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    verdict: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=300),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return incident_service.list_incidents(
+        status=status,
+        severity=severity,
+        verdict=verdict,
+        q=q,
+        limit=limit,
+    )
+
+
+@app.post("/api/v1/incidents")
+async def create_incident_route(
+    body: BridgeIncidentCreateBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    created = incident_service.create_incident(
+        body.model_dump(exclude_none=True),
+        operator=caller.user_id,
+    )
+    return JSONResponse(status_code=201, content={"incident": created})
+
+
+@app.get("/api/v1/incidents/{incident_id}")
+async def get_incident_detail_route(
+    incident_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return incident_service.get_incident_detail(incident_id)
+
+
+@app.get("/api/v1/incidents/{incident_id}/deeplink-context")
+async def get_incident_deeplink_context_route(
+    incident_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return incident_service.build_deeplink_context(incident_id)
+
+
+@app.patch("/api/v1/incidents/{incident_id}")
+async def patch_incident_route(
+    incident_id: str,
+    body: BridgeIncidentPatchBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = incident_service.update_incident(
+        incident_id,
+        body.model_dump(exclude_unset=True),
+        operator=caller.user_id,
+    )
+    return {"incident": updated}
+
+
+@app.post("/api/v1/incidents/{incident_id}/comments")
+async def add_incident_comment_route(
+    incident_id: str,
+    body: BridgeIncidentCommentBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    res = incident_service.add_comment(
+        incident_id,
+        content=body.content,
+        operator=caller.user_id,
+        actor_type=body.actor_type or "user",
+        event_type=body.event_type or "comment",
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/artifacts")
+async def upsert_incident_artifacts_route(
+    incident_id: str,
+    body: BridgeIncidentArtifactsBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    res = incident_service.upsert_artifacts(
+        incident_id,
+        body.artifacts,
+        operator=caller.user_id,
+        actor_type=body.actor_type or "user",
+    )
+    return res
+
+
+@app.post("/api/v1/incidents/{incident_id}/verdict")
+async def update_incident_verdict_route(
+    incident_id: str,
+    body: BridgeIncidentVerdictBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = incident_service.update_verdict(
+        incident_id,
+        body.model_dump(exclude_none=True),
+        operator=body.agent or caller.user_id,
+        actor_type="agent" if body.agent else "user",
+    )
+    return {"incident": updated}
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/triage")
+async def incident_action_triage_route(
+    incident_id: str,
+    body: BridgeIncidentTriageBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    detail = incident_service.get_incident_detail(incident_id)
+    inc = detail["incident"]
+    arts = detail["artifacts"]
+    ctx_block = incident_service.build_deeplink_context(incident_id)["context_markdown"]
+    extra_note = f"\n\n### 值班补充要求\n{body.note.strip()}" if body.note.strip() else ""
+    mode = (body.mode or "single").strip().lower()
+
+    if mode == "swarm":
+        swarm = await swarm_service.create_swarm(
+            {
+                "title": f"事件会诊 · {inc['title']}"[:80],
+                "goal": f"围绕安全事件 {inc['id']} 开展多智能体联合研判，输出是否真实威胁、影响范围与处置建议。",
+                "background": ctx_block + extra_note,
+                "mission_type": "incident_triage",
+                "source_type": "incident",
+                "source_id": inc["id"],
+                "related_objects": [a["value"] for a in arts[:8]],
+                "workers": [
+                    {"profile": "incident-triage", "focus": "分析攻击链与 IOC 威胁定性"},
+                    {"profile": "sec-product-ops", "focus": "排查边界 WAF/EDR 策略与封禁方案"},
+                ],
+                "verifier": "biz-consult",
+                "synthesizer": "incident-triage",
+            },
+            creator_id=caller.user_id,
+        )
+        link = incident_service.add_link(
+            incident_id,
+            link_type="swarm",
+            target_id=swarm["id"],
+            title=swarm.get("title") or f"事件会诊 {swarm['id']}",
+            meta={"mode": "swarm"},
+            operator=caller.user_id,
+            auto_advance_status="triaging",
+            timeline_summary=f"发起多智能体联合会诊（Swarm: {swarm['id']}）",
+        )
+        return JSONResponse(status_code=201, content={"mode": "swarm", "swarm": swarm, "link": link})
+
+    # Single-shot AI triage task
+    agent_name = (body.agent or "incident-triage").strip()
+    _, rec, _ = runs_service.submit_single_task(
+        user_id=caller.user_id,
+        agent=agent_name,
+        title=f"事件研判 · {inc['title']}"[:80],
+        goal=ctx_block + extra_note,
+        boundaries="仅执行只读查询与威胁情报核验，严禁擅自下发封禁或隔离变更。",
+        output_schema=VERDICT_OUTPUT_SCHEMA,
+        trigger_source="incident",
+    )
+    task_id = rec["task_id"]
+    link = incident_service.add_link(
+        incident_id,
+        link_type="task",
+        target_id=task_id,
+        title=rec.get("title") or f"AI 研判任务 {task_id}",
+        meta={"mode": "single", "agent": agent_name},
+        operator=caller.user_id,
+        auto_advance_status="triaging",
+        timeline_summary=f"发起单次 AI 研判任务（智能体：{agent_name}，任务 {task_id}）",
+    )
+    asyncio.create_task(_watch_triage_task_and_sync_verdict(incident_id, task_id, agent_name))
+    return JSONResponse(
+        status_code=201,
+        content={"mode": "single", "task": task_record_to_run(rec), "link": link},
+    )
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/run-playbook")
+async def incident_action_run_playbook_route(
+    incident_id: str,
+    body: BridgeIncidentRunPlaybookBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    detail = incident_service.get_incident_detail(incident_id)
+    inc = detail["incident"]
+    arts = detail["artifacts"]
+    pb = storage.get_playbook(body.playbook_id)
+
+    ext_ips = [a["value"] for a in arts if a["artifact_type"] == "ipv4" and not a["is_internal"]]
+    hosts = inc["affected_assets"] or [a["value"] for a in arts if a["is_internal"]]
+    ioc_list = body.selected_iocs or [a["value"] for a in arts if not a["is_internal"]][:10] or [a["value"] for a in arts][:10]
+
+    merged_vars: Dict[str, Any] = {
+        "incident_id": inc["id"],
+        "alert_id": inc["source_id"] or inc["id"],
+        "severity": inc["severity"].upper(),
+        "src_ip": ext_ips[0] if ext_ips else (arts[0]["value"] if arts else "185.220.101.42"),
+        "host": hosts[0] if hosts else "prod-app-07.corp.local",
+        "ioc": ext_ips[0] if ext_ips else (ioc_list[0] if ioc_list else "185.220.101.42"),
+        "ioc_list": ioc_list,
+        **(body.variables or {}),
+    }
+
+    run = await playbook_runtime.start_run(
+        pb["id"],
+        variables=merged_vars,
+        trigger_source="incident",
+        creator_id=caller.user_id,
+    )
+    link = incident_service.add_link(
+        incident_id,
+        link_type="playbook_run",
+        target_id=run["id"],
+        title=f"{pb['name']} ({run['id']})",
+        meta={"playbook_id": pb["id"], "playbook_name": pb["name"]},
+        operator=caller.user_id,
+        auto_advance_status="containing",
+        timeline_summary=f"触发处置剧本 [{pb['name']}]（运行 ID：{run['id']}）",
+    )
+    # Sync any approvals already created during initial workflow startup
+    for apr in storage.list_playbook_approvals(run_id=run["id"]):
+        incident_service.on_playbook_approval_created(run["id"], apr)
+    return JSONResponse(status_code=201, content={"run": run, "link": link})
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/archive-kb")
+async def incident_action_archive_kb_route(
+    incident_id: str,
+    body: BridgeIncidentArchiveKbBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    filename, md_content = incident_service.build_kb_archive_markdown(incident_id)
+    safe_name = storage.normalize_md_filename(filename, auto_append_ext=True)
+    doc = await openviking_client.upload_document(
+        body.kb_id, safe_name, md_content.encode("utf-8")
+    )
+    doc_uri = str(doc.get("uri") or doc.get("id") or safe_name)
+    link = incident_service.add_link(
+        incident_id,
+        link_type="kb_doc",
+        target_id=doc_uri,
+        title=f"复盘报告：{safe_name}",
+        meta={"kb_id": body.kb_id, "filename": safe_name},
+        operator=caller.user_id,
+        timeline_summary=f"事件复盘报告已归档至知识库 [{body.kb_id}]（{safe_name}）",
+    )
+    return JSONResponse(status_code=201, content={"document": doc, "link": link})
+
 

@@ -34,6 +34,13 @@ BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:3000")
 SEED_PROFILES = ["incident-triage", "sec-product-ops", "biz-consult"]
 SEED_KBS = ["kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"]
 SEED_PLAYBOOKS = ["tpl-pb-high-risk-triage", "tpl-pb-batch-ioc-hunt"]
+SEED_INCIDENTS = ["seed-inc-powershell-c2", "seed-inc-waf-sqli"]
+SEED_ALERTS = [
+    "seed-alt-edr-ps-001",
+    "seed-alt-siem-c2-002",
+    "seed-alt-waf-sqli-003",
+    "seed-alt-dns-tunnel-004",
+]
 
 # Lightweight source-to-domain mapping aligned with .verification/features.md
 DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
@@ -103,6 +110,26 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "src/components/PlanExportModal.vue",
             "src/services/googleDrive.ts",
             "src/data/integrationPlanV12.ts",
+        ],
+        ["L0", "L1", "L3", "L4"],
+    ),
+    (
+        "incidents",
+        [
+            "bridge/ioc_extractor.py",
+            "bridge/incident_service.py",
+            "bridge/storage.py",
+            "bridge/main.py",
+            "bridge/mcp_gateway.py",
+            "bridge/local_mcp_gateway.py",
+            "bridge/playbook_runtime.py",
+            "backend/main.py",
+            "backend/mock_bridge.py",
+            "backend/platform_deps.py",
+            "src/api/endpoints.ts",
+            "src/components/incidents/",
+            "src/components/ChatWorkspace.vue",
+            "src/App.vue",
         ],
         ["L0", "L1", "L3", "L4"],
     ),
@@ -620,6 +647,8 @@ def cmd_cleanup() -> int:
         "playbooks": 0,
         "playbook_runs": 0,
         "playbook_approvals": 0,
+        "alerts": 0,
+        "incidents": 0,
         "shared_skills": 0,
         "kbs": 0,
         "kb_docs": 0,
@@ -657,8 +686,14 @@ def cmd_cleanup() -> int:
             f.unlink(missing_ok=True)
             removed["shared_skills"] += 1
 
-    # 3. Clean vrf- records in SQLite without ever touching default seed KBs/profiles/playbooks
-    seed_check: Dict[str, Any] = {"profiles_ok": False, "kbs_ok": False, "playbooks_ok": False}
+    # 3. Clean vrf- records in SQLite without ever touching default seed KBs/profiles/playbooks/incidents/alerts
+    seed_check: Dict[str, Any] = {
+        "profiles_ok": False,
+        "kbs_ok": False,
+        "playbooks_ok": False,
+        "incidents_ok": False,
+        "alerts_ok": False,
+    }
     if DB_PATH.exists():
         conn = sqlite3.connect(str(DB_PATH))
         try:
@@ -789,7 +824,14 @@ def cmd_cleanup() -> int:
                             shutil.rmtree(kb_res_dir, ignore_errors=True)
                         continue
                     docs = kb.get("documents") or []
-                    kept = [d for d in docs if not str(d.get("filename", "")).startswith("vrf-")]
+                    kept = [
+                        d
+                        for d in docs
+                        if not (
+                            str(d.get("filename", "")).startswith("vrf-")
+                            or "vrf-" in str(d.get("filename", "")).lower()
+                        )
+                    ]
                     if len(kept) != len(docs):
                         removed["kb_docs"] += len(docs) - len(kept)
                         kb["documents"] = kept
@@ -847,6 +889,99 @@ def cmd_cleanup() -> int:
             else:
                 seed_check["playbooks_ok"] = True
 
+            # Clean vrf- incidents, alerts, artifacts, timeline & links (never touch seed incidents/alerts)
+            has_inc_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incidents'"
+            ).fetchone()
+            if has_inc_tbl:
+                cur.execute(
+                    "SELECT id FROM incidents WHERE (id LIKE 'vrf-%' OR title LIKE '%vrf-%' OR source_id LIKE 'vrf-%') AND id NOT IN (?, ?)",
+                    tuple(SEED_INCIDENTS),
+                )
+                vrf_inc_ids = [r[0] for r in cur.fetchall()]
+                if vrf_inc_ids:
+                    iph = ",".join("?" for _ in vrf_inc_ids)
+                    # Also clean playbook runs linked exclusively to vrf- incidents
+                    has_links_tbl = cur.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incident_links'"
+                    ).fetchone()
+                    if has_links_tbl:
+                        cur.execute(
+                            f"SELECT target_id, meta_json FROM incident_links WHERE incident_id IN ({iph}) AND link_type = 'kb_doc'",
+                            vrf_inc_ids,
+                        )
+                        vrf_kb_filenames: Set[str] = set()
+                        for _tid, mjson in cur.fetchall():
+                            try:
+                                meta_obj = json.loads(mjson or "{}")
+                                if isinstance(meta_obj, dict) and meta_obj.get("filename"):
+                                    vrf_kb_filenames.add(str(meta_obj["filename"]))
+                            except Exception:
+                                pass
+                        if vrf_kb_filenames:
+                            kb_row = cur.execute(
+                                "SELECT value FROM kv_state WHERE key = 'knowledge_bases'"
+                            ).fetchone()
+                            if kb_row:
+                                kbs_json = json.loads(kb_row[0])
+                                kb_changed = False
+                                for kb_obj in kbs_json:
+                                    docs_list = kb_obj.get("documents") or []
+                                    kept_docs = [
+                                        d
+                                        for d in docs_list
+                                        if str(d.get("filename", "")) not in vrf_kb_filenames
+                                    ]
+                                    if len(kept_docs) != len(docs_list):
+                                        removed["kb_docs"] += len(docs_list) - len(kept_docs)
+                                        kb_obj["documents"] = kept_docs
+                                        kb_changed = True
+                                if kb_changed:
+                                    cur.execute(
+                                        "UPDATE kv_state SET value = ? WHERE key = 'knowledge_bases'",
+                                        (json.dumps(kbs_json, ensure_ascii=False),),
+                                    )
+                    if has_links_tbl and has_pb_tbl:
+                        cur.execute(
+                            f"SELECT target_id FROM incident_links WHERE incident_id IN ({iph}) AND link_type = 'playbook_run'",
+                            vrf_inc_ids,
+                        )
+                        linked_runs = [r[0] for r in cur.fetchall() if r[0]]
+                        if linked_runs:
+                            lph = ",".join("?" for _ in linked_runs)
+                            cur.execute(f"DELETE FROM playbook_approvals WHERE run_id IN ({lph})", linked_runs)
+                            removed["playbook_approvals"] += max(0, cur.rowcount)
+                            cur.execute(f"DELETE FROM playbook_step_logs WHERE run_id IN ({lph})", linked_runs)
+                            cur.execute(f"DELETE FROM playbook_runs WHERE id IN ({lph})", linked_runs)
+                            removed["playbook_runs"] += max(0, cur.rowcount)
+                    for child_tbl in ("incident_artifacts", "incident_timeline", "incident_links"):
+                        if cur.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (child_tbl,)
+                        ).fetchone():
+                            cur.execute(f"DELETE FROM {child_tbl} WHERE incident_id IN ({iph})", vrf_inc_ids)
+                    cur.execute(f"DELETE FROM incidents WHERE id IN ({iph})", vrf_inc_ids)
+                    removed["incidents"] += max(0, cur.rowcount)
+                cur.execute("SELECT id FROM incidents")
+                inc_ids = {r[0] for r in cur.fetchall()}
+                seed_check["incidents_ok"] = set(SEED_INCIDENTS).issubset(inc_ids)
+            else:
+                seed_check["incidents_ok"] = True
+
+            has_alt_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alerts'"
+            ).fetchone()
+            if has_alt_tbl:
+                cur.execute(
+                    "DELETE FROM alerts WHERE (id LIKE 'vrf-%' OR title LIKE '%vrf-%' OR rule_id LIKE 'vrf-%' OR fingerprint LIKE 'vrf-%') AND id NOT IN (?, ?, ?, ?)",
+                    tuple(SEED_ALERTS),
+                )
+                removed["alerts"] += max(0, cur.rowcount)
+                cur.execute("SELECT id FROM alerts")
+                alt_ids = {r[0] for r in cur.fetchall()}
+                seed_check["alerts_ok"] = set(SEED_ALERTS).issubset(alt_ids)
+            else:
+                seed_check["alerts_ok"] = True
+
             conn.commit()
         finally:
             conn.close()
@@ -890,6 +1025,8 @@ def cmd_cleanup() -> int:
         and seed_check["kbs_ok"]
         and seed_check["catalog_ok"]
         and seed_check["playbooks_ok"]
+        and seed_check["incidents_ok"]
+        and seed_check["alerts_ok"]
     )
     report = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),

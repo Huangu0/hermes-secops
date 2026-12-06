@@ -359,7 +359,7 @@ watch(activeConvId, (id) => {
 
 async function createConversation(
   profileName?: string,
-  sourceType: 'manual' | 'alert' | 'ticket' = 'manual',
+  sourceType: 'manual' | 'alert' | 'ticket' | 'incident' = 'manual',
   sourceId?: string
 ): Promise<ConversationItem | null> {
   const target = profileName || selectedNewAgent.value || agents.value[0]?.name;
@@ -429,9 +429,9 @@ async function ensureInitialized(initialProfile?: string | null) {
 
       const params = new URLSearchParams(window.location.search);
       const dlAgent = params.get('agent');
-      const dlType = params.get('source_type') as 'alert' | 'ticket' | null;
+      const dlType = params.get('source_type') as 'alert' | 'ticket' | 'incident' | null;
       const dlId = params.get('source_id');
-      if (dlType && dlId && (dlType === 'alert' || dlType === 'ticket')) {
+      if (dlType && dlId && (dlType === 'alert' || dlType === 'ticket' || dlType === 'incident')) {
         const targetProfile =
           dlAgent && agents.value.some((a) => a.name === dlAgent)
             ? dlAgent

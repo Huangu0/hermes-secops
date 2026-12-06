@@ -2176,3 +2176,351 @@ async def ws_playbook_run(
                 )
         await websocket.close()
 
+
+# ==================== 11. Alert & Incident Hub (v5.0 — Single-Admin) ====================
+
+
+class AlertCreateBody(BaseModel):
+    id: Optional[str] = None
+    external_id: Optional[str] = None
+    fingerprint: Optional[str] = None
+    source: str = "manual"
+    rule_id: str = ""
+    rule_name: str = ""
+    title: str
+    description: str = ""
+    severity: str = "medium"
+    asset: str = ""
+    src_ip: str = ""
+    dst_ip: str = ""
+    mitre_tactic: str = ""
+    mitre_technique: str = ""
+    raw_payload: Dict[str, Any] = {}
+    auto_promote: bool = False
+    dedup_key: Optional[str] = None
+
+
+class AlertPatchBody(BaseModel):
+    status: Optional[str] = None
+    severity: Optional[str] = None
+
+
+class AlertPromoteBody(BaseModel):
+    target_incident_id: Optional[str] = None
+    title: Optional[str] = None
+    category: Optional[str] = None
+    dedup_key: Optional[str] = None
+
+
+class IncidentCreateBody(BaseModel):
+    id: Optional[str] = None
+    title: str
+    summary: str = ""
+    category: str = "intrusion"
+    severity: str = "high"
+    priority: Optional[str] = None
+    source_type: str = "manual"
+    source_id: Optional[str] = None
+    dedup_key: Optional[str] = None
+    affected_assets: List[str] = []
+    mitre_techniques: List[str] = []
+    tags: List[str] = []
+    assignee: Optional[str] = None
+    raw_text: Optional[str] = None
+    artifacts: List[Dict[str, Any]] = []
+
+
+class IncidentPatchBody(BaseModel):
+    title: Optional[str] = None
+    summary: Optional[str] = None
+    category: Optional[str] = None
+    severity: Optional[str] = None
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assignee: Optional[str] = None
+    tags: Optional[List[str]] = None
+    affected_assets: Optional[List[str]] = None
+    resolution_summary: Optional[str] = None
+
+
+class IncidentCommentBody(BaseModel):
+    content: str
+    actor_type: str = "user"
+    event_type: str = "comment"
+
+
+class IncidentArtifactsBody(BaseModel):
+    artifacts: List[Dict[str, Any]] = []
+    actor_type: str = "user"
+
+
+class IncidentVerdictBody(BaseModel):
+    verdict: str
+    confidence: Optional[float] = None
+    recommended_severity: Optional[str] = None
+    summary: str
+    evidence: List[str] = []
+    recommended_actions: List[str] = []
+    extracted_iocs: List[Dict[str, Any]] = []
+    source_type: Optional[str] = None
+    source_id: Optional[str] = None
+    agent: Optional[str] = None
+
+
+class IncidentTriageBody(BaseModel):
+    mode: str = "single"
+    agent: str = "incident-triage"
+    note: str = ""
+
+
+class IncidentRunPlaybookBody(BaseModel):
+    playbook_id: str = "tpl-pb-high-risk-triage"
+    variables: Dict[str, Any] = {}
+    selected_iocs: List[str] = []
+
+
+class IncidentArchiveKbBody(BaseModel):
+    kb_id: str = "kb-soc-runbooks"
+
+
+@app.get("/api/v1/alerts")
+async def list_alerts_api(
+    request: Request,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    source: Optional[str] = None,
+    incident_id: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=300),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/alerts", user)
+    return mock_bridge._ensure_mock_incidents().list_alerts(
+        status=status, severity=severity, source=source, incident_id=incident_id, q=q, limit=limit
+    )
+
+
+@app.post("/api/v1/alerts")
+async def create_alert_api(
+    request: Request,
+    body: AlertCreateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/alerts", user)
+    st, alert, folded, promoted_inc = mock_bridge._ensure_mock_incidents().ingest_alert(
+        body.model_dump(exclude_none=True), operator=user.user_id
+    )
+    return JSONResponse(
+        status_code=st,
+        content={"alert": alert, "folded": folded, "incident": promoted_inc},
+    )
+
+
+@app.get("/api/v1/alerts/{alert_id}")
+async def get_alert_api(
+    request: Request,
+    alert_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}", user)
+    return {"alert": mock_bridge._ensure_mock_incidents().get_alert(alert_id)}
+
+
+@app.patch("/api/v1/alerts/{alert_id}")
+async def patch_alert_api(
+    request: Request,
+    alert_id: str,
+    body: AlertPatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}", user)
+    updated = mock_bridge._ensure_mock_incidents().update_alert(
+        alert_id, status=body.status, severity=body.severity
+    )
+    return {"alert": updated}
+
+
+@app.post("/api/v1/alerts/{alert_id}/promote")
+async def promote_alert_api(
+    request: Request,
+    alert_id: str,
+    body: AlertPromoteBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/alerts/{alert_id}/promote", user)
+    inc, alt = mock_bridge._ensure_mock_incidents().promote_alert(
+        alert_id,
+        target_incident_id=body.target_incident_id,
+        title=body.title,
+        category=body.category,
+        dedup_key=body.dedup_key,
+        operator=user.user_id,
+    )
+    return JSONResponse(status_code=201, content={"incident": inc, "alert": alt})
+
+
+@app.get("/api/v1/incidents")
+async def list_incidents_api(
+    request: Request,
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    verdict: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(default=100, ge=1, le=300),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents", user)
+    return mock_bridge._ensure_mock_incidents().list_incidents(
+        status=status, severity=severity, verdict=verdict, q=q, limit=limit
+    )
+
+
+@app.post("/api/v1/incidents")
+async def create_incident_api(
+    request: Request,
+    body: IncidentCreateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents", user)
+    created = mock_bridge._ensure_mock_incidents().create_incident(
+        body.model_dump(exclude_none=True), operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content={"incident": created})
+
+
+@app.get("/api/v1/incidents/{incident_id}")
+async def get_incident_detail_api(
+    request: Request,
+    incident_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}", user)
+    return mock_bridge._ensure_mock_incidents().get_incident_detail(incident_id)
+
+
+@app.patch("/api/v1/incidents/{incident_id}")
+async def patch_incident_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentPatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}", user)
+    updated = mock_bridge._ensure_mock_incidents().update_incident(
+        incident_id, body.model_dump(exclude_unset=True), operator=user.user_id
+    )
+    return {"incident": updated}
+
+
+@app.post("/api/v1/incidents/{incident_id}/comments")
+async def add_incident_comment_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentCommentBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/comments", user)
+    res = mock_bridge._ensure_mock_incidents().add_comment(
+        incident_id,
+        content=body.content,
+        operator=user.user_id,
+        actor_type=body.actor_type or "user",
+        event_type=body.event_type or "comment",
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/artifacts")
+async def upsert_incident_artifacts_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentArtifactsBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/artifacts", user)
+    return mock_bridge._ensure_mock_incidents().upsert_artifacts(
+        incident_id,
+        body.artifacts,
+        operator=user.user_id,
+        actor_type=body.actor_type or "user",
+    )
+
+
+@app.post("/api/v1/incidents/{incident_id}/verdict")
+async def update_incident_verdict_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentVerdictBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/verdict", user)
+    updated = mock_bridge._ensure_mock_incidents().update_verdict(
+        incident_id,
+        body.model_dump(exclude_none=True),
+        operator=body.agent or user.user_id,
+        actor_type="agent" if body.agent else "user",
+    )
+    return {"incident": updated}
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/triage")
+async def incident_action_triage_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentTriageBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/triage", user)
+    res = mock_bridge.trigger_mock_incident_triage(
+        incident_id, mode=body.mode, agent=body.agent, note=body.note, user=user
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/run-playbook")
+async def incident_action_run_playbook_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentRunPlaybookBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/run-playbook", user)
+    res = mock_bridge.trigger_mock_incident_playbook(
+        incident_id,
+        playbook_id=body.playbook_id,
+        variables=body.variables,
+        selected_iocs=body.selected_iocs,
+        operator=user.user_id,
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/actions/archive-kb")
+async def incident_action_archive_kb_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentArchiveKbBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/archive-kb", user)
+    res = mock_bridge.archive_mock_incident_kb(
+        incident_id, kb_id=body.kb_id, operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content=res)
+
+

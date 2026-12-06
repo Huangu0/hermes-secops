@@ -27,6 +27,7 @@ export interface ViewQuickPrompt {
 
 export const VIEW_LABELS: Record<ViewId, string> = {
   chat: '对话',
+  incidents: '事件中心',
   tasks: '任务',
   playbooks: '剧本编排',
   agents: '智能体',
@@ -442,6 +443,24 @@ export function getQuickPromptsForView(viewId: ViewId): ViewQuickPrompt[] {
           id: 'model-snapshot',
           label: '梳理配置变更与回滚策略',
           prompt: '请根据当前页面的配置快照或变更记录，评估近期高风险变更并说明回滚注意事项。',
+        },
+      ];
+    case 'incidents':
+      return [
+        {
+          id: 'inc-triage',
+          label: '研判当前安全事件',
+          prompt: '请结合当前事件中心展示的事件摘要、IOC 证据与关联告警，判断是否为真实威胁并给出优先级和处置建议。',
+        },
+        {
+          id: 'inc-ioc',
+          label: '梳理 IOC 与关联排查路径',
+          prompt: '请针对当前页面提取出的外网与内网 IOC 指标，列出需要优先核查的日志维度与边界封禁范围。',
+        },
+        {
+          id: 'inc-postmortem',
+          label: '起草事件复盘与根因总结',
+          prompt: '请根据当前事件的时间线与处置动作，整理一份结构化的根因分析与改进建议草稿。',
         },
       ];
     case 'chat':

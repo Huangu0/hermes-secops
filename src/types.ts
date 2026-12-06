@@ -1,5 +1,6 @@
 export type ViewId =
   | 'chat'
+  | 'incidents'
   | 'tasks'
   | 'playbooks'
   | 'agents'
@@ -274,7 +275,7 @@ export interface ConversationItem {
   profile: string;
   creator_id: string;
   title: string;
-  source_type: 'manual' | 'alert' | 'ticket';
+  source_type: 'manual' | 'alert' | 'ticket' | 'incident';
   source_id: string | null;
   archived: boolean;
   created_at: string;
@@ -1159,6 +1160,173 @@ export interface PendingPlaybookLaunch {
   draftDsl?: PlaybookDSL;
   prompt?: string;
 }
+
+// ==================== Alert & Incident Hub (v5.0) ====================
+
+export type AlertSeverity = 'critical' | 'high' | 'medium' | 'low';
+export type AlertStatus = 'new' | 'acknowledged' | 'promoted' | 'suppressed';
+export type IncidentStatus =
+  | 'open'
+  | 'triaging'
+  | 'containing'
+  | 'resolved'
+  | 'closed'
+  | 'false_positive';
+export type IncidentVerdictType =
+  | 'pending'
+  | 'true_positive'
+  | 'false_positive'
+  | 'benign_positive'
+  | 'suspicious';
+
+export interface ExtractedIocPreview {
+  artifact_type: string;
+  value: string;
+  normalized_value: string;
+  is_internal: boolean;
+  source: string;
+  reputation: string;
+}
+
+export interface AlertItem {
+  id: string;
+  external_id: string | null;
+  fingerprint: string;
+  source: string;
+  rule_id: string;
+  rule_name: string;
+  title: string;
+  description: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  asset: string;
+  src_ip: string;
+  dst_ip: string;
+  mitre_tactic: string;
+  mitre_technique: string;
+  hit_count: number;
+  incident_id: string | null;
+  raw_payload: Record<string, unknown>;
+  extracted_iocs: ExtractedIocPreview[];
+  first_seen_at: string;
+  last_seen_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertSummaryStats {
+  total: number;
+  new: number;
+  acknowledged: number;
+  promoted: number;
+  suppressed: number;
+}
+
+export interface IncidentVerdictDetail {
+  verdict?: IncidentVerdictType | string;
+  confidence?: number | null;
+  recommended_severity?: AlertSeverity | string | null;
+  summary?: string;
+  evidence?: string[];
+  recommended_actions?: string[];
+  source_type?: string;
+  source_id?: string | null;
+  agent?: string;
+  updated_at?: string;
+}
+
+export interface IncidentItem {
+  id: string;
+  title: string;
+  summary: string;
+  category: string;
+  severity: AlertSeverity;
+  status: IncidentStatus;
+  priority: 'P0' | 'P1' | 'P2' | 'P3' | string;
+  source_type: string;
+  source_id: string | null;
+  dedup_key: string | null;
+  affected_assets: string[];
+  mitre_techniques: string[];
+  tags: string[];
+  assignee: string;
+  verdict: IncidentVerdictType;
+  verdict_confidence: number | null;
+  verdict_detail: IncidentVerdictDetail;
+  resolution_summary: string;
+  alert_count: number;
+  ioc_count: number;
+  last_timeline_seq: number;
+  pending_approval_count?: number;
+  creator_id: string;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
+  closed_at: string | null;
+}
+
+export interface IncidentSummaryStats {
+  total_open: number;
+  critical_high: number;
+  pending_approvals: number;
+  new_alerts: number;
+}
+
+export interface IncidentArtifactItem {
+  id: string;
+  incident_id: string;
+  artifact_type: string;
+  value: string;
+  normalized_value: string;
+  is_internal: boolean;
+  source: string;
+  reputation: 'unknown' | 'benign' | 'suspicious' | 'malicious' | string;
+  enrichment: Record<string, unknown>;
+  related_incident_count: number;
+  first_seen_at: string;
+  updated_at: string;
+}
+
+export interface IncidentTimelineItem {
+  id: string;
+  incident_id: string;
+  seq: number;
+  event_type: string;
+  actor_type: 'user' | 'agent' | 'playbook' | 'system' | string;
+  actor_id: string;
+  summary: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface IncidentLinkItem {
+  id: string;
+  incident_id: string;
+  link_type: 'conversation' | 'task' | 'swarm' | 'playbook_run' | 'approval' | 'kb_doc' | string;
+  target_id: string;
+  title: string;
+  meta: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface IncidentDetailPayload {
+  incident: IncidentItem;
+  alerts: AlertItem[];
+  artifacts: IncidentArtifactItem[];
+  timeline: IncidentTimelineItem[];
+  links: IncidentLinkItem[];
+  approvals: PlaybookApprovalItem[];
+}
+
+export interface PendingIncidentLaunch {
+  action?: 'open' | 'create';
+  incidentId?: string;
+  title?: string;
+  summary?: string;
+  sourceType?: string;
+  sourceId?: string;
+}
+
 
 
 

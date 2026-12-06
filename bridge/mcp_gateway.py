@@ -68,6 +68,10 @@ SERVICE_TYPE_META: Dict[str, Dict[str, str]] = {
         "label": "身份与访问管理",
         "description": "账号登录日志、权限组与特权会话核查",
     },
+    "incident": {
+        "label": "安全事件中心",
+        "description": "原生安全事件与告警读写、IOC 证据沉淀及研判结论（Verdict）回写",
+    },
     "general": {
         "label": "通用平台工具",
         "description": "未归入特定安全产品分类的通用 MCP 工具",

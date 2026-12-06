@@ -1985,6 +1985,11 @@ class BridgeStorage:
                     "cmdb/lookup_asset",
                     "ti/lookup_ioc",
                     "out-net/waf/getlogs",
+                    "incident/list_open",
+                    "incident/get_detail",
+                    "incident/add_finding",
+                    "incident/append_iocs",
+                    "incident/update_verdict",
                 ],
                 "mcp_servers": [
                     {
@@ -4398,4 +4403,9 @@ class BridgeStorage:
 
 
 storage = BridgeStorage()
+
+from bridge.incident_service import IncidentService  # noqa: E402
+
+incident_service = IncidentService(storage)
+
 

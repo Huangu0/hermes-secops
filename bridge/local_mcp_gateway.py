@@ -16,15 +16,22 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 
+from bridge.config import bridge_settings
+
 app = FastAPI(title="Hermes SecOps Local Dev MCP Gateway", version="1.2.0")
 
 GATEWAY_TOKEN = os.getenv("MCP_GATEWAY_TOKEN", "").strip()
+BRIDGE_INTERNAL_URL = os.getenv("BRIDGE_INTERNAL_URL", f"http://127.0.0.1:{bridge_settings.port}").strip().rstrip("/")
+BRIDGE_SERVICE_TOKEN = os.getenv("BRIDGE_SERVICE_TOKEN", "").strip() or bridge_settings.service_token
 
 CATALOG_TOOLS: List[Dict[str, Any]] = [
     # ---- WAF (Intranet + Cross-Network out-net) ----
@@ -277,9 +284,131 @@ CATALOG_TOOLS: List[Dict[str, Any]] = [
             "required": ["host"],
         },
     },
+    # ---- Native Alert & Incident Hub (v5.0) ----
+    {
+        "name": "incident/list_open",
+        "title": "查询未闭环安全事件",
+        "description": "获取平台安全事件中心当前未闭环（open/triaging/containing/resolved）事件列表与优先级概览。",
+        "annotations": {"readOnlyHint": True, "riskLevel": "low"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "severity": {"type": "string", "description": "按级别过滤：critical/high/medium/low（可选）"},
+                "limit": {"type": "integer", "description": "返回最大条数，默认 20", "default": 20},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "incident/get_detail",
+        "title": "读取安全事件详情与 IOC",
+        "description": "按 incident_id 读取安全事件主记录、归并告警、自动提取 IOC 证据、研判结论与时间线。",
+        "annotations": {"readOnlyHint": True, "riskLevel": "low"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "incident_id": {"type": "string", "description": "安全事件编号，如 seed-inc-powershell-c2"},
+            },
+            "required": ["incident_id"],
+        },
+    },
+    {
+        "name": "incident/list_alerts",
+        "title": "查询安全告警队列",
+        "description": "查询原生告警队列中待处理或已归并的原始告警及指纹折叠次数。",
+        "annotations": {"readOnlyHint": True, "riskLevel": "low"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "description": "状态过滤：new/acknowledged/promoted/suppressed（可选）"},
+                "severity": {"type": "string", "description": "级别过滤（可选）"},
+                "limit": {"type": "integer", "description": "返回条数上限", "default": 20},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "incident/add_finding",
+        "title": "向事件追加研判发现",
+        "description": "将智能体调查发现写入安全事件统一时间线，并自动提取文本中出现的 IOC 证据。",
+        "annotations": {"readOnlyHint": False, "riskLevel": "medium"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "incident_id": {"type": "string", "description": "目标安全事件编号"},
+                "content": {"type": "string", "description": "调查发现与证据说明"},
+            },
+            "required": ["incident_id", "content"],
+        },
+    },
+    {
+        "name": "incident/append_iocs",
+        "title": "向事件补充 IOC 证据",
+        "description": "向指定安全事件批量写入新发现的 IP/域名/Hash/CVE 等 IOC 并标记信誉。",
+        "annotations": {"readOnlyHint": False, "riskLevel": "medium"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "incident_id": {"type": "string", "description": "目标安全事件编号"},
+                "artifacts": {
+                    "type": "array",
+                    "description": "IOC 列表，每项包含 artifact_type、value、reputation",
+                    "items": {"type": "object"},
+                },
+            },
+            "required": ["incident_id", "artifacts"],
+        },
+    },
+    {
+        "name": "incident/update_verdict",
+        "title": "回写事件结构化研判结论",
+        "description": "将智能体研判结论（true_positive/false_positive/benign_positive/suspicious）、置信度与处置建议写回安全事件。",
+        "annotations": {"readOnlyHint": False, "riskLevel": "medium"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "incident_id": {"type": "string", "description": "目标安全事件编号"},
+                "verdict": {"type": "string", "description": "true_positive | false_positive | benign_positive | suspicious"},
+                "confidence": {"type": "number", "description": "置信度 0~1"},
+                "summary": {"type": "string", "description": "研判核心结论摘要"},
+                "evidence": {"type": "array", "items": {"type": "string"}},
+                "recommended_actions": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["incident_id", "verdict", "summary"],
+        },
+    },
 ]
 
 _TOOLS_BY_NAME = {t["name"]: t for t in CATALOG_TOOLS}
+
+
+def _call_bridge_json(
+    method: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+    profile: str = "incident-triage",
+) -> Dict[str, Any]:
+    url = f"{BRIDGE_INTERNAL_URL}{path}"
+    headers = {
+        "Accept": "application/json",
+        "X-Bridge-Token": BRIDGE_SERVICE_TOKEN,
+        "X-User-Id": profile or "incident-triage",
+        "X-User-Role": "platform_admin",
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {"ok": True}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        return {"error": f"Bridge HTTP {exc.code}", "detail": err_body[:400]}
+    except Exception as exc:
+        return {"error": f"Bridge unreachable: {exc}"}
 
 
 def _now_iso() -> str:
@@ -426,6 +555,54 @@ def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, An
                 {"public_ip": "203.0.113.18", "internal_ip": "10.20.14.88", "port": 443, "policy": "DMZ-HTTPS-IN"},
             ],
         }
+    if name == "incident/list_open":
+        qs: Dict[str, Any] = {"status": "active", "limit": int(args.get("limit") or 20)}
+        if args.get("severity"):
+            qs["severity"] = str(args["severity"])
+        return _call_bridge_json("GET", f"/api/v1/incidents?{urllib.parse.urlencode(qs)}", profile=profile)
+    if name == "incident/get_detail":
+        inc_id = urllib.parse.quote(str(args.get("incident_id") or "seed-inc-powershell-c2"), safe="")
+        return _call_bridge_json("GET", f"/api/v1/incidents/{inc_id}", profile=profile)
+    if name == "incident/list_alerts":
+        qs = {"limit": int(args.get("limit") or 20)}
+        if args.get("status"):
+            qs["status"] = str(args["status"])
+        if args.get("severity"):
+            qs["severity"] = str(args["severity"])
+        return _call_bridge_json("GET", f"/api/v1/alerts?{urllib.parse.urlencode(qs)}", profile=profile)
+    if name == "incident/add_finding":
+        inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
+        return _call_bridge_json(
+            "POST",
+            f"/api/v1/incidents/{inc_id}/comments",
+            {"content": str(args.get("content") or ""), "actor_type": "agent", "event_type": "agent_finding"},
+            profile=profile,
+        )
+    if name == "incident/append_iocs":
+        inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
+        arts = args.get("artifacts") if isinstance(args.get("artifacts"), list) else []
+        return _call_bridge_json(
+            "POST",
+            f"/api/v1/incidents/{inc_id}/artifacts",
+            {"artifacts": arts, "actor_type": "agent"},
+            profile=profile,
+        )
+    if name == "incident/update_verdict":
+        inc_id = urllib.parse.quote(str(args.get("incident_id") or ""), safe="")
+        return _call_bridge_json(
+            "POST",
+            f"/api/v1/incidents/{inc_id}/verdict",
+            {
+                "verdict": str(args.get("verdict") or "suspicious"),
+                "confidence": args.get("confidence", 0.85),
+                "summary": str(args.get("summary") or ""),
+                "evidence": args.get("evidence") or [],
+                "recommended_actions": args.get("recommended_actions") or [],
+                "agent": profile,
+                "source_type": "mcp_tool",
+            },
+            profile=profile,
+        )
     if name in ("out-net/waf/block_ip", "edr/isolate_host"):
         return {
             "tool": name,

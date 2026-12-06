@@ -13,6 +13,7 @@ import {
   MessageSquare,
   Moon,
   Shield,
+  ShieldAlert,
   Sliders,
   Sun,
   Workflow,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-vue-next';
 import { platformApi } from './api/endpoints';
 import type {
+  PendingIncidentLaunch,
   PendingPlaybookLaunch,
   PendingSwarmLaunch,
   PlatformMePayload,
@@ -28,6 +30,7 @@ import type {
   ViewId,
 } from './types';
 import ChatWorkspace from './components/ChatWorkspace.vue';
+import IncidentHubView from './components/incidents/IncidentHubView.vue';
 import TaskCenterView from './components/tasks/TaskCenterView.vue';
 import PlaybookStudioView from './components/playbooks/PlaybookStudioView.vue';
 import AgentsView from './components/AgentsView.vue';
@@ -50,6 +53,7 @@ const knowledgeTab = ref<'kb' | 'memory'>('kb');
 const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
 const pendingChatProfile = ref<string | null>(null);
+const pendingIncidentLaunch = ref<PendingIncidentLaunch | null>(null);
 const pendingSwarmLaunch = ref<PendingSwarmLaunch | null>(null);
 const pendingPlaybookLaunch = ref<PendingPlaybookLaunch | null>(null);
 const taskInitialTab = ref<TaskSubTab>('single');
@@ -128,12 +132,19 @@ onMounted(() => {
     } else if (pbId) {
       pendingPlaybookLaunch.value = { action: 'open', playbookId: pbId };
     }
+  } else if (viewParam === 'incidents') {
+    activeView.value = 'incidents';
+    const incId = params.get('incident_id') || undefined;
+    if (incId) {
+      pendingIncidentLaunch.value = { action: 'open', incidentId: incId };
+    }
     window.history.replaceState({}, '', window.location.pathname);
   }
 });
 
 const navItems = [
   { id: 'chat' as ViewId, label: '对话', icon: MessageSquare },
+  { id: 'incidents' as ViewId, label: '事件中心', icon: ShieldAlert },
   { id: 'tasks' as ViewId, label: '任务', icon: ClipboardList },
   { id: 'playbooks' as ViewId, label: '剧本编排', icon: Workflow },
   { id: 'agents' as ViewId, label: '智能体', icon: Bot },
@@ -144,6 +155,40 @@ const navItems = [
 ];
 
 const visibleNavItems = computed(() => navItems);
+
+function handlePromoteIncident(launch: PendingIncidentLaunch) {
+  pendingIncidentLaunch.value = launch;
+  activeView.value = 'incidents';
+}
+
+async function handleStartIncidentChat(incidentId: string) {
+  activeView.value = 'chat';
+  await chatStore.ensureInitialized();
+  await chatStore.createConversation('incident-triage', 'incident', incidentId);
+}
+
+async function handleOpenConversation(convId: string) {
+  activeView.value = 'chat';
+  await chatStore.ensureInitialized();
+  await chatStore.refreshConversations();
+  chatStore.selectConversation(convId);
+}
+
+function handleOpenSwarm(swarmId: string) {
+  taskInitialTab.value = 'swarm';
+  pendingSwarmLaunch.value = { action: 'detail', swarmId };
+  activeView.value = 'tasks';
+}
+
+function handleOpenTask() {
+  taskInitialTab.value = 'single';
+  activeView.value = 'tasks';
+}
+
+function handleOpenKb() {
+  knowledgeTab.value = 'kb';
+  activeView.value = 'knowledge';
+}
 
 function handlePromoteSwarm(launch: PendingSwarmLaunch) {
   taskInitialTab.value = 'swarm';
@@ -258,8 +303,21 @@ function handleOpenAudit() {
             @consumed-initial-profile="pendingChatProfile = null"
             @toast="showToast"
             @open-audit="handleOpenAudit"
+            @promote-incident="handlePromoteIncident"
             @promote-swarm="handlePromoteSwarm"
             @promote-playbook="handleOpenPlaybook"
+          />
+          <IncidentHubView
+            v-else-if="activeView === 'incidents'"
+            :pending-launch="pendingIncidentLaunch"
+            @consumed-launch="pendingIncidentLaunch = null"
+            @toast="showToast"
+            @start-incident-chat="handleStartIncidentChat"
+            @open-conversation="handleOpenConversation"
+            @open-swarm="handleOpenSwarm"
+            @open-task="handleOpenTask"
+            @open-playbook-run="(runId) => handleOpenPlaybook({ action: 'run-detail', runId })"
+            @open-kb="handleOpenKb"
           />
           <TaskCenterView
             v-else-if="activeView === 'tasks'"

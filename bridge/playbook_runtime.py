@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dbos import DBOS, DBOSConfig, Queue, SetWorkflowID
 
-from bridge.storage import storage
+from bridge.storage import incident_service, storage
 from bridge.playbook_dsl import (
     PlaybookNode,
     TRIGGER_NODE_TYPES,
@@ -571,6 +571,10 @@ async def playbook_main_workflow(
                         "step": wait_step,
                     },
                 )
+                try:
+                    incident_service.on_playbook_approval_created(run_id, approval_record)
+                except Exception:
+                    pass
 
                 topic = f"approval:{node.id}"
                 msg = await DBOS.recv_async(topic=topic, timeout_seconds=timeout_sec)
@@ -675,6 +679,13 @@ async def playbook_main_workflow(
                 "context": ctx,
             },
         )
+        try:
+            run_rec_done = storage.get_playbook_run(run_id) or {}
+            incident_service.on_playbook_run_finished(
+                run_id, "succeeded", str(run_rec_done.get("playbook_name") or playbook_id)
+            )
+        except Exception:
+            pass
         return {"status": "succeeded", "run_id": run_id, "context": ctx}
 
     except asyncio.CancelledError:
@@ -898,6 +909,10 @@ class PlaybookRuntimeManager:
                 "approval": updated,
             },
         )
+        try:
+            incident_service.on_playbook_approval_decided(run_id, updated)
+        except Exception:
+            pass
         await asyncio.sleep(0.12)
         return updated
 

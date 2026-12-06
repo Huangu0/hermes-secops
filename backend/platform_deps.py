@@ -286,8 +286,38 @@ async def resolve_deeplink_context(
                 f"- **请协助**：查询产品运维手册与规则配置，评估是否属于业务误报并给出精准加白建议。"
             ),
         }
+    if source_type == "incident":
+        if settings.bridge_mode == "remote":
+            encoded_id = quote(source_id, safe="")
+            url = f"{settings.bridge_base_url.rstrip('/')}/api/v1/incidents/{encoded_id}/deeplink-context"
+            req_headers = build_bridge_headers(user) if user else {"X-Bridge-Token": settings.bridge_service_token}
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    res = await client.get(url, headers=req_headers)
+                if res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, dict) and data.get("context_markdown"):
+                        return {
+                            "title": str(data.get("title") or f"事件研判 · {source_id}")[:60],
+                            "context_markdown": str(data["context_markdown"]),
+                        }
+            except Exception:
+                pass
+        else:
+            try:
+                from backend.mock_bridge import mock_bridge
+
+                return mock_bridge.build_incident_deeplink_context(source_id)
+            except Exception:
+                pass
+        return {
+            "title": f"事件研判 · {source_id}"[:60],
+            "context_markdown": f"### 关联安全事件上下文（{source_id}）\n- 请围绕安全事件 `{source_id}` 开展研判分析并输出处置建议。",
+        }
+
     return {
         "title": f"深链会话 · {source_id}",
         "context_markdown": f"来源对象：`{source_type}:{source_id}`，请基于该对象开展安全分析。",
     }
+
 

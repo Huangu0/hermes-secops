@@ -1,7 +1,15 @@
 import { apiRequest } from './http';
 import type {
+  AlertItem,
+  AlertSummaryStats,
   ConfigSnapshotItem,
   ConversationItem,
+  IncidentArtifactItem,
+  IncidentDetailPayload,
+  IncidentItem,
+  IncidentLinkItem,
+  IncidentSummaryStats,
+  IncidentTimelineItem,
   KbDocumentItem,
   KbOverviewResult,
   KbReadResult,
@@ -68,7 +76,7 @@ export const platformApi = {
   createConversation: (payload: {
     profile: string;
     title?: string;
-    source_type?: 'manual' | 'alert' | 'ticket';
+    source_type?: 'manual' | 'alert' | 'ticket' | 'incident';
     source_id?: string;
     initial_context?: string;
   }) =>
@@ -749,6 +757,179 @@ export const platformApi = {
     apiRequest<{ approval: PlaybookApprovalItem }>(
       `/api/v1/playbooks/approvals/${encodeURIComponent(approvalId)}/decide`,
       { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  // ==================== Alert & Incident Hub (v5.0) ====================
+  listAlerts: (params?: {
+    status?: string;
+    severity?: string;
+    source?: string;
+    incident_id?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.severity) qs.set('severity', params.severity);
+    if (params?.source) qs.set('source', params.source);
+    if (params?.incident_id) qs.set('incident_id', params.incident_id);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: AlertItem[]; summary: AlertSummaryStats }>(
+      `/api/v1/alerts${suffix}`
+    );
+  },
+  createAlert: (payload: {
+    title: string;
+    description?: string;
+    source?: string;
+    severity?: string;
+    rule_id?: string;
+    rule_name?: string;
+    asset?: string;
+    src_ip?: string;
+    dst_ip?: string;
+    mitre_tactic?: string;
+    mitre_technique?: string;
+    fingerprint?: string;
+    raw_payload?: Record<string, unknown>;
+    auto_promote?: boolean;
+  }) =>
+    apiRequest<{ alert: AlertItem; folded: boolean; incident?: IncidentItem | null }>(
+      '/api/v1/alerts',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  patchAlert: (alertId: string, payload: { status?: string; severity?: string }) =>
+    apiRequest<{ alert: AlertItem }>(`/api/v1/alerts/${encodeURIComponent(alertId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  promoteAlert: (
+    alertId: string,
+    payload?: { target_incident_id?: string; title?: string; category?: string }
+  ) =>
+    apiRequest<{ incident: IncidentItem; alert: AlertItem }>(
+      `/api/v1/alerts/${encodeURIComponent(alertId)}/promote`,
+      { method: 'POST', body: JSON.stringify(payload || {}) }
+    ),
+
+  listIncidents: (params?: {
+    status?: string;
+    severity?: string;
+    verdict?: string;
+    q?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.severity) qs.set('severity', params.severity);
+    if (params?.verdict) qs.set('verdict', params.verdict);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: IncidentItem[]; summary: IncidentSummaryStats }>(
+      `/api/v1/incidents${suffix}`
+    );
+  },
+  createIncident: (payload: {
+    title: string;
+    summary?: string;
+    category?: string;
+    severity?: string;
+    source_type?: string;
+    source_id?: string;
+    affected_assets?: string[];
+    tags?: string[];
+  }) =>
+    apiRequest<{ incident: IncidentItem }>('/api/v1/incidents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getIncidentDetail: (incidentId: string) =>
+    apiRequest<IncidentDetailPayload>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}`
+    ),
+  patchIncident: (
+    incidentId: string,
+    payload: {
+      title?: string;
+      summary?: string;
+      status?: string;
+      severity?: string;
+      priority?: string;
+      category?: string;
+      assignee?: string;
+      resolution_summary?: string;
+      tags?: string[];
+    }
+  ) =>
+    apiRequest<{ incident: IncidentItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  addIncidentComment: (incidentId: string, content: string) =>
+    apiRequest<{ timeline_entry: IncidentTimelineItem; extracted_iocs_added: number }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/comments`,
+      { method: 'POST', body: JSON.stringify({ content }) }
+    ),
+  upsertIncidentArtifacts: (
+    incidentId: string,
+    artifacts: Array<{
+      artifact_type: string;
+      value: string;
+      reputation?: string;
+      source?: string;
+    }>
+  ) =>
+    apiRequest<{ added: number; items: IncidentArtifactItem[] }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/artifacts`,
+      { method: 'POST', body: JSON.stringify({ artifacts }) }
+    ),
+  updateIncidentVerdict: (
+    incidentId: string,
+    payload: {
+      verdict: string;
+      confidence?: number;
+      recommended_severity?: string;
+      summary: string;
+      evidence?: string[];
+      recommended_actions?: string[];
+    }
+  ) =>
+    apiRequest<{ incident: IncidentItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/verdict`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  triggerIncidentTriage: (
+    incidentId: string,
+    payload: { mode: 'single' | 'swarm'; agent?: string; note?: string }
+  ) =>
+    apiRequest<{
+      mode: 'single' | 'swarm';
+      task?: SingleTaskRunItem;
+      swarm?: SwarmListItem;
+      link: IncidentLinkItem;
+    }>(`/api/v1/incidents/${encodeURIComponent(incidentId)}/actions/triage`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  triggerIncidentPlaybook: (
+    incidentId: string,
+    payload: {
+      playbook_id: string;
+      variables?: Record<string, unknown>;
+      selected_iocs?: string[];
+    }
+  ) =>
+    apiRequest<{ run: PlaybookRunItem; link: IncidentLinkItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/actions/run-playbook`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  archiveIncidentToKb: (incidentId: string, kb_id = 'kb-soc-runbooks') =>
+    apiRequest<{ document: Record<string, unknown>; link: IncidentLinkItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/actions/archive-kb`,
+      { method: 'POST', body: JSON.stringify({ kb_id }) }
     ),
 };
 

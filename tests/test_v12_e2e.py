@@ -2920,12 +2920,149 @@ async def tc_l3_playbook_studio_chat_slash_and_scheduled_playbook_e2e(client: ht
     return f"loaded {len(pb_modules)} Playbook/VueFlow/Chat/Scheduler modules & verified scheduled playbook trigger ({pb_run_id} ForEach+Swarm succeeded)"
 
 
+# ==================== Suite M: Alert & Incident Hub (v5.0) ====================
+
+
+async def tc_m1_alerts_folding_promote_iocs_and_state_machine(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Seed alerts & incidents present
+    r_al = await client.get("/api/v1/alerts")
+    assert r_al.status_code == 200, r_al.text
+    seed_alert_ids = {a["id"] for a in r_al.json()["items"]}
+    assert {"seed-alt-edr-ps-001", "seed-alt-dns-tunnel-004"}.issubset(seed_alert_ids), seed_alert_ids
+
+    r_inc = await client.get("/api/v1/incidents")
+    assert r_inc.status_code == 200, r_inc.text
+    seed_inc_ids = {i["id"] for i in r_inc.json()["items"]}
+    assert {"seed-inc-powershell-c2", "seed-inc-waf-sqli"}.issubset(seed_inc_ids), seed_inc_ids
+
+    # 2. Ingest alert with defanged IOCs + second hit to verify fingerprint folding
+    alert_body = {
+        "title": f"vrf-EDR 检测到异常外联 {uniq}",
+        "source": "EDR",
+        "severity": "high",
+        "rule_id": f"vrf-rule-{uniq}",
+        "asset": "srv-vrf-01.corp.internal",
+        "src_ip": "10.33.1.12",
+        "dst_ip": "198.51.100.91",
+        "description": "外联载荷地址 hxxp://198[.]51[.]100[.]91/stage.bin，漏洞 CVE-2024-3400",
+    }
+    ing1 = await client.post("/api/v1/alerts", json=alert_body)
+    assert ing1.status_code == 201, ing1.text
+    a1 = ing1.json()
+    assert a1["folded"] is False and a1["alert"]["hit_count"] == 1
+
+    ing2 = await client.post("/api/v1/alerts", json=alert_body)
+    assert ing2.status_code == 200, ing2.text
+    a2 = ing2.json()
+    assert a2["folded"] is True and a2["alert"]["id"] == a1["alert"]["id"] and a2["alert"]["hit_count"] == 2
+
+    # 3. Promote alert -> incident + verify extracted IOCs
+    promo = await client.post(f"/api/v1/alerts/{a1['alert']['id']}/promote", json={})
+    assert promo.status_code == 201, promo.text
+    inc_id = promo.json()["incident"]["id"]
+
+    det = (await client.get(f"/api/v1/incidents/{inc_id}")).json()
+    art_vals = {x["normalized_value"] for x in det["artifacts"]}
+    assert "198.51.100.91" in art_vals and "CVE-2024-3400" in art_vals, art_vals
+
+    # 4. Add comment containing another defanged IOC -> auto extract
+    cm = await client.post(
+        f"/api/v1/incidents/{inc_id}/comments",
+        json={"content": "补充调查：关联恶意域名 c2-drop[.]vrf-example[.]org"},
+    )
+    assert cm.status_code == 201 and cm.json()["extracted_iocs_added"] >= 1, cm.text
+
+    # 5. State machine guard before verdict (open -> resolved rejected with 400)
+    bad_st = await client.patch(f"/api/v1/incidents/{inc_id}", json={"status": "resolved"})
+    assert bad_st.status_code == 400 and bad_st.json()["code"] == "BAD_REQUEST", (bad_st.status_code, bad_st.text)
+
+    # 6. Update verdict (auto-advances open -> triaging) & complete legal transitions
+    vr = await client.post(
+        f"/api/v1/incidents/{inc_id}/verdict",
+        json={
+            "verdict": "true_positive",
+            "confidence": 0.91,
+            "summary": "确认真实外联攻击",
+            "evidence": ["命中 C2 IP 198.51.100.91"],
+            "recommended_actions": ["封禁 198.51.100.91"],
+        },
+    )
+    assert vr.status_code == 200 and vr.json()["incident"]["verdict"] == "true_positive", vr.text
+    assert vr.json()["incident"]["status"] == "triaging", vr.json()["incident"]
+
+    assert (await client.patch(f"/api/v1/incidents/{inc_id}", json={"status": "resolved", "resolution_summary": "已处置"})).status_code == 200
+    cl = await client.patch(f"/api/v1/incidents/{inc_id}", json={"status": "closed"})
+    assert cl.status_code == 200 and cl.json()["incident"]["status"] == "closed"
+
+    bad_closed = await client.patch(f"/api/v1/incidents/{inc_id}", json={"status": "resolved"})
+    assert bad_closed.status_code == 400 and bad_closed.json()["code"] == "BAD_REQUEST", (bad_closed.status_code, bad_closed.text)
+
+    return f"folded alert {a1['alert']['id']} (hits=2) -> promoted {inc_id}, extracted IOCs & validated state transitions"
+
+
+async def tc_m2_incident_playbook_approval_kb_archive_and_ui_modules(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    # 1. Create vrf- incident and verify IncidentHubView.vue module loads
+    cr = await client.post(
+        "/api/v1/incidents",
+        json={
+            "title": f"vrf-高危外联处置闭环测试 {uniq}",
+            "summary": "检测到 10.20.14.88 外联 185.220.101.42，需触发高危研判与审批剧本。",
+            "severity": "critical",
+            "category": "c2",
+            "affected_assets": ["prod-app-07.corp.local"],
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    inc_id = cr.json()["incident"]["id"]
+
+    # 2. Trigger built-in HITL playbook -> poll linked approval -> approve -> verify timeline
+    pb = await client.post(
+        f"/api/v1/incidents/{inc_id}/actions/run-playbook",
+        json={"playbook_id": "tpl-pb-high-risk-triage"},
+    )
+    assert pb.status_code == 201, pb.text
+    run_id = pb.json()["run"]["id"]
+
+    pending_apr = None
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        det = (await client.get(f"/api/v1/incidents/{inc_id}")).json()
+        aprs = [a for a in det.get("approvals", []) if a.get("status") == "pending"]
+        if aprs:
+            pending_apr = aprs[0]
+            break
+        await asyncio.sleep(0.3)
+    assert pending_apr is not None, f"Expected linked pending approval on incident {inc_id} for run {run_id}"
+
+    dec = await client.post(
+        f"/api/v1/playbooks/approvals/{pending_apr['id']}/decide",
+        json={"decision": "approve", "comment": "vrf-E2E 一键批准"},
+    )
+    assert dec.status_code == 200 and dec.json()["approval"]["status"] == "approved", dec.text
+
+    # 3. Archive postmortem to KB
+    kb_res = await client.post(
+        f"/api/v1/incidents/{inc_id}/actions/archive-kb",
+        json={"kb_id": "kb-soc-runbooks"},
+    )
+    assert kb_res.status_code == 201 and kb_res.json()["link"]["link_type"] == "kb_doc", kb_res.text
+
+    # 4. Verify Vite serves IncidentHubView.vue cleanly
+    headers = {"Host": "ais-dev-preview.run.app"}
+    ui_r = await client.get("/src/components/incidents/IncidentHubView.vue", headers=headers)
+    assert ui_r.status_code == 200 and "安全事件中心" in ui_r.text, (ui_r.status_code, ui_r.text[:200])
+
+    return f"incident={inc_id}, playbook={run_id} HITL approved ({pending_apr['id']}), KB archived & IncidentHubView.vue 200 OK"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
         "--group",
         default="",
-        help="Comma-separated core domain groups to run: auth,profile,chat,floating-assistant,kb-skill,task,preview,swarms,playbooks (default: all)",
+        help="Comma-separated core domain groups to run: auth,profile,chat,incidents,floating-assistant,kb-skill,task,preview,swarms,playbooks (default: all)",
     )
     parser.add_argument(
         "--case",
@@ -2997,6 +3134,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-L1", "playbooks", "剧本编排中心", "14 类节点目录、2 个内置 SOAR 模板保护、RBAC 越权拦截、AI 对话编排与版本发布快照", tc_l1_playbook_crud_publish_ai_assist_and_rbac),
         ("TC-L2", "playbooks", "剧本编排中心", "DBOS 持久化执行、HITL 人工审批挂起与唤醒、1:1 WS after_seq 补帧与步级 Fork 重放", tc_l2_playbook_dbos_execution_hitl_approval_ws_and_fork_replay),
         ("TC-L3", "playbooks", "剧本编排中心", "Vue Flow 画布模块、对话 /playbook 指令与定时任务 target_type=playbook 联动触发闭环", tc_l3_playbook_studio_chat_slash_and_scheduled_playbook_e2e),
+        ("TC-M1", "incidents", "安全事件中心", "种子告警事件保护、告警指纹折叠、升级事件 IOC 自动提取、研判写回与状态机流转守卫", tc_m1_alerts_folding_promote_iocs_and_state_machine),
+        ("TC-M2", "incidents", "安全事件中心", "事件联动 DBOS 高危剧本审批闭环、复盘归档知识库与 IncidentHubView 前端模块加载", tc_m2_incident_playbook_approval_kb_archive_and_ui_modules),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}

@@ -37,6 +37,7 @@ import { platformApi } from '../api/endpoints';
 import { useChatSessionStore } from '../stores/chatSessionStore';
 import type {
   ConversationItem,
+  PendingIncidentLaunch,
   PendingPlaybookLaunch,
   PendingSwarmLaunch,
   PlaybookAiAssistResponse,
@@ -52,6 +53,7 @@ const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
   (e: 'open-audit'): void;
   (e: 'consumed-initial-profile'): void;
+  (e: 'promote-incident', launch: PendingIncidentLaunch): void;
   (e: 'promote-swarm', launch: PendingSwarmLaunch): void;
   (e: 'promote-playbook', launch: PendingPlaybookLaunch): void;
 }>();
@@ -84,6 +86,7 @@ const showTopTemplateMenu = ref(false);
 const slashDismissed = ref(false);
 const playbookDraft = ref<PlaybookAiAssistResponse | null>(null);
 const generatingPlaybookDraft = ref(false);
+const promotingIncident = ref(false);
 
 const isSlashCommandMode = computed(() => {
   const trimmed = inputValue.value.trimStart();
@@ -143,11 +146,13 @@ const groupedHistoryData = computed<HistoryGroup<SecOpsHistoryItem>[]>(() => {
   for (const c of filtered) {
     const ag = agents.value.find((a) => a.name === c.profile);
     const groupLabel =
-      c.source_type === 'alert'
-        ? '告警深链研判'
-        : c.source_type === 'ticket'
-          ? '工单深链协助'
-          : '日常运营对话';
+      c.source_type === 'incident'
+        ? '事件深链研判'
+        : c.source_type === 'alert'
+          ? '告警深链研判'
+          : c.source_type === 'ticket'
+            ? '工单深链协助'
+            : '日常运营对话';
     const list = groups.get(groupLabel) || [];
     list.push({
       id: c.id,
@@ -282,6 +287,28 @@ function promoteConversationWithTemplate(
     goal: (customGoal || '').trim() || undefined,
     background: buildConversationBackground(),
   });
+}
+
+async function promoteConversationToIncident() {
+  const conv = activeConversation.value;
+  if (!conv || promotingIncident.value) return;
+  promotingIncident.value = true;
+  try {
+    const res = await platformApi.createIncident({
+      title: `会话升级 · ${conv.title}`.slice(0, 120),
+      summary: buildConversationBackground() || `由安全会话「${conv.title}」(${conv.id}) 升级创建的安全事件`,
+      severity: 'high',
+      category: 'intrusion',
+      source_type: 'conversation',
+      source_id: conv.id,
+    });
+    emit('toast', `已升级为安全事件 ${res.incident.id}`, 'success');
+    emit('promote-incident', { action: 'open', incidentId: res.incident.id });
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '升级为安全事件失败', 'warn');
+  } finally {
+    promotingIncident.value = false;
+  }
 }
 
 function triggerSlashTemplatePicker() {
@@ -567,6 +594,19 @@ onUnmounted(() => {
           >
             <ShieldAlert class="w-3.5 h-3.5" />
             <span>YOLO 自动放行 · 全量审计</span>
+          </button>
+
+          <button
+            v-if="activeConversation"
+            type="button"
+            :disabled="promotingIncident"
+            class="h-7 px-2.5 rounded border border-slate-200 dark:border-[#323846] text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222733] inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+            title="将当前研判对话一键升级并沉淀为安全事件 Case"
+            @click="promoteConversationToIncident"
+          >
+            <Loader2 v-if="promotingIncident" class="w-3.5 h-3.5 animate-spin" />
+            <ShieldAlert v-else class="w-3.5 h-3.5 text-amber-500" />
+            <span>升级为事件</span>
           </button>
 
           <div v-if="activeConversation" class="relative">
