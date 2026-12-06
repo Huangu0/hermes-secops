@@ -682,7 +682,10 @@ async def playbook_main_workflow(
         try:
             run_rec_done = storage.get_playbook_run(run_id) or {}
             incident_service.on_playbook_run_finished(
-                run_id, "succeeded", str(run_rec_done.get("playbook_name") or playbook_id)
+                run_id,
+                "succeeded",
+                str(run_rec_done.get("playbook_name") or playbook_id),
+                context=ctx,
             )
         except Exception:
             pass
@@ -723,6 +726,17 @@ async def playbook_main_workflow(
                 "finished_at": finished_ts,
             },
         )
+        try:
+            run_rec_fail = storage.get_playbook_run(run_id) or {}
+            incident_service.on_playbook_run_finished(
+                run_id,
+                "failed",
+                str(run_rec_fail.get("playbook_name") or playbook_id),
+                context=ctx,
+                error_message=str(exc),
+            )
+        except Exception:
+            pass
         return {"status": "failed", "error": str(exc)}
 
 

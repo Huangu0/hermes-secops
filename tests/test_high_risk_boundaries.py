@@ -3363,6 +3363,588 @@ async def b28_incident_state_machine_folding_correlation_and_mock_parity() -> st
     return "verified seeds, alert folding, state machine guards, cross-incident IOC correlation, postmortem markdown, & MockBridge 1:1 parity"
 
 
+async def b29_incident_p1_ioc_drilldown_and_batch_triage_boundaries() -> str:
+    from bridge.incident_service import IncidentService
+
+    with tempfile.TemporaryDirectory(prefix="vrf-inc-b29-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            svc = IncidentService(st)
+
+            # 1. Ingest 3 alerts with distinct severities sharing IOC 198.51.100.201
+            _, a_med, _, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-B29-告警中危",
+                    "source": "ids",
+                    "severity": "medium",
+                    "rule_id": "vrf-b29-r1",
+                    "asset": "srv-b29-1",
+                    "src_ip": "10.8.8.1",
+                    "dst_ip": "198.51.100.201",
+                    "description": "外联 198[.]51[.]100[.]201",
+                }
+            )
+            _, a_crit, _, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-B29-告警危急",
+                    "source": "edr",
+                    "severity": "critical",
+                    "rule_id": "vrf-b29-r2",
+                    "asset": "srv-b29-2",
+                    "src_ip": "10.8.8.2",
+                    "dst_ip": "198.51.100.201",
+                    "description": "恶意载荷 hxxps://drop[.]vrf-b29[.]net/p.bin 访问 198.51.100.201",
+                }
+            )
+            _, a_high, _, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-B29-告警高危",
+                    "source": "waf",
+                    "severity": "high",
+                    "rule_id": "vrf-b29-r3",
+                    "asset": "srv-b29-3",
+                    "src_ip": "10.8.8.3",
+                    "dst_ip": "198.51.100.201",
+                    "description": "探测 198.51.100.201",
+                }
+            )
+
+            # 2. Batch alert suppress -> activate
+            sup = svc.batch_alerts([a_med["id"], a_crit["id"], "vrf-missing-alt"], "suppress", operator="vrf-admin")
+            assert sup["updated_count"] == 2 and len(sup["skipped"]) == 1, sup
+            act = svc.batch_alerts([a_med["id"], a_crit["id"]], "activate", operator="vrf-admin")
+            assert act["updated_count"] == 2 and len(act["skipped"]) == 0, act
+
+            # 3. Batch promote_new picks highest severity (critical) first and merges remaining alerts
+            prom = svc.batch_alerts(
+                [a_med["id"], a_crit["id"]],
+                "promote_new",
+                title="vrf-B29-合并升级事件",
+                operator="vrf-admin",
+            )
+            assert prom["updated_count"] == 2 and prom["incident"] is not None, prom
+            inc1 = prom["incident"]
+            assert inc1["severity"] == "critical" and inc1["alert_count"] == 2, inc1
+
+            # 4. Batch merge adds a_high and skips already-promoted a_med
+            mrg = svc.batch_alerts(
+                [a_high["id"], a_med["id"]],
+                "merge",
+                target_incident_id=inc1["id"],
+                operator="vrf-admin",
+            )
+            assert mrg["updated_count"] == 1 and len(mrg["skipped"]) == 1, mrg
+            assert mrg["incident"]["alert_count"] == 3, mrg["incident"]
+
+            # 5. Batch alert validation guards (empty, >100, invalid action, missing target_incident_id)
+            for kwargs in (
+                {"alert_ids": [], "action": "suppress"},
+                {"alert_ids": [f"vrf-a-{i}" for i in range(101)], "action": "suppress"},
+                {"alert_ids": [a_high["id"]], "action": "drop_table"},
+                {"alert_ids": [a_high["id"]], "action": "merge"},
+            ):
+                got_400 = False
+                try:
+                    svc.batch_alerts(**kwargs)
+                except PlatformApiError as exc:
+                    got_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+                assert got_400, f"Expected 400 BAD_REQUEST for {kwargs}"
+
+            # 6. Cross-incident IOC drill-down (defanged value, exclude_incident_id, artifact_type, empty 400)
+            inc2 = svc.create_incident(
+                {
+                    "title": "vrf-B29-关联事件二",
+                    "summary": "同一 C2 节点 198.51.100.201 关联命中",
+                    "severity": "high",
+                },
+                operator="vrf-admin",
+            )
+            drill_all = svc.find_incidents_by_artifact("198[.]51[.]100[.]201", artifact_type="ipv4")
+            drill_ids = {item["id"] for item in drill_all["items"]}
+            assert {inc1["id"], inc2["id"]}.issubset(drill_ids), drill_all
+            drill_ex = svc.find_incidents_by_artifact(
+                "198.51.100.201", artifact_type="ipv4", exclude_incident_id=inc1["id"]
+            )
+            ex_ids = {item["id"] for item in drill_ex["items"]}
+            assert inc2["id"] in ex_ids and inc1["id"] not in ex_ids, drill_ex
+
+            empty_art_400 = False
+            try:
+                svc.find_incidents_by_artifact("   ")
+            except PlatformApiError as exc:
+                empty_art_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+            assert empty_art_400, "Empty artifact value must return 400 BAD_REQUEST"
+
+            # 7. Batch incidents state machine + partial skip + guards
+            b_fp = svc.batch_incidents([inc1["id"], inc2["id"], "vrf-inc-404"], "false_positive", operator="vrf-admin")
+            assert b_fp["updated_count"] == 2 and len(b_fp["skipped"]) == 1, b_fp
+
+            b_reopen = svc.batch_incidents([inc1["id"], inc2["id"]], "reopen", operator="vrf-admin")
+            assert b_reopen["updated_count"] == 2 and b_reopen["target_status"] == "triaging", b_reopen
+
+            b_close = svc.batch_incidents([inc1["id"]], "close", resolution_summary="vrf-批量关闭", operator="vrf-admin")
+            assert b_close["updated_count"] == 1, b_close
+
+            # inc1 is closed (cannot -> resolved), inc2 is triaging (can -> resolved)
+            b_mixed = svc.batch_incidents(
+                [inc1["id"], inc2["id"]],
+                "set_status",
+                status="resolved",
+                operator="vrf-admin",
+            )
+            assert b_mixed["succeeded_ids"] == [inc2["id"]] and len(b_mixed["skipped"]) == 1, b_mixed
+            assert b_mixed["skipped"][0]["id"] == inc1["id"], b_mixed
+
+            for kwargs in (
+                {"incident_ids": [], "action": "close"},
+                {"incident_ids": [f"vrf-i-{i}" for i in range(101)], "action": "close"},
+                {"incident_ids": [inc1["id"]], "action": "nuke"},
+                {"incident_ids": [inc1["id"]], "action": "set_status", "status": "bogus"},
+            ):
+                got_400 = False
+                try:
+                    svc.batch_incidents(**kwargs)
+                except PlatformApiError as exc:
+                    got_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+                assert got_400, f"Expected 400 BAD_REQUEST for {kwargs}"
+
+    # 8. MockBridge 1:1 parity check for P1 methods
+    from backend.mock_bridge import MockBridgeStore
+
+    mb = MockBridgeStore()
+    mb_svc = mb._ensure_mock_incidents()
+    drill_mock = mb_svc.find_incidents_by_artifact("185.220.101.42", artifact_type="ipv4")
+    assert any(x["id"] == "seed-inc-powershell-c2" for x in drill_mock["items"]), drill_mock
+    return "verified IOC cross-incident drill-down, alert/incident batch triage, 100-item/allowlist guards, state-machine skips, & MockBridge parity"
+
+
+async def b30_incident_followup_notes_human_lock_and_playbook_writeback() -> str:
+    from bridge.incident_service import IncidentService
+
+    with tempfile.TemporaryDirectory(prefix="vrf-inc-b30-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            svc = IncidentService(st)
+
+            inc = svc.create_incident(
+                {
+                    "title": "vrf-B30-跟进说明边界测试",
+                    "summary": "初始告警检测异常外联",
+                    "severity": "high",
+                },
+                operator="vrf-admin",
+            )
+            inc_id = inc["id"]
+
+            # 1. Long >700-char manual note preserves full untruncated body & auto extracts IOC
+            long_body = (
+                "第一阶段人工核查详情："
+                + ("排查宿主机进程树与网络连接，确认存在持续高频外联行为；" * 28)
+                + " 新增恶意目标 hxxps://follow-up[.]vrf-b30[.]org/c2 与 198[.]51[.]100[.]231。"
+            )
+            assert len(long_body) > 700
+            r_man = svc.add_followup_note(
+                inc_id,
+                content=long_body,
+                note_type="manual_note",
+                title="业务侧核实情况",
+                operator="vrf-admin",
+                actor_type="user",
+                source_type="manual",
+            )
+            assert r_man["extracted_iocs_added"] >= 2, r_man
+            assert r_man["timeline_entry"]["detail"]["full_content"] == long_body
+            assert len(r_man["timeline_entry"]["summary"]) <= 600
+
+            # 2. Agent triage_result note from conversation auto-links conversation & carries verdict_candidate
+            r_agt = svc.add_followup_note(
+                inc_id,
+                content="智能体综合研判：确认真实 C2 通信，建议立即阻断。",
+                note_type="triage_result",
+                title="对话研判摘录",
+                operator="incident-triage",
+                actor_type="agent",
+                source_type="conversation",
+                source_id="vrf-conv-b30-1",
+                verdict_candidate={
+                    "verdict": "true_positive",
+                    "confidence": 0.94,
+                    "summary": "确认真实 C2 通信",
+                    "evidence": ["命中 198.51.100.231"],
+                    "recommended_actions": ["封禁 198.51.100.231"],
+                },
+            )
+            assert r_agt["timeline_entry"]["event_type"] == "triage_note"
+            assert r_agt["timeline_entry"]["detail"]["verdict_candidate"]["verdict"] == "true_positive"
+
+            # 3. Handoff & remediation_result + strict 400 validation guards
+            r_ho = svc.add_followup_note(
+                inc_id,
+                content="夜班交接：已通知网络团队复核边界防火墙策略。",
+                note_type="handoff",
+                operator="vrf-admin",
+            )
+            assert r_ho["timeline_entry"]["event_type"] == "handoff_note"
+
+            for bad_kwargs in (
+                {"content": "   ", "note_type": "manual_note"},
+                {"content": "x" * 12001, "note_type": "manual_note"},
+                {"content": "ok", "note_type": "invalid_type"},
+                {"content": "ok", "note_type": "manual_note", "source_type": "unknown_src"},
+            ):
+                got_400 = False
+                try:
+                    svc.add_followup_note(inc_id, **bad_kwargs)
+                except PlatformApiError as exc:
+                    got_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+                assert got_400, f"Expected 400 BAD_REQUEST for {bad_kwargs}"
+
+            # 4. Human verdict lock guard
+            assert svc.is_verdict_human_locked(inc_id) is False
+            svc.update_verdict(
+                inc_id,
+                {"verdict": "suspicious", "confidence": 0.7, "summary": "AI 初判", "source_type": "task"},
+                operator="incident-triage",
+                actor_type="agent",
+            )
+            assert svc.is_verdict_human_locked(inc_id) is False
+            svc.update_verdict(
+                inc_id,
+                {"verdict": "true_positive", "confidence": 0.99, "summary": "人工最终定性", "source_type": "user"},
+                operator="vrf-admin",
+                actor_type="user",
+            )
+            assert svc.is_verdict_human_locked(inc_id) is True
+
+            # 5. Playbook completion writes rich remediation_result follow-up notes (succeeded & failed)
+            svc.add_link(inc_id, link_type="playbook_run", target_id="vrf-pbrun-b30", title="高危封禁剧本")
+            svc.on_playbook_run_finished(
+                "vrf-pbrun-b30",
+                "succeeded",
+                "高危告警封禁剧本",
+                context={
+                    "variables": {"src_ip": "198.51.100.231", "host": "prod-app-07"},
+                    "nodes": {"n_waf_block": {"summary": "WAF 已封禁 198.51.100.231"}},
+                },
+            )
+            svc.on_playbook_run_finished(
+                "vrf-pbrun-b30",
+                "failed",
+                "高危告警封禁剧本",
+                context={"variables": {"src_ip": "198.51.100.231"}},
+                error_message="EDR 接口超时",
+            )
+
+            det = svc.get_incident_detail(inc_id)
+            assert any(lk["link_type"] == "conversation" and lk["target_id"] == "vrf-conv-b30-1" for lk in det["links"])
+            rem_notes = [t for t in det["timeline"] if t["event_type"] == "remediation_note"]
+            assert len(rem_notes) == 2, rem_notes
+            assert "WAF 已封禁 198.51.100.231" in rem_notes[0]["detail"]["full_content"]
+            assert "EDR 接口超时" in rem_notes[1]["detail"]["full_content"]
+
+            # 6. KB archive markdown includes full untruncated follow-up section
+            _fname, md = svc.build_kb_archive_markdown(inc_id)
+            assert "## 5. 跟进说明与人机处置记录" in md
+            assert long_body in md and "WAF 已封禁 198.51.100.231" in md
+
+    # 7. MockBridge 1:1 parity
+    from backend.mock_bridge import MockBridgeStore
+
+    mb = MockBridgeStore()
+    mb_svc = mb._ensure_mock_incidents()
+    mb_note = mb_svc.add_followup_note(
+        "seed-inc-powershell-c2",
+        content="vrf-mock-followup note",
+        note_type="remediation_result",
+        operator="vrf-admin",
+    )
+    assert mb_note["timeline_entry"]["event_type"] == "remediation_note"
+    return "verified 4 follow-up note types, >700-char untruncated storage, IOC extraction, human verdict lock, rich playbook write-back, KB archive, & MockBridge parity"
+
+
+async def b31_lookup_tables_and_automation_rules_boundaries() -> str:
+    from bridge.incident_service import IncidentService
+
+    with tempfile.TemporaryDirectory(prefix="vrf-inc-b31-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            svc = IncidentService(st)
+
+            # 1. Seed lookup tables & automation rules exist and cannot be deleted (403 FORBIDDEN)
+            tbls = svc.list_lookup_tables()["items"]
+            tbl_ids = {t["id"] for t in tbls}
+            assert {
+                "seed-tbl-known-scanners",
+                "seed-tbl-vip-assets",
+                "seed-tbl-trusted-egress",
+            }.issubset(tbl_ids), tbl_ids
+
+            rules = svc.list_automation_rules()["items"]
+            rule_ids = {r["id"] for r in rules}
+            assert {
+                "seed-rule-suppress-scanner",
+                "seed-rule-vip-escalate",
+                "seed-rule-auto-triage-c2",
+            }.issubset(rule_ids), rule_ids
+
+            for del_fn, target_id in (
+                (svc.delete_lookup_table, "seed-tbl-known-scanners"),
+                (svc.delete_automation_rule, "seed-rule-suppress-scanner"),
+            ):
+                blocked = False
+                try:
+                    del_fn(target_id)
+                except PlatformApiError as exc:
+                    blocked = exc.status_code == 403 and exc.code == ErrorCode.FORBIDDEN
+                assert blocked, f"Deleting seed {target_id} must return 403 FORBIDDEN"
+
+            # 2. Custom Lookup Table supports exact & CIDR IPv4 matching
+            custom_tbl = svc.save_lookup_table(
+                {
+                    "id": "vrf-tbl-b31",
+                    "name": "vrf-B31边界网段表",
+                    "key_type": "cidr",
+                    "entries": [
+                        {"value": "10.20.14.0/24", "note": "核心生产应用子网", "tag": "prod_net"},
+                        {"value": "vip-db-01.corp.local", "note": "核心主库", "tag": "vip"},
+                    ],
+                },
+                operator="vrf-admin",
+            )
+            assert custom_tbl["id"] == "vrf-tbl-b31"
+            cidr_hits = svc.match_lookup_tables(["10.20.14.88", "vip-db-01.corp.local", "10.99.99.99"])
+            hit_vals = {(m["table_id"], m["matched_value"]) for m in cidr_hits}
+            assert ("vrf-tbl-b31", "10.20.14.88") in hit_vals, cidr_hits
+            assert ("vrf-tbl-b31", "vip-db-01.corp.local") in hit_vals, cidr_hits
+            assert all(m["matched_value"] != "10.99.99.99" for m in cidr_hits), cidr_hits
+
+            # 3. Rule allowlist guards (reject non-allowlisted field/op/action with 400 BAD_REQUEST)
+            for bad_rule in (
+                {
+                    "name": "vrf-bad-field",
+                    "event_type": "alert_ingest",
+                    "conditions": [{"field": "__import__('os')", "op": "eq", "value": "x"}],
+                    "actions": [{"type": "suppress_alert"}],
+                },
+                {
+                    "name": "vrf-bad-op",
+                    "event_type": "alert_ingest",
+                    "conditions": [{"field": "source", "op": "eval", "value": "edr"}],
+                    "actions": [{"type": "suppress_alert"}],
+                },
+                {
+                    "name": "vrf-bad-action",
+                    "event_type": "alert_ingest",
+                    "conditions": [{"field": "source", "op": "eq", "value": "edr"}],
+                    "actions": [{"type": "exec_shell"}],
+                },
+            ):
+                got_400 = False
+                try:
+                    svc.save_automation_rule(bad_rule, operator="vrf-admin")
+                except PlatformApiError as exc:
+                    got_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+                assert got_400, f"Expected 400 BAD_REQUEST for {bad_rule}"
+
+            # 4. Dry-run rule test & live alert_ingest auto-suppression / VIP escalation
+            dry_sup = svc.test_automation_rule(
+                "seed-rule-suppress-scanner",
+                {"src_ip": "192.0.2.50", "source": "waf", "severity": "low"},
+            )
+            assert dry_sup["matched"] is True and any(
+                a["type"] == "suppress_alert" for a in dry_sup["planned_actions"]
+            ), dry_sup
+
+            _, alt_sup, _, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-B31扫描器命中抑制",
+                    "source": "waf",
+                    "severity": "low",
+                    "src_ip": "192.0.2.50",
+                    "asset": "edge-gw",
+                }
+            )
+            assert alt_sup["status"] == "suppressed", alt_sup
+
+            # VIP asset severity escalation rule
+            _, alt_vip, _, _ = svc.ingest_alert(
+                {
+                    "title": "vrf-B31核心资产异常登录",
+                    "source": "edr",
+                    "severity": "medium",
+                    "src_ip": "198.51.100.77",
+                    "asset": "prod-app-07.corp.local",
+                }
+            )
+            assert alt_vip["severity"] == "critical", alt_vip
+            vip_rule = svc.get_automation_rule("seed-rule-vip-escalate")
+            assert vip_rule["hit_count"] >= 1, vip_rule
+
+            # Enable seed C2 triage rule in isolated temp DB -> create_incident queues trigger_triage
+            svc.save_automation_rule({"enabled": True}, rule_id="seed-rule-auto-triage-c2", operator="vrf-admin")
+            inc_c2 = svc.create_incident(
+                {
+                    "title": "vrf-B31高危C2规则触发",
+                    "summary": "外联 185.220.101.42",
+                    "category": "c2",
+                    "severity": "critical",
+                },
+                operator="vrf-admin",
+            )
+            triggers = svc.pop_pending_rule_triggers()
+            assert any(
+                t["incident_id"] == inc_c2["id"] and t["type"] == "trigger_triage"
+                for t in triggers
+            ), triggers
+            assert "Auto-Triaged" in (inc_c2.get("tags") or []), inc_c2
+
+    return "verified 3 seed lookup tables/rules guards (403), IPv4 CIDR match, rule allowlist (400), dry-run, scanner suppress, VIP escalate, & C2 triage trigger"
+
+
+async def b32_enrichment_checklist_commands_and_metrics_boundaries() -> str:
+    from backend.mock_bridge import MockBridgeStore
+    from bridge.incident_service import IncidentService
+    from bridge.local_mcp_gateway import (
+        simulate_asset_lookup,
+        simulate_ioc_enrichment,
+        simulate_whois_lookup,
+    )
+
+    # 1. MCP Gateway enrichment simulators deterministic output
+    enr_c2 = simulate_ioc_enrichment("185.220.101.42", ioc_type="ipv4")
+    assert enr_c2["reputation"] == "malicious" and enr_c2["threat_score"] >= 80, enr_c2
+    enr_cve = simulate_ioc_enrichment("CVE-2024-3400", ioc_type="cve")
+    assert enr_cve["reputation"] == "malicious" and enr_cve["threat_score"] >= 85 and enr_cve["cvss"] >= 9.0, enr_cve
+    who = simulate_whois_lookup("185.220.101.42")
+    assert who["tool"] == "out-net/ti/whois_lookup" and who["asn"], who
+    asset = simulate_asset_lookup("prod-app-07.corp.local")
+    assert asset["tool"] == "cmdb/lookup_asset" and "P0" in asset["tier"], asset
+
+    with tempfile.TemporaryDirectory(prefix="vrf-inc-b32-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+            svc = IncidentService(st)
+
+            # 2. Seed checklist tasks exist & new incident task lifecycle persists + appears in KB archive
+            seed_det = svc.get_incident_detail("seed-inc-powershell-c2")
+            assert len(seed_det.get("tasks") or []) >= 2, seed_det
+
+            inc = svc.create_incident(
+                {
+                    "title": "vrf-B32事件富化清单指令指标测试",
+                    "summary": "主机 prod-app-07.corp.local 外联 185.220.101.42",
+                    "severity": "high",
+                    "affected_assets": ["prod-app-07.corp.local"],
+                },
+                operator="vrf-admin",
+            )
+            inc_id = inc["id"]
+            det0 = svc.get_incident_detail(inc_id)
+            art = next(a for a in det0["artifacts"] if a["normalized_value"] == "185.220.101.42")
+
+            enr_res = svc.apply_artifact_enrichments(
+                inc_id,
+                [
+                    {
+                        "artifact_id": art["id"],
+                        "value": art["value"],
+                        "reputation": enr_c2["reputation"],
+                        "enrichment": enr_c2,
+                    },
+                    {
+                        "value": "prod-app-07.corp.local",
+                        "artifact_type": "hostname",
+                        "reputation": "unknown",
+                        "enrichment": {"summary": "CMDB VIP", "threat_score": 0},
+                    },
+                ],
+                operator="vrf-admin",
+                gateway_used=True,
+            )
+            assert enr_res["enriched_count"] == 2, enr_res
+            vip_item = next(x for x in enr_res["items"] if x["value"] == "prod-app-07.corp.local")
+            assert any(
+                m["table_id"] == "seed-tbl-vip-assets"
+                for m in (vip_item["enrichment"].get("lookup_matches") or [])
+            ), vip_item
+
+            tk = svc.create_incident_task(
+                inc_id,
+                {"title": "vrf-核查并阻断外联", "priority": "P0", "playbook_id": "tpl-pb-high-risk-triage"},
+                operator="vrf-admin",
+            )
+            tk_done = svc.update_incident_task(inc_id, tk["id"], {"status": "done"}, operator="vrf-admin")
+            assert tk_done["status"] == "done" and tk_done["completed_at"], tk_done
+
+            _fn, md = svc.build_kb_archive_markdown(inc_id)
+            assert "## 6. 处置清单" in md and "[x] [P0] vrf-核查并阻断外联" in md, md
+
+            # 3. /command parser strict allowlist
+            assert svc.parse_followup_command("/lookup prod-app-07.corp.local") == ("lookup", "prod-app-07.corp.local")
+            assert svc.parse_followup_command("/triage") == ("triage", "")
+            for bad_cmd in ("lookup prod", "/unknown_cmd 1.1.1.1", "/whois", "/enrich   "):
+                got_400 = False
+                try:
+                    svc.parse_followup_command(bad_cmd)
+                except PlatformApiError as exc:
+                    got_400 = exc.status_code == 400 and exc.code == ErrorCode.BAD_REQUEST
+                assert got_400, f"Invalid command must return 400: {bad_cmd}"
+
+            # 4. SOC metrics payload schema & non-zero counters
+            metrics = svc.get_incident_metrics()
+            assert metrics["summary"]["total_incidents"] >= 3
+            assert metrics["summary"]["total_tasks"] >= 4
+            assert metrics["task_stats"]["done"] >= 1
+            assert len(metrics["rule_stats"]) >= 3
+
+    # 5. MockBridge 1:1 parity for enrichment, tasks, commands & metrics
+    mb = MockBridgeStore()
+    u = platform_deps_mod.CurrentUser(
+        user_id="vrf-admin", username="vrf-admin", role="platform_admin", allowed_profiles=[]
+    )
+    m_cmd = mb.execute_mock_incident_command(
+        "seed-inc-powershell-c2",
+        command_text="/lookup 192.0.2.50",
+        user=u,
+    )
+    assert m_cmd["command"] == "lookup" and m_cmd["result"]["matches"], m_cmd
+    m_met = mb._ensure_mock_incidents().get_incident_metrics()
+    assert "summary" in m_met and "source_stats" in m_met
+    return "verified MCP Gateway enrichment simulators, lookup cross-match, checklist tasks, /command allowlist, SOC metrics, & MockBridge parity"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -3397,6 +3979,10 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B26", "剧本种子模板保护、版本快照、HITL 审批状态机与定时调度 target_type=playbook 闭环", b26_playbook_storage_seed_and_scheduler_target),
         ("L4-B27", "IOC 自动提取器 defang 还原、6 类指标解析、内外网识别与版本号/文件后缀防误报", b27_ioc_extractor_refang_and_false_positive_guards),
         ("L4-B28", "安全事件中心种子保护、告警指纹折叠、状态机非法流转拦截、跨事件 IOC 关联与 MockBridge 1:1 契约", b28_incident_state_machine_folding_correlation_and_mock_parity),
+        ("L4-B29", "事件中心 P1 跨事件 IOC 钻取、告警/事件批量处置状态机守卫与 MockBridge 1:1 契约", b29_incident_p1_ioc_drilldown_and_batch_triage_boundaries),
+        ("L4-B30", "事件跟进说明(人工/智能体/剧本回执)全文落盘、人工定性锁保护与复盘归档边界", b30_incident_followup_notes_human_lock_and_playbook_writeback),
+        ("L4-B31", "事件查找表(精确/CIDR)与自动化编排规则白名单校验、Dry-Run、Scanner抑制与VIP升级边界", b31_lookup_tables_and_automation_rules_boundaries),
+        ("L4-B32", "MCP Gateway IOC富化、事件处置清单、行内斜杠指令白名单、SOC指标计算与MockBridge契约", b32_enrichment_checklist_commands_and_metrics_boundaries),
     ]
 
     results: List[BoundaryResult] = []

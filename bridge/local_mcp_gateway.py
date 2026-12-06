@@ -13,8 +13,10 @@ cross-network security product tools (`<zone>/<service>/<func>`, including
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 import secrets
 import urllib.error
 import urllib.parse
@@ -241,6 +243,20 @@ CATALOG_TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "ti/enrich_ioc",
+        "title": "多源威胁情报与资产上下文富化",
+        "description": "聚合内外部威胁情报源、ASN/归属地、攻击家族、CVE CVSS 及内网 CMDB 上下文，对 IP/域名/URL/Hash/CVE 进行全量富化。",
+        "annotations": {"readOnlyHint": True, "riskLevel": "low"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ioc": {"type": "string", "description": "待富化的 IOC 指标值"},
+                "ioc_type": {"type": "string", "description": "ipv4 / domain / url / sha256 / md5 / cve / hostname / email", "default": ""},
+            },
+            "required": ["ioc"],
+        },
+    },
+    {
         "name": "out-net/ti/query_passive_dns",
         "title": "外网被动 DNS 跨网检索",
         "description": "经由 MCP Gateway 跨网查询外部威胁情报源的被动 DNS 历史解析与关联基础设施。",
@@ -252,6 +268,19 @@ CATALOG_TOOLS: List[Dict[str, Any]] = [
                 "limit": {"type": "integer", "description": "返回条数上限", "default": 15},
             },
             "required": ["indicator"],
+        },
+    },
+    {
+        "name": "out-net/ti/whois_lookup",
+        "title": "外网 WHOIS / RDAP 归属查询",
+        "description": "经由 MCP Gateway 跨网查询公网 IP 或域名的注册商、ASN 自治域、Netblock CIDR 与注册主体信息。",
+        "annotations": {"readOnlyHint": True, "riskLevel": "low"},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "公网 IP 或域名"},
+            },
+            "required": ["target"],
         },
     },
     # ---- Firewall (Cross-Network DMZ) ----
@@ -415,6 +444,455 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_KNOWN_MALICIOUS_IPS = {
+    "185.220.101.42": {
+        "threat_score": 94,
+        "confidence": 0.96,
+        "asn": "AS205100",
+        "org": "Tor-Exit / F3Netze Relay",
+        "country": "DE",
+        "tags": ["C2", "Tor-Exit", "CobaltStrike"],
+        "threat_families": ["CobaltStrike", "Beacon-HTTPS"],
+        "summary": "高危已知 C2 出口节点与 Tor 匿名中继，近 24h 在多家威胁情报源命中率 94%。",
+        "passive_dns": [
+            {"domain": "cdn-update-sync.example", "ip": "185.220.101.42", "first_seen": "2026-10-18", "last_seen": "2026-12-05"},
+            {"domain": "exfil-c2.evil-example.net", "ip": "185.220.101.42", "first_seen": "2026-11-10", "last_seen": "2026-12-06"},
+        ],
+    },
+    "45.155.205.19": {
+        "threat_score": 89,
+        "confidence": 0.91,
+        "asn": "AS49392",
+        "org": "FastFlux Hosting Ltd",
+        "country": "NL",
+        "tags": ["Credential-Stuffing", "BruteForce", "Proxy"],
+        "threat_families": ["CredentialStuffing-Botnet"],
+        "summary": "公网撞库与暴力破解高频源站 IP，多个 WAF 边缘节点已阻断。",
+        "passive_dns": [
+            {"domain": "auth-check.fastflux.example", "ip": "45.155.205.19", "first_seen": "2026-11-02", "last_seen": "2026-12-06"},
+        ],
+    },
+}
+
+_KNOWN_SUSPICIOUS_IPS = {
+    "198.51.100.77": {
+        "threat_score": 68,
+        "confidence": 0.78,
+        "asn": "AS64512",
+        "org": "Cloud Edge Probe Pool",
+        "country": "US",
+        "tags": ["WAF-Probe", "SQLi-Scanner", "Automation"],
+        "threat_families": ["Automated-SQLi-Probe"],
+        "summary": "公网 SQLi / 敏感路径自动化探测源，建议结合 WAF 阻断记录观察。",
+    },
+    "203.0.113.99": {
+        "threat_score": 62,
+        "confidence": 0.74,
+        "asn": "AS64513",
+        "org": "Bulletproof VPS TestNet",
+        "country": "SG",
+        "tags": ["DNS-Tunneling", "DGA-Suspect"],
+        "threat_families": ["DNSCat2-Suspect"],
+        "summary": "疑似 DNS 隧道对端解析服务器，存在高频 TXT 子域请求特征。",
+    },
+}
+
+_KNOWN_BENIGN_VALUES = {
+    "192.0.2.50": ("benign", "企业授权周期性漏洞扫描器出口节点。", ["Authorized-Scanner"]),
+    "198.51.100.200": ("benign", "企业授权红蓝对抗演练白名单地址。", ["RedTeam-Allowlist"]),
+    "8.8.8.8": ("benign", "Google Public DNS 解析节点。", ["Public-DNS"]),
+    "1.1.1.1": ("benign", "Cloudflare Public DNS 解析节点。", ["Public-DNS"]),
+    "portal.corp.example": ("benign", "企业对外门户主站域名，归属核心应用资产。", ["Corp-Portal", "DMZ"]),
+    "update.corp.example": ("benign", "企业内网/终端软件分发可信域。", ["Trusted-Egress"]),
+    "auth-sso.corp.example": ("benign", "企业统一身份认证网关域名。", ["Trusted-Egress", "SSO"]),
+}
+
+_CMDB_ASSETS: Dict[str, Dict[str, Any]] = {
+    "10.20.14.88": {
+        "asset_id": "AST-PROD-007",
+        "hostname": "prod-app-07.corp.local",
+        "ip": "10.20.14.88",
+        "owner": "核心支付业务研发组",
+        "owner_contact": "pay-sre@corp.example",
+        "tier": "P0-核心生产",
+        "zone": "intranet-prod",
+        "os": "Windows Server 2022",
+        "edr_status": "online",
+        "tags": ["VIP-Asset", "Payment-Core", "Internet-Facing-Behind-LB"],
+    },
+    "prod-app-07.corp.local": {
+        "asset_id": "AST-PROD-007",
+        "hostname": "prod-app-07.corp.local",
+        "ip": "10.20.14.88",
+        "owner": "核心支付业务研发组",
+        "owner_contact": "pay-sre@corp.example",
+        "tier": "P0-核心生产",
+        "zone": "intranet-prod",
+        "os": "Windows Server 2022",
+        "edr_status": "online",
+        "tags": ["VIP-Asset", "Payment-Core", "Internet-Facing-Behind-LB"],
+    },
+    "portal.corp.example": {
+        "asset_id": "AST-DMZ-012",
+        "hostname": "portal.corp.example",
+        "ip": "203.0.113.18",
+        "owner": "门户运维团队",
+        "owner_contact": "portal-ops@corp.example",
+        "tier": "P1-核心门户",
+        "zone": "dmz-edge",
+        "os": "Linux / Nginx + WAF",
+        "edr_status": "online",
+        "tags": ["DMZ-Ingress", "VIP-Asset"],
+    },
+    "10.10.20.15": {
+        "asset_id": "AST-CORP-041",
+        "hostname": "workstation-fin-15.corp.local",
+        "ip": "10.10.20.15",
+        "owner": "财务部终端",
+        "owner_contact": "it-helpdesk@corp.example",
+        "tier": "P2-办公终端",
+        "zone": "corp-office",
+        "os": "Windows 11 Enterprise",
+        "edr_status": "online",
+        "tags": ["Finance-Endpoint"],
+    },
+}
+
+
+def _detect_ioc_type(value: str, hint: str = "") -> str:
+    h = (hint or "").strip().lower()
+    if h in ("ip", "ipv4", "ipv6", "domain", "url", "hash", "sha256", "md5", "sha1", "cve", "email", "host", "hostname"):
+        if h in ("ipv4", "ipv6"):
+            return "ip"
+        if h in ("sha256", "md5", "sha1"):
+            return "hash"
+        if h == "hostname":
+            return "host"
+        return h
+    v = value.strip()
+    if re.match(r"^CVE-\d{4}-\d{4,}$", v, re.IGNORECASE):
+        return "cve"
+    if re.match(r"^[a-fA-F0-9]{64}$", v) or re.match(r"^[a-fA-F0-9]{32}$", v) or re.match(r"^[a-fA-F0-9]{40}$", v):
+        return "hash"
+    if v.lower().startswith(("http://", "https://")):
+        return "url"
+    if "@" in v and "." in v.split("@", 1)[1]:
+        return "email"
+    try:
+        ipaddress.ip_address(v)
+        return "ip"
+    except ValueError:
+        pass
+    if v.lower().endswith(".corp.local"):
+        return "host"
+    if "." in v:
+        return "domain"
+    return "host"
+
+
+def _is_internal_indicator(value: str, ioc_type: str) -> bool:
+    v = value.strip().lower()
+    if ioc_type == "ip":
+        try:
+            ip_obj = ipaddress.ip_address(v)
+            return bool(ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local)
+        except ValueError:
+            return False
+    if v.endswith(".corp.local") or v.endswith(".internal") or v in _CMDB_ASSETS:
+        return True
+    return False
+
+
+def simulate_asset_lookup(target: str, ts: str = "") -> Dict[str, Any]:
+    ts = ts or _now_iso()
+    key = (target or "10.20.14.88").strip()
+    lower = key.lower()
+    matched = None
+    for k, record in _CMDB_ASSETS.items():
+        if k.lower() == lower:
+            matched = dict(record)
+            break
+    if matched is None:
+        is_priv = _is_internal_indicator(key, _detect_ioc_type(key))
+        matched = {
+            "asset_id": f"AST-AUTO-{abs(hash(lower)) % 900 + 100}",
+            "hostname": key if not re.match(r"^\d+\.\d+\.\d+\.\d+$", key) else f"host-{key.replace('.', '-')}.corp.local",
+            "ip": key if re.match(r"^\d+\.\d+\.\d+\.\d+$", key) else "10.20.88.19",
+            "owner": "内网基础设施组" if is_priv else "外部公网地址（非 CMDB 纳管）",
+            "owner_contact": "infra-oncall@corp.example" if is_priv else "external-unknown",
+            "tier": "P2-内网常规资产" if is_priv else "External",
+            "zone": "intranet" if is_priv else "external",
+            "os": "Linux 6.x" if is_priv else "Unknown",
+            "edr_status": "online" if is_priv else "unmanaged",
+            "tags": ["CMDB-Managed"] if is_priv else ["External-Address"],
+        }
+    return {
+        "tool": "cmdb/lookup_asset",
+        "network_zone": "intranet",
+        "service_type": "cmdb",
+        "target": key,
+        "queried_at": ts,
+        **matched,
+    }
+
+
+def simulate_whois_lookup(target: str, ts: str = "") -> Dict[str, Any]:
+    ts = ts or _now_iso()
+    key = (target or "185.220.101.42").strip()
+    lower = key.lower()
+    if lower in _KNOWN_MALICIOUS_IPS:
+        info = _KNOWN_MALICIOUS_IPS[lower]
+        return {
+            "tool": "out-net/ti/whois_lookup",
+            "network_zone": "out-net",
+            "service_type": "ti",
+            "route": "平台内网 → MCP Gateway → out-net → ti",
+            "target": key,
+            "asn": info["asn"],
+            "org": info["org"],
+            "country": info["country"],
+            "cidr": "185.220.101.0/24" if lower == "185.220.101.42" else "45.155.205.0/24",
+            "abuse_contact": "abuse@ripe-relay.example",
+            "created": "2024-03-14",
+            "queried_at": ts,
+        }
+    if lower in _KNOWN_SUSPICIOUS_IPS:
+        info = _KNOWN_SUSPICIOUS_IPS[lower]
+        return {
+            "tool": "out-net/ti/whois_lookup",
+            "network_zone": "out-net",
+            "service_type": "ti",
+            "route": "平台内网 → MCP Gateway → out-net → ti",
+            "target": key,
+            "asn": info["asn"],
+            "org": info["org"],
+            "country": info["country"],
+            "cidr": f"{key.rsplit('.', 1)[0]}.0/24",
+            "abuse_contact": "abuse@cloud-probe.example",
+            "created": "2025-01-20",
+            "queried_at": ts,
+        }
+    if _is_internal_indicator(key, _detect_ioc_type(key)):
+        return {
+            "tool": "out-net/ti/whois_lookup",
+            "network_zone": "out-net",
+            "service_type": "ti",
+            "route": "平台内网 → MCP Gateway → out-net → ti",
+            "target": key,
+            "asn": "PRIVATE-RFC1918",
+            "org": "Enterprise Internal Network",
+            "country": "INTERNAL",
+            "cidr": "10.0.0.0/8",
+            "abuse_contact": "soc@corp.example",
+            "created": "2020-01-01",
+            "queried_at": ts,
+        }
+    return {
+        "tool": "out-net/ti/whois_lookup",
+        "network_zone": "out-net",
+        "service_type": "ti",
+        "route": "平台内网 → MCP Gateway → out-net → ti",
+        "target": key,
+        "asn": "AS13335" if key in ("1.1.1.1", "8.8.8.8") else f"AS{40000 + (abs(hash(lower)) % 9000)}",
+        "org": "Cloud / Registrar Network" if "." in key else "Unknown",
+        "country": "US",
+        "registrar": "Example Registrar Inc.",
+        "created": "2023-08-11",
+        "queried_at": ts,
+    }
+
+
+def simulate_ioc_enrichment(ioc: str, ioc_type: str = "", ts: str = "") -> Dict[str, Any]:
+    ts = ts or _now_iso()
+    val = (ioc or "").strip()
+    lower = val.lower()
+    detected_type = _detect_ioc_type(val, hint=ioc_type)
+    is_internal = _is_internal_indicator(val, detected_type)
+
+    if lower in _KNOWN_MALICIOUS_IPS:
+        info = _KNOWN_MALICIOUS_IPS[lower]
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val,
+            "ioc_type": detected_type,
+            "is_internal": False,
+            "reputation": "malicious",
+            "confidence": info["confidence"],
+            "threat_score": info["threat_score"],
+            "asn": info["asn"],
+            "org": info["org"],
+            "country": info["country"],
+            "tags": list(info["tags"]),
+            "threat_families": list(info["threat_families"]),
+            "passive_dns": list(info["passive_dns"]),
+            "sources": [
+                {"provider": "MCP-TI-Feed", "verdict": "malicious", "score": info["threat_score"]},
+                {"provider": "MCP-PassiveDNS", "verdict": "malicious", "hits": len(info["passive_dns"])},
+                {"provider": "MCP-AbuseDB", "verdict": "malicious", "reports": 142},
+            ],
+            "summary": info["summary"],
+            "enriched_at": ts,
+        }
+
+    if lower in _KNOWN_SUSPICIOUS_IPS:
+        info = _KNOWN_SUSPICIOUS_IPS[lower]
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val,
+            "ioc_type": detected_type,
+            "is_internal": False,
+            "reputation": "suspicious",
+            "confidence": info["confidence"],
+            "threat_score": info["threat_score"],
+            "asn": info["asn"],
+            "org": info["org"],
+            "country": info["country"],
+            "tags": list(info["tags"]),
+            "threat_families": list(info["threat_families"]),
+            "passive_dns": [],
+            "sources": [
+                {"provider": "MCP-TI-Feed", "verdict": "suspicious", "score": info["threat_score"]},
+                {"provider": "MCP-WAF-Intel", "verdict": "suspicious", "reports": 29},
+            ],
+            "summary": info["summary"],
+            "enriched_at": ts,
+        }
+
+    if lower in _KNOWN_BENIGN_VALUES:
+        rep, summary, tags = _KNOWN_BENIGN_VALUES[lower]
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val,
+            "ioc_type": detected_type,
+            "is_internal": is_internal,
+            "reputation": rep,
+            "confidence": 0.94,
+            "threat_score": 5,
+            "asn": "CORP-ALLOWLIST" if is_internal or "corp" in lower else "AS13335",
+            "country": "CORP" if is_internal or "corp" in lower else "US",
+            "tags": list(tags),
+            "threat_families": [],
+            "passive_dns": [],
+            "sources": [
+                {"provider": "MCP-Allowlist-Catalog", "verdict": "benign", "score": 5},
+            ],
+            "summary": summary,
+            "enriched_at": ts,
+        }
+
+    if is_internal:
+        asset = simulate_asset_lookup(val, ts=ts)
+        is_vip = "prod-app-07" in lower or lower == "10.20.14.88"
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val,
+            "ioc_type": detected_type,
+            "is_internal": True,
+            "reputation": "suspicious" if is_vip else "benign",
+            "confidence": 0.88,
+            "threat_score": 55 if is_vip else 12,
+            "asn": "PRIVATE-RFC1918",
+            "country": "INTERNAL",
+            "tags": list(asset.get("tags") or ["Internal-Asset"]),
+            "threat_families": [],
+            "cmdb_asset": {
+                "asset_id": asset.get("asset_id"),
+                "hostname": asset.get("hostname"),
+                "owner": asset.get("owner"),
+                "tier": asset.get("tier"),
+                "zone": asset.get("zone"),
+                "edr_status": asset.get("edr_status"),
+            },
+            "sources": [
+                {"provider": "MCP-CMDB", "verdict": "matched", "tier": asset.get("tier")},
+            ],
+            "summary": f"内网 CMDB 匹配资产 {asset.get('hostname')}（{asset.get('tier')} · 负责人 {asset.get('owner')}）。",
+            "enriched_at": ts,
+        }
+
+    if detected_type == "cve":
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val.upper(),
+            "ioc_type": "cve",
+            "is_internal": False,
+            "reputation": "malicious" if "2024" in val or "2025" in val or "2026" in val else "suspicious",
+            "confidence": 0.90,
+            "threat_score": 88 if "2024" in val or "2025" in val or "2026" in val else 70,
+            "cvss": 9.8 if "2024" in val or "2025" in val or "2026" in val else 7.5,
+            "tags": ["KEV-Active-Exploit", "RCE-Risk"],
+            "threat_families": ["In-The-Wild-Exploitation"],
+            "sources": [
+                {"provider": "MCP-NVD-Mirror", "cvss": 9.8},
+                {"provider": "MCP-CISA-KEV", "listed": True},
+            ],
+            "summary": f"漏洞情报 {val.upper()} 已纳入高危主动利用清单，建议核查边界与主机受影响组件版本。",
+            "enriched_at": ts,
+        }
+
+    if (
+        "evil" in lower
+        or "c2" in lower
+        or "mal" in lower
+        or lower in ("44d88612fea8a8f36de82e1278abb02f", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    ):
+        return {
+            "tool": "ti/enrich_ioc",
+            "network_zone": "intranet",
+            "service_type": "ti",
+            "ioc": val,
+            "ioc_type": detected_type,
+            "is_internal": False,
+            "reputation": "malicious",
+            "confidence": 0.92,
+            "threat_score": 90,
+            "asn": "AS209854",
+            "country": "RU",
+            "tags": ["Malicious-Indicator", "High-Confidence"],
+            "threat_families": ["Malware-Loader" if detected_type == "hash" else "C2-Infrastructure"],
+            "passive_dns": [
+                {"domain": val if detected_type == "domain" else "exfil.evil-example.net", "ip": "185.220.101.42", "first_seen": "2026-11-12", "last_seen": "2026-12-06"},
+            ],
+            "sources": [
+                {"provider": "MCP-TI-Feed", "verdict": "malicious", "score": 90},
+                {"provider": "MCP-Sandbox", "verdict": "malicious", "detections": "42/68"},
+            ],
+            "summary": f"威胁情报命中高危恶意 {detected_type.upper()} 指标，建议立即封禁并排查关联会话。",
+            "enriched_at": ts,
+        }
+
+    return {
+        "tool": "ti/enrich_ioc",
+        "network_zone": "intranet",
+        "service_type": "ti",
+        "ioc": val,
+        "ioc_type": detected_type,
+        "is_internal": False,
+        "reputation": "suspicious" if detected_type in ("url", "domain") and ("login" in lower or "tunnel" in lower) else "unknown",
+        "confidence": 0.65,
+        "threat_score": 42 if detected_type in ("url", "domain") and ("login" in lower or "tunnel" in lower) else 18,
+        "asn": f"AS{30000 + (abs(hash(lower)) % 9000)}" if detected_type in ("ip", "domain") else "",
+        "country": "US" if detected_type in ("ip", "domain") else "",
+        "tags": ["Observed-External"],
+        "threat_families": [],
+        "sources": [
+            {"provider": "MCP-TI-Feed", "verdict": "unclassified", "score": 18},
+        ],
+        "summary": "MCP Gateway 暂未命中明确恶意家族标签，已补充基础网络上下文供结合原始日志研判。",
+        "enriched_at": ts,
+    }
+
+
 def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, Any]:
     ts = _now_iso()
     if name == "out-net/waf/getlogs":
@@ -509,42 +987,51 @@ def _execute_tool(name: str, args: Dict[str, Any], profile: str) -> Dict[str, An
             ],
         }
     if name == "cmdb/lookup_asset":
-        target = str(args.get("target") or "10.20.14.88")
-        return {
-            "tool": name,
-            "network_zone": "intranet",
-            "service_type": "cmdb",
-            "asset": {
-                "ip": target,
-                "hostname": "prod-app-07",
-                "zone": "核心业务区",
-                "owner": "支付研发组",
-                "criticality": "Tier-1",
-            },
-        }
+        target = str(args.get("target") or "10.20.14.88").strip()
+        return simulate_asset_lookup(target, ts=ts)
     if name == "ti/lookup_ioc":
-        ioc = str(args.get("ioc") or "185.220.101.42")
+        ioc = str(args.get("ioc") or "185.220.101.42").strip()
+        ioc_type = str(args.get("ioc_type") or "").strip().lower()
+        enr = simulate_ioc_enrichment(ioc, ioc_type=ioc_type, ts=ts)
         return {
             "tool": name,
             "network_zone": "intranet",
             "service_type": "ti",
-            "ioc": ioc,
-            "verdict": "malicious",
-            "confidence": 0.94,
-            "tags": ["C2", "Tor-Exit", "Scanner"],
+            "ioc": enr["ioc"],
+            "ioc_type": enr["ioc_type"],
+            "verdict": enr["reputation"],
+            "confidence": enr["confidence"],
+            "threat_score": enr["threat_score"],
+            "tags": enr["tags"],
+            "summary": enr["summary"],
         }
+    if name == "ti/enrich_ioc":
+        ioc = str(args.get("ioc") or "").strip()
+        ioc_type = str(args.get("ioc_type") or "").strip().lower()
+        return simulate_ioc_enrichment(ioc, ioc_type=ioc_type, ts=ts)
     if name == "out-net/ti/query_passive_dns":
-        ind = str(args.get("indicator") or "185.220.101.42")
+        ind = str(args.get("indicator") or "185.220.101.42").strip()
+        lower = ind.lower()
+        if lower in ("185.220.101.42", "evil-example.net") or "evil" in lower or "c2" in lower:
+            records = [
+                {"domain": "cdn-update-sync.example", "ip": "185.220.101.42", "first_seen": "2026-10-18", "last_seen": "2026-12-05"},
+                {"domain": "exfil-c2.evil-example.net", "ip": "185.220.101.42", "first_seen": "2026-11-10", "last_seen": "2026-12-06"},
+            ]
+        else:
+            records = [
+                {"domain": ind if "." in ind and not ind.replace(".", "").isdigit() else f"edge-{abs(hash(ind)) % 90 + 10}.corp-cdn.example", "ip": ind if ind.replace(".", "").isdigit() else "198.51.100.77", "first_seen": "2026-11-01", "last_seen": "2026-12-04"},
+            ]
         return {
             "tool": name,
             "network_zone": "out-net",
             "service_type": "ti",
             "route": "平台内网 → MCP Gateway → out-net → ti",
             "indicator": ind,
-            "records": [
-                {"domain": "cdn-update-sync.example", "first_seen": "2026-11-10", "last_seen": "2026-12-01"},
-            ],
+            "records": records,
         }
+    if name == "out-net/ti/whois_lookup":
+        target = str(args.get("target") or "").strip()
+        return simulate_whois_lookup(target, ts=ts)
     if name == "dmz/fw/query_nat_sessions":
         return {
             "tool": name,

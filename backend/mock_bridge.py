@@ -13,6 +13,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 from backend.errors import ErrorCode, raise_api_error
 from backend.platform_deps import CurrentUser
 from bridge.incident_service import IncidentService, VERDICT_OUTPUT_SCHEMA
+from bridge.local_mcp_gateway import (
+    simulate_asset_lookup,
+    simulate_ioc_enrichment,
+    simulate_whois_lookup,
+)
 from bridge.task_templates import (
     BUILTIN_SINGLE_TASK_TEMPLATES,
     DEFAULT_SINGLE_TASK_TIMEOUT_SEC,
@@ -3754,6 +3759,152 @@ class MockBridgeStore:
             timeline_summary=f"事件复盘报告已归档至知识库 [{kb_id}]（{filename}）",
         )
         return {"document": doc, "link": link}
+
+    def enrich_mock_incident_artifacts(
+        self,
+        incident_id: str,
+        *,
+        artifact_ids: List[str],
+        value: Optional[str],
+        artifact_type: Optional[str],
+        operator: str,
+    ) -> Dict[str, Any]:
+        svc = self._ensure_mock_incidents()
+        detail = svc.get_incident_detail(incident_id)
+        arts = detail["artifacts"]
+        if value and value.strip():
+            targets = [{"id": "", "value": value.strip(), "artifact_type": (artifact_type or "").strip()}]
+        elif artifact_ids:
+            id_set = set(artifact_ids)
+            targets = [a for a in arts if a["id"] in id_set]
+        else:
+            targets = list(arts)
+        if not targets:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "当前事件没有可供富化的 IOC 指标")
+        records: List[Dict[str, Any]] = []
+        for tgt in targets[:25]:
+            val = str(tgt.get("value") or "").strip()
+            atype = str(tgt.get("artifact_type") or "").strip()
+            if not val:
+                continue
+            out = simulate_ioc_enrichment(val, ioc_type=atype)
+            records.append(
+                {
+                    "artifact_id": tgt.get("id") or "",
+                    "value": val,
+                    "artifact_type": atype or out.get("ioc_type") or "",
+                    "reputation": out.get("reputation") or "unknown",
+                    "enrichment": out,
+                }
+            )
+        return svc.apply_artifact_enrichments(
+            incident_id, records, operator=operator, actor_type="user", gateway_used=False
+        )
+
+    def execute_mock_incident_command(
+        self,
+        incident_id: str,
+        *,
+        command_text: str,
+        user: CurrentUser,
+    ) -> Dict[str, Any]:
+        svc = self._ensure_mock_incidents()
+        svc.get_incident_detail(incident_id)
+        cmd, arg = svc.parse_followup_command(command_text)
+        tool_used = ""
+        result_data: Any = {}
+        note_lines: List[str] = []
+        created_task: Optional[Dict[str, Any]] = None
+
+        if cmd == "enrich":
+            tool_used = "ti/enrich_ioc"
+            out = simulate_ioc_enrichment(arg)
+            enr_res = svc.apply_artifact_enrichments(
+                incident_id,
+                [{"value": arg, "reputation": out.get("reputation") or "unknown", "enrichment": out}],
+                operator=user.user_id,
+                actor_type="user",
+                gateway_used=False,
+            )
+            result_data = {"enrichment": out, "applied": enr_res}
+            note_lines = [
+                f"指令 `/enrich {arg}` 执行完成（`{tool_used}`）",
+                f"- **信誉定级**：`{out.get('reputation', 'unknown')}`（威胁分：{out.get('threat_score', '-')}）",
+                f"- **摘要**：{out.get('summary') or '无'}",
+            ]
+        elif cmd == "whois":
+            tool_used = "out-net/ti/whois_lookup"
+            out = simulate_whois_lookup(arg)
+            result_data = out
+            note_lines = [
+                f"指令 `/whois {arg}` 执行完成（`{tool_used}`）",
+                f"- **ASN / 组织**：{out.get('asn', '-')} / {out.get('org', '-')}",
+                f"- **国家 / 网段**：{out.get('country', '-')} / {out.get('cidr', out.get('registrar', '-'))}",
+            ]
+        elif cmd == "asset":
+            tool_used = "cmdb/lookup_asset"
+            out = simulate_asset_lookup(arg)
+            result_data = out
+            note_lines = [
+                f"指令 `/asset {arg}` CMDB 资产反查完成（`{tool_used}`）",
+                f"- **资产主机**：`{out.get('hostname', '-')}`（{out.get('tier', '-')} · {out.get('owner', '-')}）",
+            ]
+        elif cmd == "waf":
+            tool_used = "out-net/waf/getlogs"
+            result_data = {
+                "tool": tool_used,
+                "total": 1,
+                "logs": [
+                    {
+                        "domain": "portal.corp.example",
+                        "src_ip": arg,
+                        "uri": "/api/v2/auth/login",
+                        "rule_id": "942100",
+                        "action": "blocked",
+                    }
+                ],
+            }
+            note_lines = [
+                f"指令 `/waf {arg}` 外网 WAF 日志检索完成（命中 1 条阻断日志）",
+            ]
+        elif cmd == "lookup":
+            tool_used = "incident/lookup_tables"
+            matches = svc.match_lookup_tables([arg])
+            result_data = {"target": arg, "matches": matches}
+            note_lines = (
+                [f"指令 `/lookup {arg}` 命中 {len(matches)} 条查找表记录："]
+                + [f"- 表《{m['table_name']}》：{m['entry_value']} — {m['note']}" for m in matches]
+                if matches
+                else [f"指令 `/lookup {arg}` 未命中任何内置查找表。"]
+            )
+        elif cmd == "triage":
+            tool_used = "agent/incident-triage"
+            tri = self.trigger_mock_incident_triage(
+                incident_id, mode="single", agent="incident-triage", note=arg, user=user
+            )
+            created_task = tri.get("task")
+            result_data = tri
+            note_lines = [f"已通过 `/triage` 指令发起 AI 研判任务 {created_task['task_id'] if created_task else ''}。"]
+
+        note_res = svc.add_followup_note(
+            incident_id,
+            content="\n".join(note_lines),
+            note_type="triage_result",
+            title=f"快捷指令 /{cmd} {arg}".strip(),
+            operator=user.user_id,
+            actor_type="agent" if cmd != "triage" else "user",
+            metadata={"command": cmd, "arg": arg, "tool_used": tool_used, "gateway_used": False},
+        )
+        return {
+            "command": cmd,
+            "arg": arg,
+            "tool_used": tool_used,
+            "gateway_used": False,
+            "result": result_data,
+            "timeline_entry": note_res["timeline_entry"],
+            "extracted_iocs_added": note_res["extracted_iocs_added"],
+            "task": created_task,
+        }
 
 
 mock_bridge = MockBridgeStore()

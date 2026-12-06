@@ -18,6 +18,7 @@ import {
   ChevronRight,
   Clock,
   FileJson,
+  FilePlus2,
   FileText,
   Link2,
   Loader2,
@@ -37,6 +38,8 @@ import { platformApi } from '../api/endpoints';
 import { useChatSessionStore } from '../stores/chatSessionStore';
 import type {
   ConversationItem,
+  FollowupNoteType,
+  IncidentItem,
   PendingIncidentLaunch,
   PendingPlaybookLaunch,
   PendingSwarmLaunch,
@@ -87,6 +90,23 @@ const slashDismissed = ref(false);
 const playbookDraft = ref<PlaybookAiAssistResponse | null>(null);
 const generatingPlaybookDraft = ref(false);
 const promotingIncident = ref(false);
+
+// One-click write-back from assistant replies into Incident follow-up notes
+const writebackMsgId = ref<string | null>(null);
+const writebackIncidentId = ref('');
+const writebackNoteType = ref<FollowupNoteType>('triage_result');
+const writebackBusy = ref(false);
+const writebackCandidates = ref<IncidentItem[]>([]);
+const writebackLoadingList = ref(false);
+const writtenNoteMap = ref<Record<string, { incidentId: string; noteType: FollowupNoteType }>>({});
+
+const linkedIncidentId = computed(() => {
+  const conv = activeConversation.value;
+  if (conv?.source_type === 'incident' && conv.source_id) {
+    return conv.source_id;
+  }
+  return '';
+});
 
 const isSlashCommandMode = computed(() => {
   const trimmed = inputValue.value.trimStart();
@@ -308,6 +328,72 @@ async function promoteConversationToIncident() {
     emit('toast', err instanceof Error ? err.message : '升级为安全事件失败', 'warn');
   } finally {
     promotingIncident.value = false;
+  }
+}
+
+async function toggleMessageWriteback(msgId: string) {
+  if (writebackMsgId.value === msgId) {
+    writebackMsgId.value = null;
+    return;
+  }
+  writebackMsgId.value = msgId;
+  writebackNoteType.value = 'triage_result';
+  if (linkedIncidentId.value) {
+    writebackIncidentId.value = linkedIncidentId.value;
+    return;
+  }
+  writebackLoadingList.value = true;
+  try {
+    const res = await platformApi.listIncidents({ status: 'active', limit: 30 });
+    writebackCandidates.value = res.items || [];
+    if (!writebackIncidentId.value && writebackCandidates.value.length > 0) {
+      writebackIncidentId.value = writebackCandidates.value[0].id;
+    }
+  } catch {
+    writebackCandidates.value = [];
+  } finally {
+    writebackLoadingList.value = false;
+  }
+}
+
+async function submitMessageWriteback(msgId: string, content: string) {
+  const targetIncId = (linkedIncidentId.value || writebackIncidentId.value || '').trim();
+  if (!targetIncId) {
+    emit('toast', '请先选择目标安全事件', 'warn');
+    return;
+  }
+  const cleanText = (content || '').trim();
+  if (!cleanText) return;
+  writebackBusy.value = true;
+  try {
+    const agentSlug = activeAgent.value?.name || 'incident-triage';
+    const noteLabel =
+      writebackNoteType.value === 'triage_result'
+        ? '对话研判摘录'
+        : writebackNoteType.value === 'remediation_result'
+          ? '对话处置结果'
+          : '对话跟进说明';
+    const res = await platformApi.addIncidentNote(targetIncId, {
+      content: cleanText.slice(0, 10000),
+      note_type: writebackNoteType.value,
+      title: `${noteLabel} · ${activeConversation.value?.title || agentSlug}`.slice(0, 120),
+      actor_type: 'agent',
+      actor_id: agentSlug,
+      source_type: 'conversation',
+      source_id: activeConversation.value?.id || undefined,
+    });
+    writtenNoteMap.value = {
+      ...writtenNoteMap.value,
+      [msgId]: { incidentId: targetIncId, noteType: writebackNoteType.value },
+    };
+    writebackMsgId.value = null;
+    const iocHint =
+      res.extracted_iocs_added > 0 ? `，并自动提取 ${res.extracted_iocs_added} 项 IOC` : '';
+    emit('toast', `已写入事件 ${targetIncId} 跟进说明${iocHint}`, 'success');
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '写入事件跟进失败', 'warn');
+  } finally {
+    writebackBusy.value = false;
   }
 }
 
@@ -837,17 +923,107 @@ onUnmounted(() => {
               </div>
 
               <!-- Standard User / Assistant Bubble (TinyRobot TrBubble) -->
-              <TrBubble
-                v-else
-                :role="msg.role"
-                :placement="msg.role === 'user' ? 'end' : 'start'"
-                :avatar="msg.role === 'user' ? userAvatarNode : botAvatarNode"
-                shape="corner"
-              >
-                <div class="text-[13.5px] leading-6">
-                  <MessageContent :text="msg.content || ''" />
+              <div v-else class="space-y-1.5">
+                <TrBubble
+                  :role="msg.role"
+                  :placement="msg.role === 'user' ? 'end' : 'start'"
+                  :avatar="msg.role === 'user' ? userAvatarNode : botAvatarNode"
+                  shape="corner"
+                >
+                  <div class="text-[13.5px] leading-6">
+                    <MessageContent :text="msg.content || ''" />
+                  </div>
+                </TrBubble>
+
+                <!-- One-click Write-back to Incident Follow-up Notes -->
+                <div
+                  v-if="msg.role === 'assistant' && msg.content && msg.content.trim() && !isStreaming"
+                  class="ml-10 flex flex-wrap items-center gap-2 text-[11.5px]"
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-200 dark:border-[#2e3545] bg-white dark:bg-[#1a1e28] text-slate-600 dark:text-slate-300 hover:border-[#1476ff] hover:text-[#1476ff] transition-colors"
+                    @click="toggleMessageWriteback(msg.id)"
+                  >
+                    <FilePlus2 class="w-3 h-3" />
+                    <span>
+                      {{
+                        linkedIncidentId
+                          ? `写入事件 ${linkedIncidentId} 跟进`
+                          : '写入事件跟进说明'
+                      }}
+                    </span>
+                  </button>
+
+                  <button
+                    v-if="writtenNoteMap[msg.id]"
+                    type="button"
+                    class="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline"
+                    @click="emit('promote-incident', { action: 'open', incidentId: writtenNoteMap[msg.id].incidentId })"
+                  >
+                    <CheckCircle2 class="w-3 h-3" />
+                    <span>已写入 {{ writtenNoteMap[msg.id].incidentId }} · 查看事件 →</span>
+                  </button>
                 </div>
-              </TrBubble>
+
+                <!-- Inline Write-back Picker -->
+                <div
+                  v-if="writebackMsgId === msg.id"
+                  class="ml-10 p-2.5 rounded-lg border border-[#1476ff]/30 bg-white dark:bg-[#1a1e28] shadow-xs flex flex-wrap items-center gap-2 text-[12px]"
+                >
+                  <template v-if="linkedIncidentId">
+                    <span class="font-mono text-[11.5px] text-slate-500">
+                      目标事件：{{ linkedIncidentId }}
+                    </span>
+                  </template>
+                  <template v-else>
+                    <span v-if="writebackLoadingList" class="text-[11.5px] text-slate-400">
+                      正在加载进行中事件...
+                    </span>
+                    <select
+                      v-else
+                      v-model="writebackIncidentId"
+                      class="h-7 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[11.5px] max-w-[240px]"
+                    >
+                      <option v-if="writebackCandidates.length === 0" value="">暂无进行中事件</option>
+                      <option
+                        v-for="inc in writebackCandidates"
+                        :key="inc.id"
+                        :value="inc.id"
+                      >
+                        {{ inc.id }} · {{ inc.title }}
+                      </option>
+                    </select>
+                  </template>
+
+                  <select
+                    v-model="writebackNoteType"
+                    class="h-7 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[11.5px]"
+                  >
+                    <option value="triage_result">研判结果</option>
+                    <option value="remediation_result">处理结果</option>
+                    <option value="manual_note">人工跟进</option>
+                    <option value="handoff">交接/升级说明</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    :disabled="writebackBusy || (!linkedIncidentId && !writebackIncidentId)"
+                    class="h-7 px-2.5 rounded bg-[#1476ff] hover:bg-[#0f64de] text-white text-[11.5px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    @click="submitMessageWriteback(msg.id, msg.content || '')"
+                  >
+                    <Loader2 v-if="writebackBusy" class="w-3 h-3 animate-spin" />
+                    <span>确认写入</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="h-7 px-2 text-[11.5px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    @click="writebackMsgId = null"
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
             </div>
           </template>
         </div>

@@ -1,11 +1,15 @@
 import { apiRequest } from './http';
 import type {
+  AlertBatchResponse,
   AlertItem,
   AlertSummaryStats,
+  ArtifactRelatedIncidentItem,
   ConfigSnapshotItem,
   ConversationItem,
   IncidentArtifactItem,
+  IncidentBatchResponse,
   IncidentDetailPayload,
+  IncidentFollowupNotePayload,
   IncidentItem,
   IncidentLinkItem,
   IncidentSummaryStats,
@@ -813,6 +817,17 @@ export const platformApi = {
       `/api/v1/alerts/${encodeURIComponent(alertId)}/promote`,
       { method: 'POST', body: JSON.stringify(payload || {}) }
     ),
+  batchAlerts: (payload: {
+    alert_ids: string[];
+    action: 'suppress' | 'activate' | 'promote_new' | 'merge';
+    target_incident_id?: string;
+    title?: string;
+    category?: string;
+  }) =>
+    apiRequest<AlertBatchResponse>('/api/v1/alerts/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   listIncidents: (params?: {
     status?: string;
@@ -832,6 +847,34 @@ export const platformApi = {
       `/api/v1/incidents${suffix}`
     );
   },
+  findIncidentsByArtifact: (params: {
+    value: string;
+    artifact_type?: string;
+    exclude_incident_id?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('value', params.value);
+    if (params.artifact_type) qs.set('artifact_type', params.artifact_type);
+    if (params.exclude_incident_id) qs.set('exclude_incident_id', params.exclude_incident_id);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return apiRequest<{
+      value: string;
+      normalized_value: string;
+      total: number;
+      items: ArtifactRelatedIncidentItem[];
+    }>(`/api/v1/incidents/by-artifact?${qs.toString()}`);
+  },
+  batchIncidents: (payload: {
+    incident_ids: string[];
+    action: 'close' | 'false_positive' | 'reopen' | 'set_status';
+    status?: string;
+    resolution_summary?: string;
+  }) =>
+    apiRequest<IncidentBatchResponse>('/api/v1/incidents/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   createIncident: (payload: {
     title: string;
     summary?: string;
@@ -872,6 +915,11 @@ export const platformApi = {
     apiRequest<{ timeline_entry: IncidentTimelineItem; extracted_iocs_added: number }>(
       `/api/v1/incidents/${encodeURIComponent(incidentId)}/comments`,
       { method: 'POST', body: JSON.stringify({ content }) }
+    ),
+  addIncidentNote: (incidentId: string, payload: IncidentFollowupNotePayload) =>
+    apiRequest<{ timeline_entry: IncidentTimelineItem; extracted_iocs_added: number }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/notes`,
+      { method: 'POST', body: JSON.stringify(payload) }
     ),
   upsertIncidentArtifacts: (
     incidentId: string,
@@ -931,11 +979,138 @@ export const platformApi = {
       `/api/v1/incidents/${encodeURIComponent(incidentId)}/actions/archive-kb`,
       { method: 'POST', body: JSON.stringify({ kb_id }) }
     ),
+  enrichIncidentArtifacts: (
+    incidentId: string,
+    payload?: { artifact_ids?: string[]; value?: string; artifact_type?: string }
+  ) =>
+    apiRequest<import('../types').IncidentEnrichResponse>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/artifacts/enrich`,
+      { method: 'POST', body: JSON.stringify(payload || {}) }
+    ),
+  createIncidentTask: (
+    incidentId: string,
+    payload: {
+      title: string;
+      priority?: string;
+      status?: string;
+      assignee?: string;
+      playbook_id?: string;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ task: import('../types').IncidentTaskItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/tasks`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  patchIncidentTask: (
+    incidentId: string,
+    taskId: string,
+    payload: {
+      title?: string;
+      status?: string;
+      priority?: string;
+      assignee?: string;
+      playbook_id?: string | null;
+      notes?: string;
+    }
+  ) =>
+    apiRequest<{ task: import('../types').IncidentTaskItem }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteIncidentTask: (incidentId: string, taskId: string) =>
+    apiRequest<{ deleted: boolean; id: string; incident_id: string }>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/tasks/${encodeURIComponent(taskId)}`,
+      { method: 'DELETE' }
+    ),
+  executeIncidentCommand: (incidentId: string, command_text: string) =>
+    apiRequest<import('../types').IncidentCommandResponse>(
+      `/api/v1/incidents/${encodeURIComponent(incidentId)}/commands`,
+      { method: 'POST', body: JSON.stringify({ command_text }) }
+    ),
+  listLookupTables: () =>
+    apiRequest<{ items: import('../types').LookupTableItem[]; total: number }>(
+      '/api/v1/incidents/lookup-tables'
+    ),
+  createLookupTable: (payload: {
+    name: string;
+    description?: string;
+    key_type?: string;
+    entries: Array<{ value: string; note?: string; tag?: string }>;
+  }) =>
+    apiRequest<{ table: import('../types').LookupTableItem }>(
+      '/api/v1/incidents/lookup-tables',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  patchLookupTable: (
+    tableId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      key_type?: string;
+      entries?: Array<{ value: string; note?: string; tag?: string }>;
+    }
+  ) =>
+    apiRequest<{ table: import('../types').LookupTableItem }>(
+      `/api/v1/incidents/lookup-tables/${encodeURIComponent(tableId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteLookupTable: (tableId: string) =>
+    apiRequest<{ deleted: boolean; id: string }>(
+      `/api/v1/incidents/lookup-tables/${encodeURIComponent(tableId)}`,
+      { method: 'DELETE' }
+    ),
+  listAutomationRules: () =>
+    apiRequest<{ items: import('../types').AutomationRuleItem[]; total: number }>(
+      '/api/v1/incidents/automation-rules'
+    ),
+  createAutomationRule: (payload: {
+    name: string;
+    description?: string;
+    event_type: string;
+    enabled?: boolean;
+    priority?: number;
+    conditions: Array<{ field: string; op: string; value: unknown }>;
+    actions: Array<{ type: string; value?: unknown }>;
+  }) =>
+    apiRequest<{ rule: import('../types').AutomationRuleItem }>(
+      '/api/v1/incidents/automation-rules',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  patchAutomationRule: (
+    ruleId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      event_type?: string;
+      enabled?: boolean;
+      priority?: number;
+      conditions?: Array<{ field: string; op: string; value: unknown }>;
+      actions?: Array<{ type: string; value?: unknown }>;
+    }
+  ) =>
+    apiRequest<{ rule: import('../types').AutomationRuleItem }>(
+      `/api/v1/incidents/automation-rules/${encodeURIComponent(ruleId)}`,
+      { method: 'PATCH', body: JSON.stringify(payload) }
+    ),
+  deleteAutomationRule: (ruleId: string) =>
+    apiRequest<{ deleted: boolean; id: string }>(
+      `/api/v1/incidents/automation-rules/${encodeURIComponent(ruleId)}`,
+      { method: 'DELETE' }
+    ),
+  testAutomationRule: (ruleId: string, sample_payload: Record<string, unknown>) =>
+    apiRequest<import('../types').AutomationRuleTestResponse>(
+      `/api/v1/incidents/automation-rules/${encodeURIComponent(ruleId)}/test`,
+      { method: 'POST', body: JSON.stringify({ sample_payload }) }
+    ),
+  getIncidentMetrics: () =>
+    apiRequest<import('../types').IncidentMetricsPayload>('/api/v1/incidents/metrics'),
 };
 
 export function buildPlaybookRunWsUrl(runId: string, afterSeq = 0): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws/v1/playbooks/runs/${encodeURIComponent(runId)}?after_seq=${afterSeq}`;
 }
+
 
 

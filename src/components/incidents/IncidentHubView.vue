@@ -1,50 +1,57 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
-  Archive,
-  BookOpen,
-  Bot,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Clock,
-  ExternalLink,
-  FileText,
-  Filter,
-  GitMerge,
-  Layers,
-  Link2,
-  Loader2,
+  ArrowUpRight,
+  BarChart3,
   MessageSquare,
-  Network,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
-  Send,
   ShieldAlert,
-  Sparkles,
-  Workflow,
-  X,
+  SlidersHorizontal,
+  Trash2,
 } from 'lucide-vue-next';
 import { platformApi } from '../../api/endpoints';
 import type {
   AlertItem,
-  AlertSeverity,
-  AlertStatus,
   AlertSummaryStats,
-  IncidentArtifactItem,
+  AutomationRuleItem,
   IncidentDetailPayload,
   IncidentItem,
-  IncidentLinkItem,
-  IncidentStatus,
+  IncidentMetricsPayload,
   IncidentSummaryStats,
-  IncidentVerdictType,
+  LookupTableItem,
   PendingIncidentLaunch,
   PlaybookItem,
 } from '../../types';
+import IncidentDetailDrawer, {
+  type ActiveExecutionTracker,
+} from './IncidentDetailDrawer.vue';
+import AlertDetailDrawer from './AlertDetailDrawer.vue';
+import IncidentModals from './IncidentModals.vue';
+import {
+  ALERT_STATUS_LABEL,
+  CATEGORY_LABEL,
+  LOOKUP_KEY_TYPE_LABEL,
+  RULE_ACTION_LABEL,
+  RULE_EVENT_LABEL,
+  RULE_OP_LABEL,
+  SEVERITY_LABEL,
+  SEVERITY_WEIGHT,
+  STATUS_LABEL,
+  VERDICT_LABEL,
+  formatOpenDuration,
+  formatRelativeTime,
+  severityTextClass,
+  statusTextClass,
+  verdictTextClass,
+} from './incidentHelpers';
+
+type CasePreset = 'open_all' | 'pending_approval' | 'critical_high' | 'all';
+type CaseSortKey = 'updated_desc' | 'priority_desc' | 'alerts_desc';
 
 const props = defineProps<{
   pendingLaunch?: PendingIncidentLaunch | null;
@@ -62,12 +69,12 @@ const emit = defineEmits<{
 }>();
 
 // ---- Top-level tab & loading ----
-const activeTab = ref<'cases' | 'alerts'>('cases');
-const detailSubTab = ref<'iocs' | 'alerts' | 'timeline' | 'links'>('iocs');
-
+const activeTab = ref<'cases' | 'alerts' | 'automation' | 'metrics'>('cases');
 const loadingIncidents = ref(false);
 const loadingDetail = ref(false);
 const loadingAlerts = ref(false);
+const loadingAutomation = ref(false);
+const loadingMetrics = ref(false);
 const actionBusy = ref<string | null>(null);
 
 // ---- Data stores ----
@@ -78,8 +85,6 @@ const incidentSummary = ref<IncidentSummaryStats>({
   pending_approvals: 0,
   new_alerts: 0,
 });
-const selectedIncidentId = ref<string>('');
-const detail = ref<IncidentDetailPayload | null>(null);
 
 const alerts = ref<AlertItem[]>([]);
 const alertSummary = ref<AlertSummaryStats>({
@@ -91,247 +96,314 @@ const alertSummary = ref<AlertSummaryStats>({
 });
 
 const playbooks = ref<PlaybookItem[]>([]);
+const lookupTables = ref<LookupTableItem[]>([]);
+const automationRules = ref<AutomationRuleItem[]>([]);
+const incidentMetrics = ref<IncidentMetricsPayload | null>(null);
 
-// ---- Filters ----
+// ---- Incident Drawer State (default closed — list first) ----
+const incidentDrawerOpen = ref(false);
+const selectedIncidentId = ref('');
+const detail = ref<IncidentDetailPayload | null>(null);
+const activeExecution = ref<ActiveExecutionTracker | null>(null);
+
+// ---- Alert Drawer State ----
+const alertDrawerOpen = ref(false);
+const selectedAlertId = ref('');
+
+// ---- Filters & Sorting ----
+const casePreset = ref<CasePreset>('open_all');
 const incFilterStatus = ref('');
 const incFilterSeverity = ref('');
 const incSearch = ref('');
+const incSort = ref<CaseSortKey>('updated_desc');
 
 const alertFilterStatus = ref('');
 const alertFilterSeverity = ref('');
 const alertFilterSource = ref('');
 const alertSearch = ref('');
 
-// ---- Detail interactions ----
-const commentInput = ref('');
-const sendingComment = ref(false);
-const selectedIocValues = ref<string[]>([]);
-const expandedAlertRaw = ref<Record<string, boolean>>({});
-const approvalComments = ref<Record<string, string>>({});
-
-// Manual IOC add
-const newIocType = ref('ipv4');
-const newIocValue = ref('');
-const newIocReputation = ref('suspicious');
-const addingIoc = ref(false);
-
-// Inline Verdict editor
-const editingVerdict = ref(false);
-const verdictForm = ref<{
-  verdict: IncidentVerdictType;
-  confidence: number;
-  summary: string;
-  evidenceText: string;
-  actionsText: string;
-}>({
-  verdict: 'true_positive',
-  confidence: 85,
-  summary: '',
-  evidenceText: '',
-  actionsText: '',
-});
-
-// Inline Resolution editor
-const editingResolution = ref(false);
-const resolutionDraft = ref('');
-
-// ---- Modals ----
+// ---- Modals State ----
 const showCreateIncidentModal = ref(false);
-const createIncForm = ref({
-  title: '',
-  severity: 'high' as AlertSeverity,
-  category: 'intrusion',
-  assetsText: '',
-  summary: '',
-});
-
+const createIncidentPrefill = ref<{ title?: string; summary?: string } | null>(null);
 const showCreateAlertModal = ref(false);
-const createAlertForm = ref({
-  title: '',
-  source: 'edr',
-  severity: 'high' as AlertSeverity,
-  rule_id: '',
-  rule_name: '',
-  asset: '',
-  src_ip: '',
-  dst_ip: '',
-  mitre_tactic: '',
-  mitre_technique: '',
-  description: '',
-  auto_promote: false,
-});
-
-const mergeAlertTarget = ref<AlertItem | null>(null);
-const mergeIncidentId = ref('');
-
+const mergeAlertTargets = ref<AlertItem[]>([]);
 const showPlaybookModal = ref(false);
-const selectedPlaybookId = ref('tpl-pb-high-risk-triage');
-const playbookUseSelectedIocs = ref(false);
+const playbookBatchIocs = ref(false);
+const playbookSelectedIocs = ref<string[]>([]);
+const showLookupModal = ref(false);
+const editingLookupTable = ref<LookupTableItem | null>(null);
+const showRuleModal = ref(false);
+const editingRule = ref<AutomationRuleItem | null>(null);
+const testingRule = ref<AutomationRuleItem | null>(null);
 
-// ---- State machine & display helpers ----
-const INCIDENT_TRANSITIONS: Record<IncidentStatus, IncidentStatus[]> = {
-  open: ['triaging', 'containing', 'false_positive', 'closed'],
-  triaging: ['containing', 'resolved', 'false_positive', 'closed'],
-  containing: ['resolved', 'triaging', 'closed'],
-  resolved: ['closed', 'triaging'],
-  closed: ['triaging'],
-  false_positive: ['triaging'],
-};
+// ---- P1: Batch Selection State ----
+const selectedIncidentIds = ref<string[]>([]);
+const selectedAlertIds = ref<string[]>([]);
+const batchBusy = ref(false);
 
-const SEVERITY_LABEL: Record<string, string> = {
-  critical: '严重',
-  high: '高危',
-  medium: '中危',
-  low: '低危',
-};
-
-const STATUS_LABEL: Record<string, string> = {
-  open: '新建待研判',
-  triaging: '研判分析中',
-  containing: '遏制处置中',
-  resolved: '已处置待关闭',
-  closed: '已关闭',
-  false_positive: '已定性误报',
-};
-
-const ALERT_STATUS_LABEL: Record<AlertStatus, string> = {
-  new: '待分诊',
-  acknowledged: '已确认',
-  promoted: '已升级事件',
-  suppressed: '已抑制',
-};
-
-const VERDICT_LABEL: Record<string, string> = {
-  pending: '待研判',
-  true_positive: '真实攻击',
-  false_positive: '误报',
-  benign_positive: '良性触发',
-  suspicious: '高度可疑',
-};
-
-const REPUTATION_LABEL: Record<string, string> = {
-  unknown: '未知',
-  benign: '良性',
-  suspicious: '可疑',
-  malicious: '恶意',
-};
-
-const LINK_TYPE_LABEL: Record<string, string> = {
-  conversation: '研判对话',
-  task: '单次任务',
-  swarm: 'Swarm 协作',
-  playbook_run: '剧本实例',
-  approval: '审批单',
-  kb_doc: '知识库复盘',
-};
-
-function severityTextClass(sev: string): string {
-  switch (sev) {
-    case 'critical':
-      return 'text-rose-600 dark:text-rose-400 font-semibold';
-    case 'high':
-      return 'text-orange-600 dark:text-orange-400 font-semibold';
-    case 'medium':
-      return 'text-amber-600 dark:text-amber-400 font-medium';
-    default:
-      return 'text-slate-500 dark:text-slate-400';
-  }
-}
-
-function statusTextClass(st: string): string {
-  switch (st) {
-    case 'open':
-      return 'text-[#1476ff] dark:text-[#6ea8ff]';
-    case 'triaging':
-      return 'text-amber-600 dark:text-amber-400';
-    case 'containing':
-      return 'text-orange-600 dark:text-orange-400';
-    case 'resolved':
-    case 'closed':
-      return 'text-emerald-600 dark:text-emerald-400';
-    case 'false_positive':
-      return 'text-slate-500 dark:text-slate-400';
-    default:
-      return 'text-slate-600 dark:text-slate-300';
-  }
-}
-
-function verdictTextClass(v: string): string {
-  switch (v) {
-    case 'true_positive':
-      return 'text-rose-600 dark:text-rose-400 font-semibold';
-    case 'suspicious':
-      return 'text-amber-600 dark:text-amber-400 font-semibold';
-    case 'false_positive':
-    case 'benign_positive':
-      return 'text-emerald-600 dark:text-emerald-400 font-medium';
-    default:
-      return 'text-slate-500 dark:text-slate-400';
-  }
-}
-
-function reputationTextClass(rep: string): string {
-  switch (rep) {
-    case 'malicious':
-      return 'text-rose-600 dark:text-rose-400 font-semibold';
-    case 'suspicious':
-      return 'text-amber-600 dark:text-amber-400 font-medium';
-    case 'benign':
-      return 'text-emerald-600 dark:text-emerald-400';
-    default:
-      return 'text-slate-500 dark:text-slate-400';
-  }
-}
-
-function formatTime(iso?: string | null): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16).replace('T', ' ');
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-const activeIncident = computed(() => detail.value?.incident || null);
-
-const legalStatusOptions = computed<IncidentStatus[]>(() => {
-  const cur = activeIncident.value?.status;
-  if (!cur) return [];
-  return [cur, ...(INCIDENT_TRANSITIONS[cur] || [])];
-});
-
-const pendingApprovals = computed(() =>
-  (detail.value?.approvals || []).filter((a) => a.status === 'pending')
+const anyModalOpen = computed(
+  () =>
+    showCreateIncidentModal.value ||
+    showCreateAlertModal.value ||
+    mergeAlertTargets.value.length > 0 ||
+    showPlaybookModal.value ||
+    showLookupModal.value ||
+    showRuleModal.value ||
+    Boolean(testingRule.value)
 );
 
+// ---- Derived Lists ----
 const openIncidentsForMerge = computed(() =>
   incidents.value.filter((i) => !['closed', 'false_positive'].includes(i.status))
 );
 
+const displayedIncidents = computed(() => {
+  let list = [...incidents.value];
+
+  if (casePreset.value === 'open_all') {
+    list = list.filter((i) => !['closed', 'false_positive'].includes(i.status));
+  } else if (casePreset.value === 'pending_approval') {
+    list = list.filter((i) => (i.pending_approval_count || 0) > 0);
+  } else if (casePreset.value === 'critical_high') {
+    list = list.filter(
+      (i) =>
+        ['critical', 'high'].includes(i.severity) &&
+        !['closed', 'false_positive'].includes(i.status)
+    );
+  }
+
+  if (incFilterStatus.value) {
+    list = list.filter((i) => i.status === incFilterStatus.value);
+  }
+  if (incFilterSeverity.value) {
+    list = list.filter((i) => i.severity === incFilterSeverity.value);
+  }
+
+  const q = incSearch.value.trim().toLowerCase();
+  if (q) {
+    list = list.filter(
+      (i) =>
+        i.id.toLowerCase().includes(q) ||
+        i.title.toLowerCase().includes(q) ||
+        i.summary.toLowerCase().includes(q) ||
+        i.affected_assets.some((a) => a.toLowerCase().includes(q)) ||
+        i.mitre_techniques.some((m) => m.toLowerCase().includes(q))
+    );
+  }
+
+  list.sort((a, b) => {
+    if (incSort.value === 'priority_desc') {
+      const diff = (SEVERITY_WEIGHT[b.severity] || 0) - (SEVERITY_WEIGHT[a.severity] || 0);
+      if (diff !== 0) return diff;
+    } else if (incSort.value === 'alerts_desc') {
+      const diff = (b.alert_count || 0) - (a.alert_count || 0);
+      if (diff !== 0) return diff;
+    }
+    return (b.updated_at || '').localeCompare(a.updated_at || '');
+  });
+
+  return list;
+});
+
+const hasCustomCaseFilter = computed(
+  () =>
+    casePreset.value !== 'open_all' ||
+    Boolean(incFilterStatus.value) ||
+    Boolean(incFilterSeverity.value) ||
+    Boolean(incSearch.value.trim()) ||
+    incSort.value !== 'updated_desc'
+);
+
+const displayedAlerts = computed(() => {
+  let list = [...alerts.value];
+  const q = alertSearch.value.trim().toLowerCase();
+  if (q) {
+    list = list.filter(
+      (a) =>
+        a.id.toLowerCase().includes(q) ||
+        a.title.toLowerCase().includes(q) ||
+        a.rule_id.toLowerCase().includes(q) ||
+        a.asset.toLowerCase().includes(q) ||
+        a.src_ip.toLowerCase().includes(q) ||
+        a.dst_ip.toLowerCase().includes(q)
+    );
+  }
+  return list;
+});
+
+const selectedIncidentIndex = computed(() =>
+  displayedIncidents.value.findIndex((i) => i.id === selectedIncidentId.value)
+);
+
+const selectedAlert = computed(
+  () => alerts.value.find((a) => a.id === selectedAlertId.value) || null
+);
+
+const selectedAlertIndex = computed(() =>
+  displayedAlerts.value.findIndex((a) => a.id === selectedAlertId.value)
+);
+
+const allDisplayedIncidentsSelected = computed(
+  () =>
+    displayedIncidents.value.length > 0 &&
+    displayedIncidents.value.every((i) => selectedIncidentIds.value.includes(i.id))
+);
+
+const eligibleDisplayedAlerts = computed(() =>
+  displayedAlerts.value.filter((a) => !a.incident_id)
+);
+
+const allEligibleAlertsSelected = computed(
+  () =>
+    eligibleDisplayedAlerts.value.length > 0 &&
+    eligibleDisplayedAlerts.value.every((a) => selectedAlertIds.value.includes(a.id))
+);
+
+function toggleIncidentSelection(incId: string) {
+  if (selectedIncidentIds.value.includes(incId)) {
+    selectedIncidentIds.value = selectedIncidentIds.value.filter((id) => id !== incId);
+  } else {
+    selectedIncidentIds.value = [...selectedIncidentIds.value, incId];
+  }
+}
+
+function toggleSelectAllIncidents() {
+  if (allDisplayedIncidentsSelected.value) {
+    const displayedSet = new Set(displayedIncidents.value.map((i) => i.id));
+    selectedIncidentIds.value = selectedIncidentIds.value.filter((id) => !displayedSet.has(id));
+  } else {
+    selectedIncidentIds.value = Array.from(
+      new Set([...selectedIncidentIds.value, ...displayedIncidents.value.map((i) => i.id)])
+    );
+  }
+}
+
+function toggleAlertSelection(alertId: string) {
+  if (selectedAlertIds.value.includes(alertId)) {
+    selectedAlertIds.value = selectedAlertIds.value.filter((id) => id !== alertId);
+  } else {
+    selectedAlertIds.value = [...selectedAlertIds.value, alertId];
+  }
+}
+
+function toggleSelectAllAlerts() {
+  if (allEligibleAlertsSelected.value) {
+    const eligibleSet = new Set(eligibleDisplayedAlerts.value.map((a) => a.id));
+    selectedAlertIds.value = selectedAlertIds.value.filter((id) => !eligibleSet.has(id));
+  } else {
+    selectedAlertIds.value = Array.from(
+      new Set([...selectedAlertIds.value, ...eligibleDisplayedAlerts.value.map((a) => a.id)])
+    );
+  }
+}
+
+async function handleBatchIncidents(action: 'close' | 'false_positive' | 'reopen') {
+  if (selectedIncidentIds.value.length === 0) return;
+  batchBusy.value = true;
+  try {
+    const res = await platformApi.batchIncidents({
+      incident_ids: selectedIncidentIds.value,
+      action,
+    });
+    const labelMap: Record<string, string> = {
+      close: '关闭',
+      false_positive: '标记误报',
+      reopen: '重新打开研判',
+    };
+    const skipNote = res.skipped.length > 0 ? `，跳过 ${res.skipped.length} 起（状态不允许或已一致）` : '';
+    emit(
+      'toast',
+      `已批量${labelMap[action]} ${res.updated_count} 起事件${skipNote}`,
+      res.updated_count > 0 ? 'success' : 'info'
+    );
+    selectedIncidentIds.value = [];
+    await refreshAll();
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '批量处理事件失败', 'warn');
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+async function handleBatchAlertsAction(action: 'suppress' | 'activate' | 'promote_new') {
+  if (selectedAlertIds.value.length === 0) return;
+  batchBusy.value = true;
+  try {
+    const res = await platformApi.batchAlerts({
+      alert_ids: selectedAlertIds.value,
+      action,
+    });
+    const skipNote = res.skipped.length > 0 ? `，跳过 ${res.skipped.length} 条` : '';
+    if (action === 'promote_new' && res.incident) {
+      emit(
+        'toast',
+        `已合并 ${res.updated_count} 条告警升级为新事件 ${res.incident.id}${skipNote}`,
+        'success'
+      );
+      selectedAlertIds.value = [];
+      alertDrawerOpen.value = false;
+      activeTab.value = 'cases';
+      await Promise.all([loadAlerts(), loadIncidents()]);
+      await openIncidentDrawer(res.incident.id);
+      return;
+    }
+    const labelMap: Record<string, string> = {
+      suppress: '抑制',
+      activate: '重新激活',
+      promote_new: '升级',
+    };
+    emit(
+      'toast',
+      `已批量${labelMap[action]} ${res.updated_count} 条告警${skipNote}`,
+      res.updated_count > 0 ? 'success' : 'info'
+    );
+    selectedAlertIds.value = [];
+    await Promise.all([loadAlerts(), loadIncidents()]);
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '批量分诊告警失败', 'warn');
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+function openBatchMergeModal() {
+  const targets = alerts.value.filter(
+    (a) => selectedAlertIds.value.includes(a.id) && !a.incident_id
+  );
+  if (targets.length === 0) {
+    emit('toast', '所选告警均已归属事件，无可归并项', 'info');
+    return;
+  }
+  mergeAlertTargets.value = targets;
+}
+
+// ---- URL sync for Incident Drawer ----
+function syncDrawerUrl(incidentId: string | null) {
+  try {
+    const url = new URL(window.location.href);
+    if (incidentId) {
+      url.searchParams.set('view', 'incidents');
+      url.searchParams.set('incident_id', incidentId);
+    } else {
+      url.searchParams.delete('incident_id');
+      if (url.searchParams.get('view') === 'incidents') {
+        url.searchParams.delete('view');
+      }
+    }
+    const next = `${url.pathname}${url.search}`;
+    window.history.replaceState({}, '', next);
+  } catch {
+    // ignore history errors in sandboxed iframes
+  }
+}
+
 // ---- Data loaders ----
-async function loadIncidents(selectId?: string) {
+async function loadIncidents() {
   loadingIncidents.value = true;
   try {
-    const res = await platformApi.listIncidents({
-      status: incFilterStatus.value || undefined,
-      severity: incFilterSeverity.value || undefined,
-      q: incSearch.value.trim() || undefined,
-    });
+    const res = await platformApi.listIncidents({ limit: 100 });
     incidents.value = res.items;
     incidentSummary.value = res.summary;
-
-    const targetId =
-      selectId ||
-      (selectedIncidentId.value &&
-      res.items.some((i) => i.id === selectedIncidentId.value)
-        ? selectedIncidentId.value
-        : res.items[0]?.id || '');
-
-    if (targetId) {
-      await selectIncident(targetId);
-    } else {
-      selectedIncidentId.value = '';
-      detail.value = null;
-    }
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '加载安全事件失败', 'warn');
   } finally {
@@ -339,20 +411,68 @@ async function loadIncidents(selectId?: string) {
   }
 }
 
-async function selectIncident(incidentId: string) {
-  selectedIncidentId.value = incidentId;
-  loadingDetail.value = true;
-  selectedIocValues.value = [];
-  editingVerdict.value = false;
-  editingResolution.value = false;
+async function fetchIncidentDetail(incidentId: string, silent = false) {
+  if (!silent) loadingDetail.value = true;
   try {
     const res = await platformApi.getIncidentDetail(incidentId);
     detail.value = res;
-    resolutionDraft.value = res.incident.resolution_summary || '';
+
+    // Auto-detect completion of tracked AI/Swarm/Playbook execution during background polling
+    if (silent && activeExecution.value && selectedIncidentId.value === incidentId) {
+      const tracker = activeExecution.value;
+      const newPendingCount = (res.approvals || []).filter((a) => a.status === 'pending').length;
+      const verdictChanged = res.incident.verdict !== tracker.baselineVerdict;
+      const approvalAppeared = newPendingCount > tracker.baselineApprovalCount;
+      const timelineAdvanced = res.incident.last_timeline_seq > tracker.baselineTimelineSeq;
+
+      if (verdictChanged || approvalAppeared) {
+        activeExecution.value = null;
+        emit(
+          'toast',
+          approvalAppeared
+            ? '剧本已进入高危审批节点，请直接在抽屉顶部审批'
+            : `研判结果已写回：${VERDICT_LABEL[res.incident.verdict] || res.incident.verdict}`,
+          'success'
+        );
+        await loadIncidents();
+      } else if (timelineAdvanced) {
+        await loadIncidents();
+      }
+    }
   } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '加载事件详情失败', 'warn');
+    if (!silent) {
+      emit('toast', err instanceof Error ? err.message : '加载事件详情失败', 'warn');
+    }
   } finally {
-    loadingDetail.value = false;
+    if (!silent) loadingDetail.value = false;
+  }
+}
+
+async function openIncidentDrawer(incidentId: string) {
+  alertDrawerOpen.value = false;
+  if (selectedIncidentId.value !== incidentId) {
+    activeExecution.value = null;
+    detail.value = null;
+  }
+  selectedIncidentId.value = incidentId;
+  incidentDrawerOpen.value = true;
+  syncDrawerUrl(incidentId);
+  await fetchIncidentDetail(incidentId);
+}
+
+function closeIncidentDrawer() {
+  incidentDrawerOpen.value = false;
+  activeExecution.value = null;
+  syncDrawerUrl(null);
+}
+
+function handleNavigateIncident(direction: 'prev' | 'next') {
+  const idx = selectedIncidentIndex.value;
+  if (idx < 0) return;
+  const nextIdx = direction === 'prev' ? idx - 1 : idx + 1;
+  const target = displayedIncidents.value[nextIdx];
+  if (target) {
+    openIncidentDrawer(target.id);
   }
 }
 
@@ -363,7 +483,7 @@ async function loadAlerts() {
       status: alertFilterStatus.value || undefined,
       severity: alertFilterSeverity.value || undefined,
       source: alertFilterSource.value || undefined,
-      q: alertSearch.value.trim() || undefined,
+      limit: 100,
     });
     alerts.value = res.items;
     alertSummary.value = res.summary;
@@ -378,402 +498,157 @@ async function loadPlaybooks() {
   try {
     const res = await platformApi.listPlaybooks();
     playbooks.value = res.items;
-    if (
-      res.items.length > 0 &&
-      !res.items.some((p) => p.id === selectedPlaybookId.value)
-    ) {
-      selectedPlaybookId.value = res.items[0].id;
-    }
   } catch {
     playbooks.value = [];
   }
 }
 
+async function loadAutomationData() {
+  loadingAutomation.value = true;
+  try {
+    const [tblRes, ruleRes] = await Promise.all([
+      platformApi.listLookupTables(),
+      platformApi.listAutomationRules(),
+    ]);
+    lookupTables.value = tblRes.items;
+    automationRules.value = ruleRes.items;
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '加载查找表与规则失败', 'warn');
+  } finally {
+    loadingAutomation.value = false;
+  }
+}
+
+async function loadMetricsData() {
+  loadingMetrics.value = true;
+  try {
+    incidentMetrics.value = await platformApi.getIncidentMetrics();
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '加载运营指标失败', 'warn');
+  } finally {
+    loadingMetrics.value = false;
+  }
+}
+
+function openCreateLookupModal() {
+  editingLookupTable.value = null;
+  showLookupModal.value = true;
+}
+
+function openEditLookupModal(tbl: LookupTableItem) {
+  editingLookupTable.value = tbl;
+  showLookupModal.value = true;
+}
+
+async function handleDeleteLookupTable(tbl: LookupTableItem) {
+  actionBusy.value = `del-tbl-${tbl.id}`;
+  try {
+    await platformApi.deleteLookupTable(tbl.id);
+    emit('toast', `已删除查找表「${tbl.name}」`, 'info');
+    await loadAutomationData();
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '删除查找表失败', 'warn');
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
+function openCreateRuleModal() {
+  editingRule.value = null;
+  showRuleModal.value = true;
+}
+
+function openEditRuleModal(rule: AutomationRuleItem) {
+  editingRule.value = rule;
+  showRuleModal.value = true;
+}
+
+async function handleToggleRuleEnabled(rule: AutomationRuleItem) {
+  actionBusy.value = `toggle-rule-${rule.id}`;
+  try {
+    await platformApi.patchAutomationRule(rule.id, { enabled: !rule.enabled });
+    emit('toast', !rule.enabled ? `已启用规则「${rule.name}」` : `已停用规则「${rule.name}」`, 'info');
+    await loadAutomationData();
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '切换规则状态失败', 'warn');
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
+async function handleDeleteRule(rule: AutomationRuleItem) {
+  actionBusy.value = `del-rule-${rule.id}`;
+  try {
+    await platformApi.deleteAutomationRule(rule.id);
+    emit('toast', `已删除自动化规则「${rule.name}」`, 'info');
+    await loadAutomationData();
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '删除自动化规则失败', 'warn');
+  } finally {
+    actionBusy.value = null;
+  }
+}
+
 async function refreshAll() {
-  await Promise.all([loadIncidents(selectedIncidentId.value || undefined), loadAlerts()]);
-}
-
-// ---- Incident mutations ----
-async function handleStatusChange(newStatus: string) {
-  if (!activeIncident.value || newStatus === activeIncident.value.status) return;
-  actionBusy.value = 'status';
-  try {
-    await platformApi.patchIncident(activeIncident.value.id, { status: newStatus });
-    emit('toast', `事件状态已流转至「${STATUS_LABEL[newStatus] || newStatus}」`, 'success');
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '状态流转失败', 'warn');
-  } finally {
-    actionBusy.value = null;
+  const jobs: Promise<unknown>[] = [loadIncidents(), loadAlerts()];
+  if (activeTab.value === 'automation') jobs.push(loadAutomationData());
+  if (activeTab.value === 'metrics') jobs.push(loadMetricsData());
+  if (incidentDrawerOpen.value && selectedIncidentId.value) {
+    jobs.push(fetchIncidentDetail(selectedIncidentId.value));
   }
+  await Promise.all(jobs);
 }
 
-async function handleSeverityChange(newSeverity: string) {
-  if (!activeIncident.value || newSeverity === activeIncident.value.severity) return;
-  actionBusy.value = 'severity';
-  try {
-    await platformApi.patchIncident(activeIncident.value.id, { severity: newSeverity });
-    emit('toast', `事件级别已调整为「${SEVERITY_LABEL[newSeverity] || newSeverity}」`, 'success');
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '级别更新失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
+async function handleDrawerMutated(incidentId: string) {
+  await Promise.all([loadIncidents(), fetchIncidentDetail(incidentId), loadAlerts()]);
 }
 
-async function saveResolutionSummary() {
-  if (!activeIncident.value) return;
-  actionBusy.value = 'resolution';
-  try {
-    await platformApi.patchIncident(activeIncident.value.id, {
-      resolution_summary: resolutionDraft.value.trim(),
-    });
-    editingResolution.value = false;
-    emit('toast', '处置结论已保存', 'success');
-    await selectIncident(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '保存处置结论失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-function openVerdictEditor() {
-  const inc = activeIncident.value;
-  if (!inc) return;
-  const vd = inc.verdict_detail || {};
-  verdictForm.value = {
-    verdict: (inc.verdict === 'pending' ? 'true_positive' : inc.verdict) as IncidentVerdictType,
-    confidence: Math.round((inc.verdict_confidence ?? 0.85) * 100),
-    summary: vd.summary || '',
-    evidenceText: (vd.evidence || []).join('\n'),
-    actionsText: (vd.recommended_actions || []).join('\n'),
-  };
-  editingVerdict.value = true;
-}
-
-async function submitVerdict() {
-  if (!activeIncident.value) return;
-  if (!verdictForm.value.summary.trim()) {
-    emit('toast', '请填写研判摘要', 'warn');
+// ---- Interactive KPI & Preset Click Handlers ----
+function selectKpi(kpi: 'open' | 'critical_high' | 'pending_approval' | 'new_alerts') {
+  if (kpi === 'new_alerts') {
+    activeTab.value = 'alerts';
+    alertFilterStatus.value = 'new';
+    alertFilterSeverity.value = '';
+    alertFilterSource.value = '';
     return;
   }
-  actionBusy.value = 'verdict';
-  try {
-    await platformApi.updateIncidentVerdict(activeIncident.value.id, {
-      verdict: verdictForm.value.verdict,
-      confidence: Math.max(0, Math.min(1, verdictForm.value.confidence / 100)),
-      summary: verdictForm.value.summary.trim(),
-      evidence: verdictForm.value.evidenceText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      recommended_actions: verdictForm.value.actionsText
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    });
-    editingVerdict.value = false;
-    emit('toast', '研判结论已写回事件', 'success');
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '更新研判失败', 'warn');
-  } finally {
-    actionBusy.value = null;
+  activeTab.value = 'cases';
+  incFilterStatus.value = '';
+  incFilterSeverity.value = '';
+  if (kpi === 'open') casePreset.value = 'open_all';
+  else if (kpi === 'critical_high') casePreset.value = 'critical_high';
+  else if (kpi === 'pending_approval') casePreset.value = 'pending_approval';
+}
+
+function setCasePreset(preset: CasePreset) {
+  casePreset.value = preset;
+  if (preset !== 'all') {
+    incFilterStatus.value = '';
   }
 }
 
-async function handleSendComment() {
-  if (!activeIncident.value || !commentInput.value.trim()) return;
-  sendingComment.value = true;
-  try {
-    const res = await platformApi.addIncidentComment(
-      activeIncident.value.id,
-      commentInput.value.trim()
-    );
-    commentInput.value = '';
-    const msg =
-      res.extracted_iocs_added > 0
-        ? `已记录调查笔记，并自动提取 ${res.extracted_iocs_added} 条新 IOC`
-        : '已记录调查笔记';
-    emit('toast', msg, 'success');
-    await selectIncident(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '提交评论失败', 'warn');
-  } finally {
-    sendingComment.value = false;
-  }
+function resetCaseFilters() {
+  casePreset.value = 'open_all';
+  incFilterStatus.value = '';
+  incFilterSeverity.value = '';
+  incSearch.value = '';
+  incSort.value = 'updated_desc';
 }
 
-async function handleAddIoc() {
-  if (!activeIncident.value || !newIocValue.value.trim()) return;
-  addingIoc.value = true;
-  try {
-    await platformApi.upsertIncidentArtifacts(activeIncident.value.id, [
-      {
-        artifact_type: newIocType.value,
-        value: newIocValue.value.trim(),
-        reputation: newIocReputation.value,
-        source: 'manual',
-      },
-    ]);
-    newIocValue.value = '';
-    emit('toast', '已登记 IOC 指标', 'success');
-    await selectIncident(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '添加 IOC 失败', 'warn');
-  } finally {
-    addingIoc.value = false;
-  }
+// ---- Alert Drawer & Row Actions ----
+function openAlertDrawer(alert: AlertItem) {
+  incidentDrawerOpen.value = false;
+  selectedAlertId.value = alert.id;
+  alertDrawerOpen.value = true;
 }
 
-async function handleIocReputationChange(art: IncidentArtifactItem, rep: string) {
-  if (!activeIncident.value || rep === art.reputation) return;
-  try {
-    await platformApi.upsertIncidentArtifacts(activeIncident.value.id, [
-      {
-        artifact_type: art.artifact_type,
-        value: art.value,
-        reputation: rep,
-        source: art.source || 'manual',
-      },
-    ]);
-    emit('toast', `IOC ${art.value} 信誉已标记为「${REPUTATION_LABEL[rep] || rep}」`, 'success');
-    await selectIncident(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '更新 IOC 信誉失败', 'warn');
-  }
-}
-
-function toggleIocSelection(val: string) {
-  if (selectedIocValues.value.includes(val)) {
-    selectedIocValues.value = selectedIocValues.value.filter((v) => v !== val);
-  } else {
-    selectedIocValues.value = [...selectedIocValues.value, val];
-  }
-}
-
-// ---- Cross-engine actions ----
-async function handleTriggerTriage(mode: 'single' | 'swarm') {
-  if (!activeIncident.value) return;
-  actionBusy.value = mode;
-  try {
-    const res = await platformApi.triggerIncidentTriage(activeIncident.value.id, {
-      mode,
-    });
-    if (mode === 'single') {
-      emit(
-        'toast',
-        `已发起结构化 AI 研判任务 ${res.task?.task_id || ''}`,
-        'success'
-      );
-    } else {
-      emit(
-        'toast',
-        `已启动多智能体 Swarm 联合会诊 ${res.swarm?.id || ''}`,
-        'success'
-      );
-    }
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '发起智能体研判失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-function openPlaybookLauncher(forBatchIocs = false) {
-  playbookUseSelectedIocs.value = forBatchIocs;
-  if (forBatchIocs) {
-    const batchPb = playbooks.value.find((p) => p.id === 'tpl-pb-batch-ioc-hunt');
-    if (batchPb) selectedPlaybookId.value = batchPb.id;
-  } else if (!selectedPlaybookId.value && playbooks.value.length > 0) {
-    selectedPlaybookId.value = playbooks.value[0].id;
-  }
-  showPlaybookModal.value = true;
-}
-
-async function handleRunPlaybook() {
-  if (!activeIncident.value || !selectedPlaybookId.value) return;
-  actionBusy.value = 'playbook';
-  try {
-    const res = await platformApi.triggerIncidentPlaybook(activeIncident.value.id, {
-      playbook_id: selectedPlaybookId.value,
-      selected_iocs: playbookUseSelectedIocs.value ? selectedIocValues.value : undefined,
-    });
-    showPlaybookModal.value = false;
-    emit('toast', `已启动剧本实例 ${res.run.id}`, 'success');
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '触发剧本失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-async function handleDecideApproval(
-  approvalId: string,
-  decision: 'approve' | 'reject'
-) {
-  if (!activeIncident.value) return;
-  actionBusy.value = `approval-${approvalId}`;
-  try {
-    const comment = (approvalComments.value[approvalId] || '').trim();
-    await platformApi.decidePlaybookApproval(approvalId, {
-      decision,
-      comment: comment || (decision === 'approve' ? '事件中心一键批准处置' : '事件中心驳回处置'),
-    });
-    emit(
-      'toast',
-      decision === 'approve' ? '已批准高危处置并恢复剧本执行' : '已驳回处置请求',
-      'success'
-    );
-    await loadIncidents(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '审批操作失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-async function handleArchiveKb() {
-  if (!activeIncident.value) return;
-  actionBusy.value = 'kb';
-  try {
-    await platformApi.archiveIncidentToKb(activeIncident.value.id, 'kb-soc-runbooks');
-    emit('toast', '复盘报告已沉淀至「SOC 应急处置手册」知识库', 'success');
-    await selectIncident(activeIncident.value.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '归档知识库失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-function handleOpenLink(link: IncidentLinkItem) {
-  if (link.link_type === 'conversation') {
-    emit('open-conversation', link.target_id);
-  } else if (link.link_type === 'swarm') {
-    emit('open-swarm', link.target_id);
-  } else if (link.link_type === 'task') {
-    emit('open-task', link.target_id);
-  } else if (link.link_type === 'playbook_run') {
-    emit('open-playbook-run', link.target_id);
-  } else if (link.link_type === 'approval') {
-    const runId = String(link.meta?.run_id || '');
-    if (runId) emit('open-playbook-run', runId);
-  } else if (link.link_type === 'kb_doc') {
-    emit('open-kb', String(link.meta?.kb_id || 'kb-soc-runbooks'));
-  }
-}
-
-// ---- Create Incident modal ----
-async function submitCreateIncident() {
-  if (!createIncForm.value.title.trim()) {
-    emit('toast', '请填写事件标题', 'warn');
-    return;
-  }
-  actionBusy.value = 'create-inc';
-  try {
-    const assets = createIncForm.value.assetsText
-      .split(/[,，\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const res = await platformApi.createIncident({
-      title: createIncForm.value.title.trim(),
-      severity: createIncForm.value.severity,
-      category: createIncForm.value.category,
-      summary: createIncForm.value.summary.trim(),
-      affected_assets: assets,
-    });
-    showCreateIncidentModal.value = false;
-    createIncForm.value = {
-      title: '',
-      severity: 'high',
-      category: 'intrusion',
-      assetsText: '',
-      summary: '',
-    };
-    activeTab.value = 'cases';
-    emit('toast', `已创建安全事件 ${res.incident.id}`, 'success');
-    await loadIncidents(res.incident.id);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '创建事件失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-// ---- Alert queue mutations ----
-function fillSampleAlert() {
-  createAlertForm.value = {
-    title: 'EDR 检测到可疑 certutil 下载载荷并尝试外联 C2',
-    source: 'edr',
-    severity: 'high',
-    rule_id: 'EDR-CERTUTIL-882',
-    rule_name: 'LOLBin Certutil Download',
-    asset: 'srv-app-04.corp.internal',
-    src_ip: '10.24.8.41',
-    dst_ip: '198.51.100.77',
-    mitre_tactic: 'Command and Control',
-    mitre_technique: 'T1105',
-    description:
-      '检测到进程 certutil.exe 从 hxxp://198[.]51[.]100[.]77/stage.bin 下载载荷，样本 SHA256: 44d88612fea8a8f36de82e1278abb02f44d88612fea8a8f36de82e1278abb02f，关联漏洞 CVE-2024-3400。',
-    auto_promote: false,
-  };
-}
-
-async function submitCreateAlert() {
-  if (!createAlertForm.value.title.trim()) {
-    emit('toast', '请填写告警标题', 'warn');
-    return;
-  }
-  actionBusy.value = 'create-alert';
-  try {
-    const res = await platformApi.createAlert({
-      title: createAlertForm.value.title.trim(),
-      source: createAlertForm.value.source || 'siem',
-      severity: createAlertForm.value.severity,
-      rule_id: createAlertForm.value.rule_id.trim(),
-      rule_name: createAlertForm.value.rule_name.trim(),
-      asset: createAlertForm.value.asset.trim(),
-      src_ip: createAlertForm.value.src_ip.trim(),
-      dst_ip: createAlertForm.value.dst_ip.trim(),
-      mitre_tactic: createAlertForm.value.mitre_tactic.trim(),
-      mitre_technique: createAlertForm.value.mitre_technique.trim(),
-      description: createAlertForm.value.description.trim(),
-      auto_promote: createAlertForm.value.auto_promote,
-    });
-    showCreateAlertModal.value = false;
-    createAlertForm.value = {
-      title: '',
-      source: 'edr',
-      severity: 'high',
-      rule_id: '',
-      rule_name: '',
-      asset: '',
-      src_ip: '',
-      dst_ip: '',
-      mitre_tactic: '',
-      mitre_technique: '',
-      description: '',
-      auto_promote: false,
-    };
-    const msg = res.folded
-      ? `命中指纹折叠：告警 ${res.alert.id} 计数已累计至 ${res.alert.hit_count} 次`
-      : res.incident
-        ? `已接入告警并自动升级为事件 ${res.incident.id}`
-        : `已接入新告警 ${res.alert.id}（提取 ${res.alert.extracted_iocs.length} 条 IOC）`;
-    emit('toast', msg, 'success');
-    await Promise.all([loadAlerts(), loadIncidents(res.incident?.id || selectedIncidentId.value || undefined)]);
-    if (res.incident) {
-      activeTab.value = 'cases';
-    }
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '录入告警失败', 'warn');
-  } finally {
-    actionBusy.value = null;
+function handleNavigateAlert(direction: 'prev' | 'next') {
+  const idx = selectedAlertIndex.value;
+  if (idx < 0) return;
+  const nextIdx = direction === 'prev' ? idx - 1 : idx + 1;
+  const target = displayedAlerts.value[nextIdx];
+  if (target) {
+    selectedAlertId.value = target.id;
   }
 }
 
@@ -782,33 +657,12 @@ async function handlePromoteAlertNew(alert: AlertItem) {
   try {
     const res = await platformApi.promoteAlert(alert.id, {});
     emit('toast', `告警已升级为安全事件 ${res.incident.id}`, 'success');
+    alertDrawerOpen.value = false;
     activeTab.value = 'cases';
-    await Promise.all([loadAlerts(), loadIncidents(res.incident.id)]);
+    await Promise.all([loadAlerts(), loadIncidents()]);
+    await openIncidentDrawer(res.incident.id);
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '升级事件失败', 'warn');
-  } finally {
-    actionBusy.value = null;
-  }
-}
-
-function openMergeModal(alert: AlertItem) {
-  mergeAlertTarget.value = alert;
-  mergeIncidentId.value = openIncidentsForMerge.value[0]?.id || '';
-}
-
-async function confirmMergeAlert() {
-  if (!mergeAlertTarget.value || !mergeIncidentId.value) return;
-  actionBusy.value = 'merge-alert';
-  try {
-    const res = await platformApi.promoteAlert(mergeAlertTarget.value.id, {
-      target_incident_id: mergeIncidentId.value,
-    });
-    mergeAlertTarget.value = null;
-    emit('toast', `告警已归并至事件 ${res.incident.id}`, 'success');
-    activeTab.value = 'cases';
-    await Promise.all([loadAlerts(), loadIncidents(res.incident.id)]);
-  } catch (err) {
-    emit('toast', err instanceof Error ? err.message : '归并告警失败', 'warn');
   } finally {
     actionBusy.value = null;
   }
@@ -819,12 +673,8 @@ async function handleToggleSuppressAlert(alert: AlertItem) {
   actionBusy.value = `suppress-${alert.id}`;
   try {
     await platformApi.patchAlert(alert.id, { status: nextStatus });
-    emit(
-      'toast',
-      nextStatus === 'suppressed' ? '告警已标记抑制' : '告警已重新激活',
-      'info'
-    );
-    await Promise.all([loadAlerts(), loadIncidents(selectedIncidentId.value || undefined)]);
+    emit('toast', nextStatus === 'suppressed' ? '告警已标记抑制' : '告警已重新激活', 'info');
+    await Promise.all([loadAlerts(), loadIncidents()]);
   } catch (err) {
     emit('toast', err instanceof Error ? err.message : '更新告警状态失败', 'warn');
   } finally {
@@ -832,22 +682,79 @@ async function handleToggleSuppressAlert(alert: AlertItem) {
   }
 }
 
-function jumpToIncident(incidentId: string) {
+async function jumpToIncident(incidentId: string) {
+  alertDrawerOpen.value = false;
   activeTab.value = 'cases';
-  selectIncident(incidentId);
+  if (!incidents.value.some((i) => i.id === incidentId)) {
+    await loadIncidents();
+  }
+  const target = incidents.value.find((i) => i.id === incidentId);
+  if (target && ['closed', 'false_positive'].includes(target.status)) {
+    casePreset.value = 'all';
+  }
+  await openIncidentDrawer(incidentId);
 }
 
-// ---- Launch sync ----
+// ---- Modal Callbacks ----
+async function handleIncidentCreated(incidentId: string) {
+  activeTab.value = 'cases';
+  await loadIncidents();
+  await openIncidentDrawer(incidentId);
+}
+
+async function handleAlertCreated(payload: { incidentId?: string }) {
+  await Promise.all([loadAlerts(), loadIncidents()]);
+  if (payload.incidentId) {
+    activeTab.value = 'cases';
+    await openIncidentDrawer(payload.incidentId);
+  }
+}
+
+async function handleAlertMerged(incidentId: string) {
+  alertDrawerOpen.value = false;
+  selectedAlertIds.value = [];
+  activeTab.value = 'cases';
+  await Promise.all([loadAlerts(), loadIncidents()]);
+  await openIncidentDrawer(incidentId);
+}
+
+function handleOpenPlaybookModal(payload: { batchIocs: boolean; selectedIocs: string[] }) {
+  playbookBatchIocs.value = payload.batchIocs;
+  playbookSelectedIocs.value = payload.selectedIocs;
+  showPlaybookModal.value = true;
+}
+
+async function handlePlaybookStarted(payload: {
+  incidentId: string;
+  runId: string;
+  playbookName: string;
+}) {
+  const inc = detail.value?.incident;
+  const curPending = (detail.value?.approvals || []).filter((a) => a.status === 'pending').length;
+  activeExecution.value = {
+    kind: 'playbook',
+    targetId: payload.runId,
+    label: `SOAR 剧本 · ${payload.playbookName}`,
+    startedAt: Date.now(),
+    baselineVerdict: inc?.verdict || 'pending',
+    baselineApprovalCount: curPending,
+    baselineTimelineSeq: inc?.last_timeline_seq || 0,
+  };
+  await handleDrawerMutated(payload.incidentId);
+}
+
+// ---- Watchers & Lifecycle ----
 watch(
   () => props.pendingLaunch,
   async (launch) => {
     if (!launch) return;
     if (launch.action === 'open' && launch.incidentId) {
-      activeTab.value = 'cases';
-      await loadIncidents(launch.incidentId);
+      await jumpToIncident(launch.incidentId);
     } else if (launch.action === 'create') {
-      createIncForm.value.title = launch.title || '';
-      createIncForm.value.summary = launch.summary || '';
+      createIncidentPrefill.value = {
+        title: launch.title,
+        summary: launch.summary,
+      };
       showCreateIncidentModal.value = true;
     }
     emit('consumed-launch');
@@ -855,26 +762,39 @@ watch(
   { immediate: true }
 );
 
-watch([incFilterStatus, incFilterSeverity], () => {
-  loadIncidents();
-});
-
 watch([alertFilterStatus, alertFilterSeverity, alertFilterSource], () => {
   loadAlerts();
 });
 
+watch(incFilterStatus, (val) => {
+  if (val && ['closed', 'false_positive'].includes(val) && casePreset.value === 'open_all') {
+    casePreset.value = 'all';
+  }
+});
+
+watch(activeTab, (tab) => {
+  if (tab === 'automation' && lookupTables.value.length === 0 && automationRules.value.length === 0) {
+    loadAutomationData();
+  } else if (tab === 'metrics') {
+    loadMetricsData();
+  }
+});
+
 onMounted(async () => {
-  await Promise.all([
-    loadIncidents(props.pendingLaunch?.incidentId),
-    loadAlerts(),
-    loadPlaybooks(),
-  ]);
+  await Promise.all([loadIncidents(), loadAlerts(), loadPlaybooks(), loadAutomationData()]);
+  if (props.pendingLaunch?.action === 'open' && props.pendingLaunch.incidentId) {
+    await jumpToIncident(props.pendingLaunch.incidentId);
+  }
+});
+
+onBeforeUnmount(() => {
+  syncDrawerUrl(null);
 });
 </script>
 
 <template>
   <div class="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden bg-[#f5f7fb] dark:bg-[#111318]">
-    <!-- Top Workspace Header + Flat 4-Metric Strip -->
+    <!-- Top Workspace Header + Interactive 4-KPI Strip -->
     <div
       class="shrink-0 bg-white dark:bg-[#181b22] border-b border-slate-200 dark:border-[#2a2f3c]"
     >
@@ -887,14 +807,14 @@ onMounted(async () => {
             </h1>
           </div>
 
-          <!-- Interactive Segmented Tabs -->
+          <!-- Segmented Primary View Tabs -->
           <div
             class="inline-flex items-center rounded-md bg-slate-100 dark:bg-[#111318] p-0.5 border border-slate-200/80 dark:border-[#2a2f3c]"
           >
             <button
               type="button"
               :class="[
-                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5',
+                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap',
                 activeTab === 'cases'
                   ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
@@ -909,7 +829,7 @@ onMounted(async () => {
             <button
               type="button"
               :class="[
-                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5',
+                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap',
                 activeTab === 'alerts'
                   ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
@@ -921,65 +841,155 @@ onMounted(async () => {
                 {{ alertSummary.total }}
               </span>
             </button>
+            <button
+              type="button"
+              :class="[
+                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap',
+                activeTab === 'automation'
+                  ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+              ]"
+              @click="activeTab = 'automation'"
+            >
+              <SlidersHorizontal class="w-3.5 h-3.5" />
+              <span>查找表与规则</span>
+              <span class="font-mono text-[11px] tabular-nums text-slate-400">
+                {{ automationRules.length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              :class="[
+                'px-3 py-1 rounded text-[12px] font-medium transition-colors inline-flex items-center gap-1.5 whitespace-nowrap',
+                activeTab === 'metrics'
+                  ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+              ]"
+              @click="activeTab = 'metrics'"
+            >
+              <BarChart3 class="w-3.5 h-3.5" />
+              <span>运营指标</span>
+            </button>
           </div>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#222733] inline-flex items-center gap-1.5"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#222733] inline-flex items-center gap-1.5 whitespace-nowrap"
             @click="refreshAll"
           >
-            <RefreshCw class="w-3.5 h-3.5" />
+            <RefreshCw
+              :class="[
+                'w-3.5 h-3.5',
+                loadingIncidents || loadingAlerts || loadingAutomation || loadingMetrics ? 'animate-spin' : '',
+              ]"
+            />
             <span>刷新</span>
           </button>
           <button
             v-if="activeTab === 'cases'"
             type="button"
-            class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5"
-            @click="showCreateIncidentModal = true"
+            class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+            @click="
+              createIncidentPrefill = null;
+              showCreateIncidentModal = true;
+            "
           >
             <Plus class="w-3.5 h-3.5" />
             <span>新建事件</span>
           </button>
           <button
-            v-else
+            v-else-if="activeTab === 'alerts'"
             type="button"
-            class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5"
+            class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
             @click="showCreateAlertModal = true"
           >
             <Plus class="w-3.5 h-3.5" />
             <span>模拟告警接入</span>
           </button>
+          <template v-else-if="activeTab === 'automation'">
+            <button
+              type="button"
+              class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222733] inline-flex items-center gap-1.5 whitespace-nowrap"
+              @click="openCreateLookupModal"
+            >
+              <Plus class="w-3.5 h-3.5" />
+              <span>新建查找表</span>
+            </button>
+            <button
+              type="button"
+              class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+              @click="openCreateRuleModal"
+            >
+              <Plus class="w-3.5 h-3.5" />
+              <span>新建自动化规则</span>
+            </button>
+          </template>
         </div>
       </div>
 
-      <!-- Compact Single-Row KPI Strip -->
+      <!-- Interactive 4-KPI Strip (All 4 cells filter directly) -->
       <div class="grid grid-cols-2 sm:grid-cols-4 divide-x divide-slate-200 dark:divide-[#2a2f3c]">
-        <div class="px-5 py-2.5 flex items-baseline justify-between gap-2">
-          <span class="text-[12px] text-slate-500 dark:text-slate-400">未闭环事件</span>
+        <button
+          type="button"
+          :class="[
+            'px-5 py-2.5 flex items-baseline justify-between gap-2 text-left transition-colors border-b-2',
+            activeTab === 'cases' && casePreset === 'open_all' && !incFilterStatus && !incFilterSeverity
+              ? 'border-[#1476ff] bg-[#1476ff]/4 dark:bg-[#3b8bff]/8'
+              : 'border-transparent hover:bg-slate-50 dark:hover:bg-[#1e2330]',
+          ]"
+          @click="selectKpi('open')"
+        >
+          <span class="text-[12px] text-slate-500 dark:text-slate-400 whitespace-nowrap">未闭环事件</span>
           <span class="text-[18px] font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {{ incidentSummary.total_open }}
           </span>
-        </div>
-        <div class="px-5 py-2.5 flex items-baseline justify-between gap-2">
-          <span class="text-[12px] text-slate-500 dark:text-slate-400">严重 / 高危</span>
+        </button>
+
+        <button
+          type="button"
+          :class="[
+            'px-5 py-2.5 flex items-baseline justify-between gap-2 text-left transition-colors border-b-2',
+            activeTab === 'cases' && casePreset === 'critical_high'
+              ? 'border-rose-500 bg-rose-50/50 dark:bg-rose-950/20'
+              : 'border-transparent hover:bg-slate-50 dark:hover:bg-[#1e2330]',
+          ]"
+          @click="selectKpi('critical_high')"
+        >
+          <span class="text-[12px] text-slate-500 dark:text-slate-400 whitespace-nowrap">严重 / 高危</span>
           <span class="text-[18px] font-semibold font-mono tabular-nums text-rose-600 dark:text-rose-400">
             {{ incidentSummary.critical_high }}
           </span>
-        </div>
-        <div class="px-5 py-2.5 flex items-baseline justify-between gap-2">
-          <span class="text-[12px] text-slate-500 dark:text-slate-400">待审批处置</span>
+        </button>
+
+        <button
+          type="button"
+          :class="[
+            'px-5 py-2.5 flex items-baseline justify-between gap-2 text-left transition-colors border-b-2',
+            activeTab === 'cases' && casePreset === 'pending_approval'
+              ? 'border-amber-500 bg-amber-50/60 dark:bg-amber-950/20'
+              : 'border-transparent hover:bg-slate-50 dark:hover:bg-[#1e2330]',
+          ]"
+          @click="selectKpi('pending_approval')"
+        >
+          <span class="text-[12px] text-slate-500 dark:text-slate-400 whitespace-nowrap">待审批处置</span>
           <span class="text-[18px] font-semibold font-mono tabular-nums text-amber-600 dark:text-amber-400">
             {{ incidentSummary.pending_approvals }}
           </span>
-        </div>
+        </button>
+
         <button
           type="button"
-          class="px-5 py-2.5 flex items-baseline justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-[#1e2330] transition-colors"
-          @click="activeTab = 'alerts'"
+          :class="[
+            'px-5 py-2.5 flex items-baseline justify-between gap-2 text-left transition-colors border-b-2',
+            activeTab === 'alerts' && alertFilterStatus === 'new'
+              ? 'border-[#1476ff] bg-[#1476ff]/4 dark:bg-[#3b8bff]/8'
+              : 'border-transparent hover:bg-slate-50 dark:hover:bg-[#1e2330]',
+          ]"
+          @click="selectKpi('new_alerts')"
         >
-          <span class="text-[12px] text-slate-500 dark:text-slate-400">待分诊新告警</span>
+          <span class="text-[12px] text-slate-500 dark:text-slate-400 whitespace-nowrap">待分诊新告警</span>
           <span class="text-[18px] font-semibold font-mono tabular-nums text-[#1476ff] dark:text-[#6ea8ff]">
             {{ incidentSummary.new_alerts }}
           </span>
@@ -987,849 +997,571 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- ==================== TAB 1: CASES (MASTER-DETAIL) ==================== -->
-    <div v-if="activeTab === 'cases'" class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- Left Incident List Rail -->
-      <aside
-        class="w-[340px] shrink-0 bg-white dark:bg-[#181b22] border-r border-slate-200 dark:border-[#2a2f3c] flex flex-col min-h-0"
+    <!-- ==================== TAB 1: INCIDENTS FULL-WIDTH LIST ==================== -->
+    <div v-if="activeTab === 'cases'" class="flex-1 flex flex-col min-h-0 overflow-hidden p-5 gap-3.5">
+      <!-- Filter & Quick Presets Toolbar -->
+      <div
+        class="shrink-0 bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
       >
-        <div class="p-3 border-b border-slate-200 dark:border-[#2a2f3c] space-y-2">
-          <div class="relative">
-            <Search
-              class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2"
-            />
+        <!-- Quick View Presets -->
+        <div
+          class="inline-flex items-center rounded-md bg-slate-100 dark:bg-[#111318] p-0.5 border border-slate-200/80 dark:border-[#2a2f3c] text-[12px]"
+        >
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              casePreset === 'open_all'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="setCasePreset('open_all')"
+          >
+            全部未闭环
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap inline-flex items-center gap-1',
+              casePreset === 'pending_approval'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="setCasePreset('pending_approval')"
+          >
+            <span>待审批</span>
+            <span
+              v-if="incidentSummary.pending_approvals > 0"
+              class="font-mono text-[11px] tabular-nums text-amber-600 dark:text-amber-400"
+            >
+              {{ incidentSummary.pending_approvals }}
+            </span>
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              casePreset === 'critical_high'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="setCasePreset('critical_high')"
+          >
+            严重 / 高危
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              casePreset === 'all'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="setCasePreset('all')"
+          >
+            全部事件
+          </button>
+        </div>
+
+        <!-- Search + Dropdowns + Sort -->
+        <div class="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[280px]">
+          <div class="relative flex-1 min-w-[200px] max-w-[320px]">
+            <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               v-model="incSearch"
               type="text"
-              placeholder="检索事件 ID、标题、资产..."
+              placeholder="检索事件 ID、标题、资产、ATT&CK..."
               class="w-full h-8 pl-8 pr-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
-              @keyup.enter="loadIncidents()"
             />
           </div>
-          <div class="grid grid-cols-2 gap-1.5">
-            <select
-              v-model="incFilterStatus"
-              class="h-7 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[11.5px] focus:outline-none focus:border-[#1476ff]"
-            >
-              <option value="">全部状态</option>
-              <option value="open">新建待研判</option>
-              <option value="triaging">研判分析中</option>
-              <option value="containing">遏制处置中</option>
-              <option value="resolved">已处置待关闭</option>
-              <option value="closed">已关闭</option>
-              <option value="false_positive">已定性误报</option>
-            </select>
-            <select
-              v-model="incFilterSeverity"
-              class="h-7 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[11.5px] focus:outline-none focus:border-[#1476ff]"
-            >
-              <option value="">全部级别</option>
-              <option value="critical">严重</option>
-              <option value="high">高危</option>
-              <option value="medium">中危</option>
-              <option value="low">低危</option>
-            </select>
-          </div>
-        </div>
 
-        <div class="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 dark:divide-[#232836]">
-          <div
-            v-if="loadingIncidents"
-            class="py-10 text-center text-[12px] text-slate-400 inline-flex items-center justify-center w-full gap-1.5"
+          <select
+            v-model="incFilterStatus"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
           >
-            <Loader2 class="w-3.5 h-3.5 animate-spin" />
-            <span>正在加载事件列表...</span>
-          </div>
-          <div
-            v-else-if="incidents.length === 0"
-            class="py-10 px-4 text-center text-[12px] text-slate-400"
+            <option value="">全部状态</option>
+            <option value="open">新建待研判</option>
+            <option value="triaging">研判分析中</option>
+            <option value="containing">遏制处置中</option>
+            <option value="resolved">已处置待关闭</option>
+            <option value="closed">已关闭</option>
+            <option value="false_positive">已定性误报</option>
+          </select>
+
+          <select
+            v-model="incFilterSeverity"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
           >
-            暂无匹配的安全事件
-          </div>
+            <option value="">全部级别</option>
+            <option value="critical">严重 (P0)</option>
+            <option value="high">高危 (P1)</option>
+            <option value="medium">中危 (P2)</option>
+            <option value="low">低危 (P3)</option>
+          </select>
+
+          <select
+            v-model="incSort"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
+          >
+            <option value="updated_desc">按最近更新</option>
+            <option value="priority_desc">按优先级最高</option>
+            <option value="alerts_desc">按告警数最多</option>
+          </select>
+
           <button
-            v-for="inc in incidents"
-            :key="inc.id"
+            v-if="hasCustomCaseFilter"
             type="button"
-            :class="[
-              'w-full text-left px-3.5 py-3 transition-colors space-y-1.5',
-              selectedIncidentId === inc.id
-                ? 'bg-[#1476ff]/8 dark:bg-[#3b8bff]/12'
-                : 'hover:bg-slate-50 dark:hover:bg-[#1e2330]',
-            ]"
-            @click="selectIncident(inc.id)"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-500 inline-flex items-center gap-1 whitespace-nowrap"
+            title="重置为默认视图"
+            @click="resetCaseFilters"
           >
-            <div class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="font-mono text-slate-400 truncate">{{ inc.id }}</span>
-              <span :class="['shrink-0', severityTextClass(inc.severity)]">
-                {{ SEVERITY_LABEL[inc.severity] || inc.severity }} · {{ inc.priority }}
-              </span>
-            </div>
-            <div class="text-[13px] font-medium text-slate-900 dark:text-slate-100 line-clamp-2 leading-snug">
-              {{ inc.title }}
-            </div>
-            <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-              <div class="flex items-center gap-1.5 truncate">
-                <span :class="statusTextClass(inc.status)">
-                  {{ STATUS_LABEL[inc.status] || inc.status }}
-                </span>
-                <span>·</span>
-                <span :class="verdictTextClass(inc.verdict)">
-                  {{ VERDICT_LABEL[inc.verdict] || inc.verdict }}
-                </span>
-              </div>
-              <span class="font-mono tabular-nums shrink-0 text-slate-400">
-                {{ inc.alert_count }} 告警 · {{ inc.ioc_count }} IOC
-              </span>
-            </div>
-            <div
-              v-if="(inc.pending_approval_count || 0) > 0"
-              class="text-[11px] text-amber-600 dark:text-amber-400 font-medium inline-flex items-center gap-1"
-            >
-              <AlertTriangle class="w-3 h-3" />
-              <span>{{ inc.pending_approval_count }} 项高危动作待审批</span>
-            </div>
+            <RotateCcw class="w-3.5 h-3.5" />
+            <span>重置</span>
           </button>
         </div>
-      </aside>
-
-      <!-- Right Incident Detail Stage -->
-      <section class="flex-1 min-w-0 min-h-0 overflow-y-auto">
-        <div
-          v-if="loadingDetail && !activeIncident"
-          class="h-full flex items-center justify-center text-[13px] text-slate-400 gap-2"
-        >
-          <Loader2 class="w-4 h-4 animate-spin" />
-          <span>加载事件上下文...</span>
-        </div>
-
-        <div
-          v-else-if="!activeIncident || !detail"
-          class="h-full flex flex-col items-center justify-center text-slate-400 gap-2 p-8"
-        >
-          <ShieldAlert class="w-8 h-8 opacity-40" />
-          <p class="text-[13px]">请从左侧选择一个安全事件，或点击右上角新建事件</p>
-        </div>
-
-        <div v-else class="p-5 space-y-4 max-w-[1200px]">
-          <!-- Case Header -->
-          <div class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg p-4 space-y-3">
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div class="space-y-1 min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2 text-[11.5px] text-slate-500 dark:text-slate-400">
-                  <span class="font-mono text-slate-600 dark:text-slate-300">{{ activeIncident.id }}</span>
-                  <span>·</span>
-                  <span>分类：{{ activeIncident.category }}</span>
-                  <span>·</span>
-                  <span>来源：{{ activeIncident.source_type }}</span>
-                  <span>·</span>
-                  <span class="font-mono tabular-nums">更新于 {{ formatTime(activeIncident.updated_at) }}</span>
-                </div>
-                <h2 class="text-[16px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
-                  {{ activeIncident.title }}
-                </h2>
-              </div>
-
-              <!-- State Machine & Severity Controls -->
-              <div class="flex items-center gap-2 shrink-0">
-                <select
-                  :value="activeIncident.severity"
-                  :disabled="actionBusy === 'severity'"
-                  class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] font-medium focus:outline-none focus:border-[#1476ff]"
-                  @change="handleSeverityChange(($event.target as HTMLSelectElement).value)"
-                >
-                  <option value="critical">严重 (P0)</option>
-                  <option value="high">高危 (P1)</option>
-                  <option value="medium">中危 (P2)</option>
-                  <option value="low">低危 (P3)</option>
-                </select>
-                <select
-                  :value="activeIncident.status"
-                  :disabled="actionBusy === 'status'"
-                  class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] font-medium focus:outline-none focus:border-[#1476ff]"
-                  @change="handleStatusChange(($event.target as HTMLSelectElement).value)"
-                >
-                  <option
-                    v-for="st in legalStatusOptions"
-                    :key="st"
-                    :value="st"
-                  >
-                    {{ STATUS_LABEL[st] || st }}
-                  </option>
-                </select>
-              </div>
-            </div>
-
-            <!-- Cross-Engine Action Toolbar -->
-            <div class="pt-3 border-t border-slate-100 dark:border-[#232836] flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                class="h-8 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5"
-                @click="emit('start-incident-chat', activeIncident.id)"
-              >
-                <MessageSquare class="w-3.5 h-3.5" />
-                <span>对话深挖</span>
-              </button>
-              <button
-                type="button"
-                :disabled="actionBusy !== null"
-                class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
-                @click="handleTriggerTriage('single')"
-              >
-                <Loader2 v-if="actionBusy === 'single'" class="w-3.5 h-3.5 animate-spin" />
-                <Bot v-else class="w-3.5 h-3.5 text-[#1476ff]" />
-                <span>AI 结构化研判</span>
-              </button>
-              <button
-                type="button"
-                :disabled="actionBusy !== null"
-                class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
-                @click="handleTriggerTriage('swarm')"
-              >
-                <Loader2 v-if="actionBusy === 'swarm'" class="w-3.5 h-3.5 animate-spin" />
-                <Network v-else class="w-3.5 h-3.5 text-[#1476ff]" />
-                <span>Swarm 联合会诊</span>
-              </button>
-              <button
-                type="button"
-                :disabled="actionBusy !== null"
-                class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
-                @click="openPlaybookLauncher(false)"
-              >
-                <Workflow class="w-3.5 h-3.5 text-amber-500" />
-                <span>触发 SOAR 剧本</span>
-              </button>
-              <button
-                type="button"
-                :disabled="actionBusy !== null"
-                class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 disabled:opacity-50"
-                @click="handleArchiveKb"
-              >
-                <Loader2 v-if="actionBusy === 'kb'" class="w-3.5 h-3.5 animate-spin" />
-                <BookOpen v-else class="w-3.5 h-3.5 text-emerald-500" />
-                <span>归档复盘至知识库</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Pending Approval Gate Strip (DBOS Unified Approvals) -->
-          <div
-            v-for="ap in pendingApprovals"
-            :key="ap.id"
-            class="bg-amber-50/80 dark:bg-amber-950/25 border border-amber-300/80 dark:border-amber-800/60 rounded-lg p-4 space-y-2.5"
-          >
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2 text-[13px] font-semibold text-amber-800 dark:text-amber-300">
-                <AlertTriangle class="w-4 h-4 shrink-0" />
-                <span>待审批高危处置 · {{ ap.playbook_name }}</span>
-                <span class="font-mono text-[11px] font-normal opacity-80">{{ ap.id }}</span>
-              </div>
-              <button
-                type="button"
-                class="text-[11.5px] text-amber-700 dark:text-amber-300 hover:underline inline-flex items-center gap-1"
-                @click="emit('open-playbook-run', ap.run_id)"
-              >
-                <span>查看剧本实例</span>
-                <ExternalLink class="w-3 h-3" />
-              </button>
-            </div>
-            <p class="text-[12.5px] text-slate-700 dark:text-slate-200">
-              {{ ap.action_summary || ap.node_label }}
-            </p>
-            <div class="flex flex-wrap items-center gap-2">
-              <input
-                v-model="approvalComments[ap.id]"
-                type="text"
-                placeholder="审批意见（可选）..."
-                class="flex-1 min-w-[200px] h-8 px-2.5 rounded-md border border-amber-300/70 dark:border-amber-800/70 bg-white dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
-              />
-              <button
-                type="button"
-                :disabled="actionBusy === `approval-${ap.id}`"
-                class="h-8 px-3 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
-                @click="handleDecideApproval(ap.id, 'approve')"
-              >
-                <Check class="w-3.5 h-3.5" />
-                <span>批准执行</span>
-              </button>
-              <button
-                type="button"
-                :disabled="actionBusy === `approval-${ap.id}`"
-                class="h-8 px-3 rounded-md border border-rose-300 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
-                @click="handleDecideApproval(ap.id, 'reject')"
-              >
-                <X class="w-3.5 h-3.5" />
-                <span>驳回</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Context Summary + Agent Verdict (2-Column Flat Split) -->
-          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <!-- Left: Event Summary & Assets -->
-            <div class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg p-4 space-y-3">
-              <div class="flex items-center justify-between">
-                <h3 class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
-                  事件摘要与影响面
-                </h3>
-                <button
-                  type="button"
-                  class="text-[11.5px] text-[#1476ff] hover:underline"
-                  @click="editingResolution = !editingResolution"
-                >
-                  {{ editingResolution ? '取消编辑结论' : '编辑处置结论' }}
-                </button>
-              </div>
-              <p class="text-[12.5px] text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
-                {{ activeIncident.summary || '暂无详细摘要。' }}
-              </p>
-              <div class="pt-2 border-t border-slate-100 dark:border-[#232836] space-y-1.5 text-[12px]">
-                <div class="flex items-baseline gap-2">
-                  <span class="text-slate-400 shrink-0 w-16">受影响资产</span>
-                  <span class="font-mono text-slate-700 dark:text-slate-200 break-all">
-                    {{ activeIncident.affected_assets.length > 0 ? activeIncident.affected_assets.join(' · ') : '未登记' }}
-                  </span>
-                </div>
-                <div class="flex items-baseline gap-2">
-                  <span class="text-slate-400 shrink-0 w-16">ATT&amp;CK</span>
-                  <span class="font-mono text-slate-700 dark:text-slate-200">
-                    {{ activeIncident.mitre_techniques.length > 0 ? activeIncident.mitre_techniques.join(' · ') : '未映射' }}
-                  </span>
-                </div>
-              </div>
-
-              <div
-                v-if="editingResolution"
-                class="pt-2 border-t border-slate-100 dark:border-[#232836] space-y-2"
-              >
-                <textarea
-                  v-model="resolutionDraft"
-                  rows="3"
-                  placeholder="记录最终遏制动作、根因结论与加固建议..."
-                  class="w-full p-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
-                />
-                <div class="flex justify-end">
-                  <button
-                    type="button"
-                    :disabled="actionBusy === 'resolution'"
-                    class="h-7 px-3 rounded bg-[#1476ff] text-white text-[12px] font-medium"
-                    @click="saveResolutionSummary"
-                  >
-                    保存结论
-                  </button>
-                </div>
-              </div>
-              <div
-                v-else-if="activeIncident.resolution_summary"
-                class="pt-2 border-t border-slate-100 dark:border-[#232836] text-[12px] text-emerald-700 dark:text-emerald-300"
-              >
-                <span class="font-medium">处置结论：</span>{{ activeIncident.resolution_summary }}
-              </div>
-            </div>
-
-            <!-- Right: Agent Verdict Panel -->
-            <div class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg p-4 space-y-3">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <Sparkles class="w-3.5 h-3.5 text-[#1476ff]" />
-                  <h3 class="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
-                    智能体定性研判
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  class="text-[11.5px] text-[#1476ff] hover:underline"
-                  @click="editingVerdict ? (editingVerdict = false) : openVerdictEditor()"
-                >
-                  {{ editingVerdict ? '取消' : '手动/复核研判' }}
-                </button>
-              </div>
-
-              <div v-if="!editingVerdict" class="space-y-2.5">
-                <div class="flex items-baseline justify-between gap-2">
-                  <span :class="['text-[15px]', verdictTextClass(activeIncident.verdict)]">
-                    {{ VERDICT_LABEL[activeIncident.verdict] || activeIncident.verdict }}
-                  </span>
-                  <span
-                    v-if="activeIncident.verdict_confidence !== null && activeIncident.verdict_confidence !== undefined"
-                    class="text-[12px] font-mono tabular-nums text-slate-500 dark:text-slate-400"
-                  >
-                    置信度 {{ Math.round(activeIncident.verdict_confidence * 100) }}%
-                  </span>
-                </div>
-                <p class="text-[12.5px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {{ activeIncident.verdict_detail?.summary || '尚未生成结构化研判结论，可点击上方「AI 结构化研判」或「Swarm 联合会诊」自动写回。' }}
-                </p>
-                <div
-                  v-if="activeIncident.verdict_detail?.evidence?.length"
-                  class="space-y-1 text-[12px]"
-                >
-                  <div class="text-slate-400 font-medium">关键证据</div>
-                  <ul class="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-300">
-                    <li v-for="(ev, idx) in activeIncident.verdict_detail.evidence" :key="idx">
-                      {{ ev }}
-                    </li>
-                  </ul>
-                </div>
-                <div
-                  v-if="activeIncident.verdict_detail?.recommended_actions?.length"
-                  class="space-y-1 text-[12px]"
-                >
-                  <div class="text-slate-400 font-medium">建议动作</div>
-                  <ul class="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-300">
-                    <li
-                      v-for="(act, idx) in activeIncident.verdict_detail.recommended_actions"
-                      :key="idx"
-                    >
-                      {{ act }}
-                    </li>
-                  </ul>
-                </div>
-              </div>
-
-              <!-- Inline Verdict Editor -->
-              <div v-else class="space-y-2.5">
-                <div class="grid grid-cols-2 gap-2">
-                  <select
-                    v-model="verdictForm.verdict"
-                    class="h-8 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                  >
-                    <option value="true_positive">真实攻击 (TP)</option>
-                    <option value="suspicious">高度可疑</option>
-                    <option value="false_positive">误报 (FP)</option>
-                    <option value="benign_positive">良性触发 (BP)</option>
-                  </select>
-                  <div class="flex items-center gap-1.5">
-                    <span class="text-[11.5px] text-slate-500 shrink-0">置信度</span>
-                    <input
-                      v-model.number="verdictForm.confidence"
-                      type="number"
-                      min="0"
-                      max="100"
-                      class="w-full h-8 px-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] font-mono tabular-nums"
-                    />
-                    <span class="text-[11.5px] text-slate-500">%</span>
-                  </div>
-                </div>
-                <textarea
-                  v-model="verdictForm.summary"
-                  rows="2"
-                  placeholder="研判结论摘要..."
-                  class="w-full p-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                />
-                <textarea
-                  v-model="verdictForm.evidenceText"
-                  rows="2"
-                  placeholder="关键证据（每行一条）..."
-                  class="w-full p-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                />
-                <textarea
-                  v-model="verdictForm.actionsText"
-                  rows="2"
-                  placeholder="建议动作（每行一条）..."
-                  class="w-full p-2 rounded border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                />
-                <div class="flex justify-end">
-                  <button
-                    type="button"
-                    :disabled="actionBusy === 'verdict'"
-                    class="h-7 px-3 rounded bg-[#1476ff] text-white text-[12px] font-medium"
-                    @click="submitVerdict"
-                  >
-                    提交研判
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Detail Sub-Tabs Container -->
-          <div class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg overflow-hidden">
-            <div class="px-4 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between gap-4">
-              <div class="flex items-center gap-5">
-                <button
-                  type="button"
-                  :class="[
-                    'py-2.5 text-[12.5px] font-medium border-b-2 transition-colors',
-                    detailSubTab === 'iocs'
-                      ? 'border-[#1476ff] text-[#1476ff]'
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
-                  ]"
-                  @click="detailSubTab = 'iocs'"
-                >
-                  IOC 证据库 ({{ detail.artifacts.length }})
-                </button>
-                <button
-                  type="button"
-                  :class="[
-                    'py-2.5 text-[12.5px] font-medium border-b-2 transition-colors',
-                    detailSubTab === 'alerts'
-                      ? 'border-[#1476ff] text-[#1476ff]'
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
-                  ]"
-                  @click="detailSubTab = 'alerts'"
-                >
-                  关联告警 ({{ detail.alerts.length }})
-                </button>
-                <button
-                  type="button"
-                  :class="[
-                    'py-2.5 text-[12.5px] font-medium border-b-2 transition-colors',
-                    detailSubTab === 'timeline'
-                      ? 'border-[#1476ff] text-[#1476ff]'
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
-                  ]"
-                  @click="detailSubTab = 'timeline'"
-                >
-                  统一时间线 ({{ detail.timeline.length }})
-                </button>
-                <button
-                  type="button"
-                  :class="[
-                    'py-2.5 text-[12.5px] font-medium border-b-2 transition-colors',
-                    detailSubTab === 'links'
-                      ? 'border-[#1476ff] text-[#1476ff]'
-                      : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
-                  ]"
-                  @click="detailSubTab = 'links'"
-                >
-                  关联对象 ({{ detail.links.length }})
-                </button>
-              </div>
-
-              <button
-                v-if="detailSubTab === 'iocs' && selectedIocValues.length > 0"
-                type="button"
-                class="h-7 px-2.5 rounded bg-[#1476ff] text-white text-[11.5px] font-medium inline-flex items-center gap-1"
-                @click="openPlaybookLauncher(true)"
-              >
-                <Play class="w-3 h-3" />
-                <span>批量狩猎已选 {{ selectedIocValues.length }} 条 IOC</span>
-              </button>
-            </div>
-
-            <!-- SUB-TAB: IOC Artifacts -->
-            <div v-if="detailSubTab === 'iocs'" class="p-4 space-y-3">
-              <!-- Manual IOC Input Bar -->
-              <div class="flex flex-wrap items-center gap-2">
-                <select
-                  v-model="newIocType"
-                  class="h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                >
-                  <option value="ipv4">IPv4</option>
-                  <option value="domain">域名</option>
-                  <option value="url">URL</option>
-                  <option value="sha256">SHA256</option>
-                  <option value="md5">MD5</option>
-                  <option value="cve">CVE</option>
-                  <option value="hostname">主机名</option>
-                  <option value="email">邮箱</option>
-                </select>
-                <input
-                  v-model="newIocValue"
-                  type="text"
-                  placeholder="手动登记 IOC（支持 defanged 如 198[.]51[.]100[.]22）..."
-                  class="flex-1 min-w-[220px] h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] font-mono focus:outline-none focus:border-[#1476ff]"
-                  @keyup.enter="handleAddIoc"
-                />
-                <select
-                  v-model="newIocReputation"
-                  class="h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-                >
-                  <option value="unknown">未知</option>
-                  <option value="suspicious">可疑</option>
-                  <option value="malicious">恶意</option>
-                  <option value="benign">良性</option>
-                </select>
-                <button
-                  type="button"
-                  :disabled="addingIoc || !newIocValue.trim()"
-                  class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] font-medium disabled:opacity-50"
-                  @click="handleAddIoc"
-                >
-                  添加 IOC
-                </button>
-              </div>
-
-              <div v-if="detail.artifacts.length === 0" class="py-8 text-center text-[12px] text-slate-400">
-                暂未提取到 IOC，提交含 IP/域名/Hash/CVE 的评论或关联告警后将自动入库。
-              </div>
-
-              <div v-else class="overflow-x-auto">
-                <table class="w-full text-left border-collapse text-[12px]">
-                  <thead>
-                    <tr class="border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-400 font-medium">
-                      <th class="py-2 pr-2 w-7"></th>
-                      <th class="py-2 pr-3 w-20">类型</th>
-                      <th class="py-2 pr-3">指标值</th>
-                      <th class="py-2 pr-3 w-20">边界</th>
-                      <th class="py-2 pr-3 w-28">来源</th>
-                      <th class="py-2 pr-3 w-28">跨事件关联</th>
-                      <th class="py-2 w-28">信誉定性</th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
-                    <tr
-                      v-for="art in detail.artifacts"
-                      :key="art.id"
-                      class="hover:bg-slate-50/80 dark:hover:bg-[#1e2330]"
-                    >
-                      <td class="py-2 pr-2">
-                        <input
-                          type="checkbox"
-                          :checked="selectedIocValues.includes(art.value)"
-                          class="rounded border-slate-300"
-                          @change="toggleIocSelection(art.value)"
-                        />
-                      </td>
-                      <td class="py-2 pr-3 font-mono uppercase text-[11px] text-slate-500">
-                        {{ art.artifact_type }}
-                      </td>
-                      <td class="py-2 pr-3 font-mono text-slate-800 dark:text-slate-100 break-all">
-                        {{ art.value }}
-                      </td>
-                      <td class="py-2 pr-3 text-[11.5px] text-slate-500">
-                        {{ art.is_internal ? '内网' : '外网' }}
-                      </td>
-                      <td class="py-2 pr-3 text-[11.5px] text-slate-500">
-                        {{ art.source }}
-                      </td>
-                      <td class="py-2 pr-3 font-mono tabular-nums text-[11.5px]">
-                        <span
-                          v-if="art.related_incident_count > 0"
-                          class="text-amber-600 dark:text-amber-400 font-medium"
-                        >
-                          关联 {{ art.related_incident_count }} 起事件
-                        </span>
-                        <span v-else class="text-slate-400">—</span>
-                      </td>
-                      <td class="py-2">
-                        <select
-                          :value="art.reputation"
-                          :class="[
-                            'h-7 px-1.5 rounded border border-slate-200 dark:border-[#323846] bg-transparent text-[11.5px] focus:outline-none focus:border-[#1476ff]',
-                            reputationTextClass(art.reputation),
-                          ]"
-                          @change="handleIocReputationChange(art, ($event.target as HTMLSelectElement).value)"
-                        >
-                          <option value="unknown">未知</option>
-                          <option value="suspicious">可疑</option>
-                          <option value="malicious">恶意</option>
-                          <option value="benign">良性</option>
-                        </select>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <!-- SUB-TAB: Linked Alerts -->
-            <div v-else-if="detailSubTab === 'alerts'" class="divide-y divide-slate-100 dark:divide-[#232836]">
-              <div v-if="detail.alerts.length === 0" class="py-8 text-center text-[12px] text-slate-400">
-                当前事件暂无关联告警。
-              </div>
-              <div
-                v-for="al in detail.alerts"
-                :key="al.id"
-                class="p-4 space-y-2"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2 min-w-0">
-                    <span :class="['text-[11.5px]', severityTextClass(al.severity)]">
-                      {{ SEVERITY_LABEL[al.severity] || al.severity }}
-                    </span>
-                    <span class="text-[13px] font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {{ al.title }}
-                    </span>
-                  </div>
-                  <div class="flex items-center gap-2 text-[11.5px] font-mono tabular-nums text-slate-500">
-                    <span>{{ al.source }}</span>
-                    <span>·</span>
-                    <span>命中 {{ al.hit_count }} 次</span>
-                    <span>·</span>
-                    <span>{{ formatTime(al.last_seen_at) }}</span>
-                  </div>
-                </div>
-                <p v-if="al.description" class="text-[12px] text-slate-600 dark:text-slate-300">
-                  {{ al.description }}
-                </p>
-                <div class="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-500">
-                  <div class="font-mono flex flex-wrap items-center gap-3">
-                    <span v-if="al.asset">资产: {{ al.asset }}</span>
-                    <span v-if="al.src_ip || al.dst_ip">{{ al.src_ip || '—' }} → {{ al.dst_ip || '—' }}</span>
-                    <span v-if="al.mitre_technique">{{ al.mitre_technique }}</span>
-                  </div>
-                  <button
-                    type="button"
-                    class="text-[#1476ff] hover:underline inline-flex items-center gap-1"
-                    @click="expandedAlertRaw[al.id] = !expandedAlertRaw[al.id]"
-                  >
-                    <ChevronDown v-if="expandedAlertRaw[al.id]" class="w-3.5 h-3.5" />
-                    <ChevronRight v-else class="w-3.5 h-3.5" />
-                    <span>原始日志 JSON</span>
-                  </button>
-                </div>
-                <pre
-                  v-if="expandedAlertRaw[al.id]"
-                  class="p-3 rounded bg-slate-50 dark:bg-[#111318] border border-slate-200 dark:border-[#2a2f3c] text-[11px] font-mono text-slate-700 dark:text-slate-300 overflow-x-auto"
-                >{{ JSON.stringify(al.raw_payload, null, 2) }}</pre>
-              </div>
-            </div>
-
-            <!-- SUB-TAB: Unified Timeline -->
-            <div v-else-if="detailSubTab === 'timeline'" class="p-4 space-y-4">
-              <div class="flex items-start gap-2">
-                <textarea
-                  v-model="commentInput"
-                  rows="2"
-                  placeholder="记录调查发现或分析笔记（包含 IP、域名、Hash 或 CVE 时将自动提取至 IOC 证据库）..."
-                  class="flex-1 p-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
-                />
-                <button
-                  type="button"
-                  :disabled="sendingComment || !commentInput.trim()"
-                  class="h-9 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50 shrink-0"
-                  @click="handleSendComment"
-                >
-                  <Loader2 v-if="sendingComment" class="w-3.5 h-3.5 animate-spin" />
-                  <Send v-else class="w-3.5 h-3.5" />
-                  <span>记录</span>
-                </button>
-              </div>
-
-              <div class="divide-y divide-slate-100 dark:divide-[#232836]">
-                <div
-                  v-for="ev in detail.timeline"
-                  :key="ev.id"
-                  class="py-2.5 flex items-start justify-between gap-4 text-[12px]"
-                >
-                  <div class="flex items-start gap-3 min-w-0">
-                    <span class="font-mono tabular-nums text-[11px] text-slate-400 shrink-0 w-7">
-                      #{{ ev.seq }}
-                    </span>
-                    <div class="space-y-0.5 min-w-0">
-                      <div class="text-slate-800 dark:text-slate-100 break-words">
-                        {{ ev.summary }}
-                      </div>
-                      <div class="text-[11px] text-slate-400 font-mono">
-                        {{ ev.event_type }} · {{ ev.actor_type }}:{{ ev.actor_id }}
-                      </div>
-                    </div>
-                  </div>
-                  <span class="font-mono tabular-nums text-[11px] text-slate-400 shrink-0">
-                    {{ formatTime(ev.created_at) }}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <!-- SUB-TAB: Cross-Module Links -->
-            <div v-else class="divide-y divide-slate-100 dark:divide-[#232836]">
-              <div v-if="detail.links.length === 0" class="py-8 text-center text-[12px] text-slate-400">
-                暂无关联对象，可使用顶部工具栏发起对话、AI 研判、Swarm 会诊、SOAR 剧本或知识库归档。
-              </div>
-              <button
-                v-for="lk in detail.links"
-                :key="lk.id"
-                type="button"
-                class="w-full px-4 py-3 text-left hover:bg-slate-50 dark:hover:bg-[#1e2330] flex items-center justify-between gap-3 transition-colors"
-                @click="handleOpenLink(lk)"
-              >
-                <div class="flex items-center gap-3 min-w-0">
-                  <Link2 class="w-3.5 h-3.5 text-[#1476ff] shrink-0" />
-                  <div class="min-w-0">
-                    <div class="text-[12.5px] font-medium text-slate-800 dark:text-slate-100 truncate">
-                      {{ lk.title || lk.target_id }}
-                    </div>
-                    <div class="text-[11px] text-slate-400 font-mono truncate">
-                      {{ LINK_TYPE_LABEL[lk.link_type] || lk.link_type }} · {{ lk.target_id }}
-                    </div>
-                  </div>
-                </div>
-                <div class="flex items-center gap-2 shrink-0 text-[11px] text-slate-400">
-                  <span class="font-mono tabular-nums">{{ formatTime(lk.created_at) }}</span>
-                  <ExternalLink class="w-3.5 h-3.5 text-[#1476ff]" />
-                </div>
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-
-    <!-- ==================== TAB 2: ALERTS QUEUE ==================== -->
-    <div v-else class="flex-1 flex flex-col min-h-0 overflow-hidden p-5 gap-4">
-      <!-- Alert Filter Bar -->
-      <div
-        class="shrink-0 bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg px-4 py-3 flex flex-wrap items-center gap-2.5"
-      >
-        <div class="relative flex-1 min-w-[220px]">
-          <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            v-model="alertSearch"
-            type="text"
-            placeholder="检索告警标题、规则 ID、资产或 IP..."
-            class="w-full h-8 pl-8 pr-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
-            @keyup.enter="loadAlerts"
-          />
-        </div>
-        <select
-          v-model="alertFilterStatus"
-          class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-        >
-          <option value="">全部状态</option>
-          <option value="new">待分诊</option>
-          <option value="acknowledged">已确认</option>
-          <option value="promoted">已升级事件</option>
-          <option value="suppressed">已抑制</option>
-        </select>
-        <select
-          v-model="alertFilterSeverity"
-          class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-        >
-          <option value="">全部级别</option>
-          <option value="critical">严重</option>
-          <option value="high">高危</option>
-          <option value="medium">中危</option>
-          <option value="low">低危</option>
-        </select>
-        <select
-          v-model="alertFilterSource"
-          class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
-        >
-          <option value="">全部来源</option>
-          <option value="edr">EDR</option>
-          <option value="siem">SIEM</option>
-          <option value="waf">WAF</option>
-          <option value="ids">IDS</option>
-          <option value="webhook">Webhook</option>
-          <option value="manual">手动录入</option>
-        </select>
-        <button
-          type="button"
-          class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-[12px] inline-flex items-center gap-1"
-          @click="loadAlerts"
-        >
-          <Filter class="w-3.5 h-3.5" />
-          <span>筛选</span>
-        </button>
       </div>
 
-      <!-- High-Density Alerts Table -->
+      <!-- P1: Contextual Batch Action Bar for Incidents -->
+      <div
+        v-if="selectedIncidentIds.length > 0"
+        class="shrink-0 px-4 py-2 rounded-lg bg-[#1476ff]/8 dark:bg-[#3b8bff]/14 border border-[#1476ff]/25 dark:border-[#3b8bff]/35 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+      >
+        <div class="flex items-center gap-2 text-slate-800 dark:text-slate-100 font-medium">
+          <span>已选择</span>
+          <span class="font-mono tabular-nums text-[#1476ff] dark:text-[#6ea8ff]">
+            {{ selectedIncidentIds.length }}
+          </span>
+          <span>起安全事件</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 font-medium whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchIncidents('close')"
+          >
+            批量关闭
+          </button>
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchIncidents('false_positive')"
+          >
+            批量标记误报
+          </button>
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchIncidents('reopen')"
+          >
+            批量重新研判
+          </button>
+          <button
+            type="button"
+            class="h-7 px-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 whitespace-nowrap"
+            @click="selectedIncidentIds = []"
+          >
+            取消选择
+          </button>
+        </div>
+      </div>
+
+      <!-- Full-Width High-Density Incident Table -->
       <div
         class="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg"
       >
-        <div v-if="loadingAlerts" class="py-12 text-center text-[12.5px] text-slate-400">
+        <!-- Skeleton Loading State -->
+        <div v-if="loadingIncidents && incidents.length === 0" class="divide-y divide-slate-100 dark:divide-[#232836]">
+          <div v-for="n in 5" :key="n" class="px-5 py-4 flex items-center gap-4">
+            <div class="h-4 w-14 rounded bg-slate-100 dark:bg-[#232836]" />
+            <div class="flex-1 space-y-2">
+              <div class="h-4 w-2/5 rounded bg-slate-100 dark:bg-[#232836]" />
+              <div class="h-3 w-1/4 rounded bg-slate-100 dark:bg-[#232836]" />
+            </div>
+            <div class="h-4 w-24 rounded bg-slate-100 dark:bg-[#232836]" />
+            <div class="h-4 w-24 rounded bg-slate-100 dark:bg-[#232836]" />
+          </div>
+        </div>
+
+        <!-- Empty State -->
+        <div
+          v-else-if="displayedIncidents.length === 0"
+          class="py-16 px-6 flex flex-col items-center justify-center text-center gap-3"
+        >
+          <ShieldAlert class="w-8 h-8 text-slate-300 dark:text-slate-600" />
+          <div class="space-y-1">
+            <p class="text-[13.5px] font-medium text-slate-700 dark:text-slate-200">
+              当前视图下暂无匹配的安全事件
+            </p>
+            <p class="text-[12px] text-slate-400">
+              可切换查看「全部事件」、重置筛选条件，或点击右上角手动新建安全事件。
+            </p>
+          </div>
+          <div class="flex items-center gap-2 pt-1">
+            <button
+              v-if="hasCustomCaseFilter"
+              type="button"
+              class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222733]"
+              @click="resetCaseFilters"
+            >
+              重置筛选
+            </button>
+            <button
+              type="button"
+              class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium"
+              @click="
+                createIncidentPrefill = null;
+                showCreateIncidentModal = true;
+              "
+            >
+              新建安全事件
+            </button>
+          </div>
+        </div>
+
+        <table v-else class="w-full text-left border-collapse text-[12px]">
+          <thead
+            class="sticky top-0 z-10 bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500"
+          >
+            <tr>
+              <th class="py-2.5 pl-4 pr-2 w-9">
+                <input
+                  type="checkbox"
+                  :checked="allDisplayedIncidentsSelected"
+                  class="rounded border-slate-300"
+                  title="全选当前视图事件"
+                  @change="toggleSelectAllIncidents"
+                />
+              </th>
+              <th class="py-2.5 px-2 w-20">级别</th>
+              <th class="py-2.5 px-3">事件标题 / 分类</th>
+              <th class="py-2.5 px-3 w-28">处置状态</th>
+              <th class="py-2.5 px-3 w-32">AI 定性</th>
+              <th class="py-2.5 px-3 w-44">受影响资产</th>
+              <th class="py-2.5 px-3 w-36">证据与审批</th>
+              <th class="py-2.5 px-3 w-32 text-right">更新 / 持续</th>
+              <th class="py-2.5 pl-3 pr-4 w-32 text-right">快捷操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
+            <tr
+              v-for="inc in displayedIncidents"
+              :key="inc.id"
+              :class="[
+                'group cursor-pointer transition-colors',
+                incidentDrawerOpen && selectedIncidentId === inc.id
+                  ? 'bg-[#1476ff]/7 dark:bg-[#3b8bff]/12'
+                  : 'hover:bg-slate-50/90 dark:hover:bg-[#1e2330]',
+              ]"
+              @click="openIncidentDrawer(inc.id)"
+            >
+              <!-- Batch Checkbox -->
+              <td class="py-3 pl-4 pr-2 align-top" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="selectedIncidentIds.includes(inc.id)"
+                  class="rounded border-slate-300 mt-0.5"
+                  @change="toggleIncidentSelection(inc.id)"
+                />
+              </td>
+
+              <!-- Severity / Priority -->
+              <td class="py-3 px-2 align-top whitespace-nowrap">
+                <div :class="['text-[12.5px]', severityTextClass(inc.severity)]">
+                  {{ SEVERITY_LABEL[inc.severity] || inc.severity }}
+                </div>
+                <div class="font-mono text-[11px] tabular-nums text-slate-400">
+                  {{ inc.priority }}
+                </div>
+              </td>
+
+              <!-- Title + Unboxed Metadata -->
+              <td class="py-3 px-3 align-top max-w-[420px]">
+                <div
+                  class="text-[13px] font-medium text-slate-900 dark:text-slate-100 group-hover:text-[#1476ff] transition-colors line-clamp-1"
+                >
+                  {{ inc.title }}
+                </div>
+                <div class="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-400">
+                  <span class="font-mono">{{ inc.id }}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{{ CATEGORY_LABEL[inc.category] || inc.category }}</span>
+                  <template v-if="inc.mitre_techniques.length > 0">
+                    <span aria-hidden="true">·</span>
+                    <span class="font-mono">{{ inc.mitre_techniques.slice(0, 2).join(', ') }}</span>
+                  </template>
+                </div>
+              </td>
+
+              <!-- Lifecycle Status -->
+              <td class="py-3 px-3 align-top whitespace-nowrap">
+                <span :class="statusTextClass(inc.status)">
+                  {{ STATUS_LABEL[inc.status] || inc.status }}
+                </span>
+              </td>
+
+              <!-- Agent Verdict + Confidence -->
+              <td class="py-3 px-3 align-top whitespace-nowrap">
+                <div :class="verdictTextClass(inc.verdict)">
+                  {{ VERDICT_LABEL[inc.verdict] || inc.verdict }}
+                </div>
+                <div
+                  v-if="inc.verdict_confidence !== null && inc.verdict_confidence !== undefined"
+                  class="font-mono tabular-nums text-[11px] text-slate-400"
+                >
+                  置信度 {{ Math.round(inc.verdict_confidence * 100) }}%
+                </div>
+              </td>
+
+              <!-- Affected Assets -->
+              <td class="py-3 px-3 align-top">
+                <div
+                  v-if="inc.affected_assets.length > 0"
+                  class="font-mono text-[11.5px] text-slate-700 dark:text-slate-200 truncate max-w-[170px]"
+                  :title="inc.affected_assets.join(', ')"
+                >
+                  {{ inc.affected_assets[0] }}
+                </div>
+                <div v-else class="text-slate-400">—</div>
+                <div
+                  v-if="inc.affected_assets.length > 1"
+                  class="text-[11px] font-mono tabular-nums text-slate-400"
+                >
+                  +{{ inc.affected_assets.length - 1 }} 项资产
+                </div>
+              </td>
+
+              <!-- Alerts / IOCs / Pending Approvals -->
+              <td class="py-3 px-3 align-top whitespace-nowrap">
+                <div class="font-mono tabular-nums text-[11.5px] text-slate-600 dark:text-slate-300">
+                  {{ inc.alert_count }} 告警 · {{ inc.ioc_count }} IOC
+                </div>
+                <div
+                  v-if="(inc.pending_approval_count || 0) > 0"
+                  class="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400 font-medium inline-flex items-center gap-1"
+                >
+                  <AlertTriangle class="w-3 h-3 shrink-0" />
+                  <span>{{ inc.pending_approval_count }} 项待审批</span>
+                </div>
+              </td>
+
+              <!-- Updated / Open Duration -->
+              <td class="py-3 px-3 align-top text-right whitespace-nowrap">
+                <div class="font-mono tabular-nums text-[11.5px] text-slate-700 dark:text-slate-200">
+                  {{ formatRelativeTime(inc.updated_at) }}
+                </div>
+                <div class="font-mono tabular-nums text-[11px] text-slate-400">
+                  持续 {{ formatOpenDuration(inc.created_at, inc.closed_at) }}
+                </div>
+              </td>
+
+              <!-- Quick Row Actions -->
+              <td class="py-3 pl-3 pr-4 align-top text-right whitespace-nowrap" @click.stop>
+                <div class="inline-flex items-center gap-2">
+                  <button
+                    type="button"
+                    class="text-[#1476ff] hover:underline font-medium inline-flex items-center gap-1"
+                    title="带入事件上下文发起对话深挖"
+                    @click="emit('start-incident-chat', inc.id)"
+                  >
+                    <MessageSquare class="w-3.5 h-3.5" />
+                    <span>深挖</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-0.5"
+                    @click="openIncidentDrawer(inc.id)"
+                  >
+                    <span>详情</span>
+                    <ArrowUpRight class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ==================== TAB 2: ALERTS QUEUE ==================== -->
+    <div v-else-if="activeTab === 'alerts'" class="flex-1 flex flex-col min-h-0 overflow-hidden p-5 gap-3.5">
+      <!-- Alert Filter Bar -->
+      <div
+        class="shrink-0 bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5"
+      >
+        <!-- Quick Alert Status Presets -->
+        <div
+          class="inline-flex items-center rounded-md bg-slate-100 dark:bg-[#111318] p-0.5 border border-slate-200/80 dark:border-[#2a2f3c] text-[12px]"
+        >
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              alertFilterStatus === ''
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="alertFilterStatus = ''"
+          >
+            全部 ({{ alertSummary.total }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              alertFilterStatus === 'new'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="alertFilterStatus = 'new'"
+          >
+            待分诊 ({{ alertSummary.new }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              alertFilterStatus === 'promoted'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="alertFilterStatus = 'promoted'"
+          >
+            已升级 ({{ alertSummary.promoted }})
+          </button>
+          <button
+            type="button"
+            :class="[
+              'px-2.5 py-1 rounded transition-colors whitespace-nowrap',
+              alertFilterStatus === 'suppressed'
+                ? 'bg-white dark:bg-[#232836] text-slate-900 dark:text-slate-100 font-medium shadow-xs'
+                : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200',
+            ]"
+            @click="alertFilterStatus = 'suppressed'"
+          >
+            已抑制 ({{ alertSummary.suppressed }})
+          </button>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[260px]">
+          <div class="relative flex-1 min-w-[200px] max-w-[320px]">
+            <Search class="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              v-model="alertSearch"
+              type="text"
+              placeholder="检索告警标题、规则 ID、资产或 IP..."
+              class="w-full h-8 pl-8 pr-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px] focus:outline-none focus:border-[#1476ff]"
+            />
+          </div>
+          <select
+            v-model="alertFilterSeverity"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
+          >
+            <option value="">全部级别</option>
+            <option value="critical">严重</option>
+            <option value="high">高危</option>
+            <option value="medium">中危</option>
+            <option value="low">低危</option>
+          </select>
+          <select
+            v-model="alertFilterSource"
+            class="h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] text-[12px]"
+          >
+            <option value="">全部来源</option>
+            <option value="edr">EDR</option>
+            <option value="siem">SIEM</option>
+            <option value="waf">WAF</option>
+            <option value="ids">IDS</option>
+            <option value="webhook">Webhook</option>
+            <option value="manual">手动录入</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- P1: Contextual Batch Action Bar for Alerts -->
+      <div
+        v-if="selectedAlertIds.length > 0"
+        class="shrink-0 px-4 py-2 rounded-lg bg-[#1476ff]/8 dark:bg-[#3b8bff]/14 border border-[#1476ff]/25 dark:border-[#3b8bff]/35 flex flex-wrap items-center justify-between gap-2 text-[12px]"
+      >
+        <div class="flex items-center gap-2 text-slate-800 dark:text-slate-100 font-medium">
+          <span>已选择</span>
+          <span class="font-mono tabular-nums text-[#1476ff] dark:text-[#6ea8ff]">
+            {{ selectedAlertIds.length }}
+          </span>
+          <span>条待分诊告警</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-3 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white font-medium whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchAlertsAction('promote_new')"
+          >
+            合并升级为新事件
+          </button>
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 font-medium whitespace-nowrap disabled:opacity-50"
+            @click="openBatchMergeModal"
+          >
+            批量归并至已有事件
+          </button>
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchAlertsAction('suppress')"
+          >
+            批量抑制
+          </button>
+          <button
+            type="button"
+            :disabled="batchBusy"
+            class="h-7 px-2.5 rounded-md bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#323846] hover:bg-slate-50 dark:hover:bg-[#222733] text-slate-700 dark:text-slate-200 whitespace-nowrap disabled:opacity-50"
+            @click="handleBatchAlertsAction('activate')"
+          >
+            批量激活
+          </button>
+          <button
+            type="button"
+            class="h-7 px-2 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 whitespace-nowrap"
+            @click="selectedAlertIds = []"
+          >
+            取消选择
+          </button>
+        </div>
+      </div>
+
+      <!-- High-Density Alerts Table (Click Row -> AlertDetailDrawer) -->
+      <div
+        class="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg"
+      >
+        <div v-if="loadingAlerts && alerts.length === 0" class="py-12 text-center text-[12.5px] text-slate-400">
           正在加载告警队列...
         </div>
-        <div v-else-if="alerts.length === 0" class="py-12 text-center text-[12.5px] text-slate-400">
+        <div v-else-if="displayedAlerts.length === 0" class="py-12 text-center text-[12.5px] text-slate-400">
           暂无符合条件的告警记录
         </div>
         <table v-else class="w-full text-left border-collapse text-[12px]">
-          <thead class="sticky top-0 bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500">
+          <thead
+            class="sticky top-0 z-10 bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500"
+          >
             <tr>
-              <th class="py-2.5 px-4 w-16">级别</th>
-              <th class="py-2.5 px-3">告警标题 / 规则</th>
+              <th class="py-2.5 pl-4 pr-2 w-9">
+                <input
+                  type="checkbox"
+                  :checked="allEligibleAlertsSelected"
+                  :disabled="eligibleDisplayedAlerts.length === 0"
+                  class="rounded border-slate-300 disabled:opacity-40"
+                  title="全选未升级告警"
+                  @change="toggleSelectAllAlerts"
+                />
+              </th>
+              <th class="py-2.5 px-2 w-16">级别</th>
+              <th class="py-2.5 px-3">告警标题 / 规则（点击行查看详情与原始 JSON）</th>
               <th class="py-2.5 px-3 w-20">来源</th>
               <th class="py-2.5 px-3 w-44">资产 / IP</th>
               <th class="py-2.5 px-3 w-16 text-right">命中</th>
@@ -1840,17 +1572,33 @@ onMounted(async () => {
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
             <tr
-              v-for="al in alerts"
+              v-for="al in displayedAlerts"
               :key="al.id"
-              class="hover:bg-slate-50/80 dark:hover:bg-[#1e2330]"
+              :class="[
+                'group cursor-pointer transition-colors',
+                alertDrawerOpen && selectedAlertId === al.id
+                  ? 'bg-[#1476ff]/7 dark:bg-[#3b8bff]/12'
+                  : 'hover:bg-slate-50/90 dark:hover:bg-[#1e2330]',
+              ]"
+              @click="openAlertDrawer(al)"
             >
-              <td class="py-3 px-4 align-top">
+              <td class="py-3 pl-4 pr-2 align-top" @click.stop>
+                <input
+                  type="checkbox"
+                  :disabled="Boolean(al.incident_id)"
+                  :checked="selectedAlertIds.includes(al.id)"
+                  class="rounded border-slate-300 mt-0.5 disabled:opacity-35"
+                  :title="al.incident_id ? '已关联事件，无需批量分诊' : '勾选参与批量分诊'"
+                  @change="toggleAlertSelection(al.id)"
+                />
+              </td>
+              <td class="py-3 px-2 align-top whitespace-nowrap">
                 <span :class="severityTextClass(al.severity)">
                   {{ SEVERITY_LABEL[al.severity] || al.severity }}
                 </span>
               </td>
               <td class="py-3 px-3 align-top space-y-0.5">
-                <div class="font-medium text-slate-900 dark:text-slate-100">
+                <div class="font-medium text-slate-900 dark:text-slate-100 group-hover:text-[#1476ff] transition-colors">
                   {{ al.title }}
                 </div>
                 <div class="text-[11px] font-mono text-slate-400">
@@ -1859,7 +1607,7 @@ onMounted(async () => {
                   <span v-if="al.mitre_technique"> · {{ al.mitre_technique }}</span>
                 </div>
               </td>
-              <td class="py-3 px-3 align-top font-mono text-slate-600 dark:text-slate-300">
+              <td class="py-3 px-3 align-top font-mono text-slate-600 dark:text-slate-300 uppercase">
                 {{ al.source }}
               </td>
               <td class="py-3 px-3 align-top font-mono text-[11.5px] text-slate-600 dark:text-slate-300 space-y-0.5">
@@ -1876,7 +1624,7 @@ onMounted(async () => {
               <td class="py-3 px-3 align-top text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
                 {{ al.extracted_iocs.length }}
               </td>
-              <td class="py-3 px-3 align-top text-[11.5px]">
+              <td class="py-3 px-3 align-top text-[11.5px] whitespace-nowrap">
                 <span
                   :class="
                     al.status === 'promoted'
@@ -1889,7 +1637,7 @@ onMounted(async () => {
                   {{ ALERT_STATUS_LABEL[al.status] || al.status }}
                 </span>
               </td>
-              <td class="py-3 px-4 align-top text-right whitespace-nowrap space-x-2">
+              <td class="py-3 px-4 align-top text-right whitespace-nowrap space-x-2.5" @click.stop>
                 <template v-if="al.incident_id">
                   <button
                     type="button"
@@ -1911,7 +1659,7 @@ onMounted(async () => {
                   <button
                     type="button"
                     class="text-slate-600 dark:text-slate-300 hover:underline"
-                    @click="openMergeModal(al)"
+                    @click="mergeAlertTargets = [al]"
                   >
                     归并
                   </button>
@@ -1931,356 +1679,461 @@ onMounted(async () => {
       </div>
     </div>
 
-    <!-- ==================== MODAL: CREATE INCIDENT ==================== -->
+    <!-- ==================== TAB 3: LOOKUP TABLES & AUTOMATION RULES ==================== -->
     <div
-      v-if="showCreateIncidentModal"
-      class="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+      v-else-if="activeTab === 'automation'"
+      class="flex-1 min-h-0 overflow-auto p-5 space-y-5"
     >
-      <div
-        class="w-full max-w-lg rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-xl overflow-hidden"
+      <!-- Section 1: Context Lookup Tables -->
+      <section
+        class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg overflow-hidden"
       >
-        <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between">
-          <h3 class="text-[14px] font-semibold">新建安全事件</h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="showCreateIncidentModal = false">
-            <X class="w-4 h-4" />
-          </button>
-        </div>
-        <div class="p-4 space-y-3 text-[12.5px]">
+        <div
+          class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex flex-wrap items-center justify-between gap-2"
+        >
           <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">事件标题 *</label>
-            <input
-              v-model="createIncForm.title"
-              type="text"
-              placeholder="例如：生产核心网关疑似凭证窃取与异常外联"
-              class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-            />
+            <h2 class="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
+              上下文查找表 (Lookup Tables)
+            </h2>
+            <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
+              供自动化规则（in_lookup_table）与 IOC 威胁富化自动交叉比对，支持 IPv4 CIDR 网段与精确域名/资产匹配
+            </p>
           </div>
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">严重级别</label>
-              <select
-                v-model="createIncForm.severity"
-                class="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-              >
-                <option value="critical">严重 (P0)</option>
-                <option value="high">高危 (P1)</option>
-                <option value="medium">中危 (P2)</option>
-                <option value="low">低危 (P3)</option>
-              </select>
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">事件分类</label>
-              <select
-                v-model="createIncForm.category"
-                class="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-              >
-                <option value="intrusion">主机入侵</option>
-                <option value="malware">恶意软件</option>
-                <option value="c2">C2 外联</option>
-                <option value="web_attack">Web 攻击</option>
-                <option value="data_exfil">数据外泄</option>
-                <option value="policy_violation">策略违规</option>
-                <option value="other">其他</option>
-              </select>
-            </div>
-          </div>
-          <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">受影响资产（逗号分隔）</label>
-            <input
-              v-model="createIncForm.assetsText"
-              type="text"
-              placeholder="srv-prod-01.corp.internal, api.example.com"
-              class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-            />
-          </div>
-          <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">初始摘要（将自动提取其中 IOC）</label>
-            <textarea
-              v-model="createIncForm.summary"
-              rows="4"
-              placeholder="描述告警背景、可疑 IP/域名/Hash 或复现线索..."
-              class="w-full p-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-            />
-          </div>
-        </div>
-        <div class="px-4 py-3 border-t border-slate-200 dark:border-[#2a2f3c] flex justify-end gap-2">
           <button
             type="button"
-            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px]"
-            @click="showCreateIncidentModal = false"
+            class="h-7 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] text-[12px] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222733] inline-flex items-center gap-1"
+            @click="openCreateLookupModal"
           >
-            取消
-          </button>
-          <button
-            type="button"
-            :disabled="actionBusy === 'create-inc'"
-            class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium"
-            @click="submitCreateIncident"
-          >
-            创建事件
+            <Plus class="w-3.5 h-3.5" />
+            <span>新增查找表</span>
           </button>
         </div>
-      </div>
+
+        <div v-if="loadingAutomation && lookupTables.length === 0" class="py-10 text-center text-[12px] text-slate-400">
+          正在加载查找表...
+        </div>
+        <div v-else-if="lookupTables.length === 0" class="py-10 text-center text-[12px] text-slate-400">
+          暂无查找表，点击右上角创建。
+        </div>
+        <table v-else class="w-full text-left border-collapse text-[12px]">
+          <thead class="bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500">
+            <tr>
+              <th class="py-2.5 px-4">表名称 / 说明</th>
+              <th class="py-2.5 px-3 w-24">键类型</th>
+              <th class="py-2.5 px-3 w-20 text-right">条目数</th>
+              <th class="py-2.5 px-3">指标示例预览</th>
+              <th class="py-2.5 px-4 w-36 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
+            <tr
+              v-for="tbl in lookupTables"
+              :key="tbl.id"
+              class="hover:bg-slate-50/70 dark:hover:bg-[#1e2330]"
+            >
+              <td class="py-3 px-4 align-top space-y-0.5">
+                <div class="font-medium text-slate-900 dark:text-slate-100">
+                  {{ tbl.name }}
+                </div>
+                <div class="text-[11px] text-slate-400">
+                  <span class="font-mono">{{ tbl.id }}</span>
+                  <span v-if="tbl.description"> · {{ tbl.description }}</span>
+                </div>
+              </td>
+              <td class="py-3 px-3 align-top text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                {{ LOOKUP_KEY_TYPE_LABEL[tbl.key_type] || tbl.key_type }}
+              </td>
+              <td class="py-3 px-3 align-top text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                {{ tbl.entry_count }}
+              </td>
+              <td class="py-3 px-3 align-top font-mono text-[11.5px] text-slate-600 dark:text-slate-300">
+                {{ tbl.entries.slice(0, 3).map((e) => e.value).join(' · ') || '—' }}
+              </td>
+              <td class="py-3 px-4 align-top text-right whitespace-nowrap space-x-2.5">
+                <button
+                  type="button"
+                  class="text-[#1476ff] hover:underline"
+                  @click="openEditLookupModal(tbl)"
+                >
+                  编辑
+                </button>
+                <button
+                  v-if="!tbl.is_seed"
+                  type="button"
+                  :disabled="actionBusy === `del-tbl-${tbl.id}`"
+                  class="text-rose-600 dark:text-rose-400 hover:underline disabled:opacity-40"
+                  @click="handleDeleteLookupTable(tbl)"
+                >
+                  删除
+                </button>
+                <span v-else class="text-[11px] text-slate-400">基线保护</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- Section 2: Automation Rules -->
+      <section
+        class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg overflow-hidden"
+      >
+        <div
+          class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex flex-wrap items-center justify-between gap-2"
+        >
+          <div>
+            <h2 class="text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
+              事件与告警自动化编排规则
+            </h2>
+            <p class="text-[11.5px] text-slate-500 dark:text-slate-400">
+              告警接入或事件创建时按优先级执行，支持白名单降噪抑制、VIP 资产提级及自动派发 AI 研判/剧本
+            </p>
+          </div>
+          <button
+            type="button"
+            class="h-7 px-2.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium inline-flex items-center gap-1"
+            @click="openCreateRuleModal"
+          >
+            <Plus class="w-3.5 h-3.5" />
+            <span>新增规则</span>
+          </button>
+        </div>
+
+        <div v-if="loadingAutomation && automationRules.length === 0" class="py-10 text-center text-[12px] text-slate-400">
+          正在加载自动化规则...
+        </div>
+        <div v-else-if="automationRules.length === 0" class="py-10 text-center text-[12px] text-slate-400">
+          暂无自动化编排规则。
+        </div>
+        <table v-else class="w-full text-left border-collapse text-[12px]">
+          <thead class="bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500">
+            <tr>
+              <th class="py-2.5 px-4 w-16">优先级</th>
+              <th class="py-2.5 px-3">规则名称 / 触发时机</th>
+              <th class="py-2.5 px-3">匹配条件与动作</th>
+              <th class="py-2.5 px-3 w-20 text-right">命中次数</th>
+              <th class="py-2.5 px-3 w-24">状态</th>
+              <th class="py-2.5 px-4 w-48 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
+            <tr
+              v-for="rule in automationRules"
+              :key="rule.id"
+              class="hover:bg-slate-50/70 dark:hover:bg-[#1e2330]"
+            >
+              <td class="py-3 px-4 align-top font-mono tabular-nums text-slate-500">
+                #{{ rule.priority }}
+              </td>
+              <td class="py-3 px-3 align-top space-y-0.5">
+                <div class="font-medium text-slate-900 dark:text-slate-100">
+                  {{ rule.name }}
+                </div>
+                <div class="text-[11px] text-slate-400">
+                  <span>{{ RULE_EVENT_LABEL[rule.event_type] || rule.event_type }}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span class="font-mono">{{ rule.id }}</span>
+                </div>
+              </td>
+              <td class="py-3 px-3 align-top space-y-1 text-[11.5px]">
+                <div class="font-mono text-slate-600 dark:text-slate-300">
+                  {{
+                    rule.conditions
+                      .map((c) => `${c.field} ${RULE_OP_LABEL[c.op] || c.op} ${String(c.value)}`)
+                      .join(' AND ')
+                  }}
+                </div>
+                <div class="text-slate-500 dark:text-slate-400">
+                  动作：{{
+                    rule.actions
+                      .map((a) =>
+                        a.value !== undefined && a.value !== true
+                          ? `${RULE_ACTION_LABEL[a.type] || a.type}(${Array.isArray(a.value) ? a.value.join(',') : String(a.value)})`
+                          : RULE_ACTION_LABEL[a.type] || a.type
+                      )
+                      .join('、')
+                  }}
+                </div>
+              </td>
+              <td class="py-3 px-3 align-top text-right font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                {{ rule.hit_count }}
+              </td>
+              <td class="py-3 px-3 align-top whitespace-nowrap">
+                <button
+                  type="button"
+                  :disabled="actionBusy === `toggle-rule-${rule.id}`"
+                  :class="
+                    rule.enabled
+                      ? 'text-emerald-600 dark:text-emerald-400 font-medium hover:underline'
+                      : 'text-slate-400 hover:underline'
+                  "
+                  @click="handleToggleRuleEnabled(rule)"
+                >
+                  {{ rule.enabled ? '已启用' : '已停用' }}
+                </button>
+              </td>
+              <td class="py-3 px-4 align-top text-right whitespace-nowrap space-x-2.5">
+                <button
+                  type="button"
+                  class="text-[#1476ff] hover:underline inline-flex items-center gap-0.5"
+                  @click="testingRule = rule"
+                >
+                  <Play class="w-3 h-3" />
+                  <span>试跑</span>
+                </button>
+                <button
+                  type="button"
+                  class="text-slate-600 dark:text-slate-300 hover:underline"
+                  @click="openEditRuleModal(rule)"
+                >
+                  编辑
+                </button>
+                <button
+                  v-if="!rule.is_seed"
+                  type="button"
+                  :disabled="actionBusy === `del-rule-${rule.id}`"
+                  class="text-rose-600 dark:text-rose-400 hover:underline"
+                  @click="handleDeleteRule(rule)"
+                >
+                  删除
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
     </div>
 
-    <!-- ==================== MODAL: SIMULATE / CREATE ALERT ==================== -->
+    <!-- ==================== TAB 4: SOC METRICS & SLA ==================== -->
     <div
-      v-if="showCreateAlertModal"
-      class="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+      v-else-if="activeTab === 'metrics'"
+      class="flex-1 min-h-0 overflow-auto p-5 space-y-5"
     >
-      <div
-        class="w-full max-w-xl rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-xl overflow-hidden"
-      >
-        <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between">
-          <h3 class="text-[14px] font-semibold">录入 / 模拟 Webhook 告警</h3>
-          <div class="flex items-center gap-3">
-            <button
-              type="button"
-              class="text-[11.5px] text-[#1476ff] hover:underline"
-              @click="fillSampleAlert"
-            >
-              填充 EDR 载荷示例
-            </button>
-            <button type="button" class="text-slate-400 hover:text-slate-600" @click="showCreateAlertModal = false">
-              <X class="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-        <div class="p-4 space-y-3 text-[12px] max-h-[72vh] overflow-y-auto">
-          <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">告警标题 *</label>
-            <input
-              v-model="createAlertForm.title"
-              type="text"
-              class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-            />
-          </div>
-          <div class="grid grid-cols-3 gap-2.5">
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">来源</label>
-              <select
-                v-model="createAlertForm.source"
-                class="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-              >
-                <option value="edr">EDR</option>
-                <option value="siem">SIEM</option>
-                <option value="waf">WAF</option>
-                <option value="ids">IDS</option>
-                <option value="webhook">Webhook</option>
-                <option value="manual">手动录入</option>
-              </select>
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">级别</label>
-              <select
-                v-model="createAlertForm.severity"
-                class="w-full h-8 px-2 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-              >
-                <option value="critical">严重</option>
-                <option value="high">高危</option>
-                <option value="medium">中危</option>
-                <option value="low">低危</option>
-              </select>
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">规则 ID</label>
-              <input
-                v-model="createAlertForm.rule_id"
-                type="text"
-                placeholder="EDR-1001"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-              />
-            </div>
-          </div>
-          <div class="grid grid-cols-3 gap-2.5">
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">受影响资产</label>
-              <input
-                v-model="createAlertForm.asset"
-                type="text"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-              />
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">源 IP</label>
-              <input
-                v-model="createAlertForm.src_ip"
-                type="text"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-              />
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">目的 IP</label>
-              <input
-                v-model="createAlertForm.dst_ip"
-                type="text"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-              />
-            </div>
-          </div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">MITRE Tactic</label>
-              <input
-                v-model="createAlertForm.mitre_tactic"
-                type="text"
-                placeholder="Command and Control"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-              />
-            </div>
-            <div>
-              <label class="block text-[11.5px] text-slate-500 mb-1">MITRE Technique</label>
-              <input
-                v-model="createAlertForm.mitre_technique"
-                type="text"
-                placeholder="T1105"
-                class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono"
-              />
-            </div>
-          </div>
-          <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">
-              详细描述 / 原始文本（自动还原 defanged IOC 如 hxxp://、[.) 并入库）
-            </label>
-            <textarea
-              v-model="createAlertForm.description"
-              rows="3"
-              class="w-full p-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d] font-mono text-[11.5px]"
-            />
-          </div>
-          <label class="inline-flex items-center gap-2 text-[12px] text-slate-700 dark:text-slate-200">
-            <input v-model="createAlertForm.auto_promote" type="checkbox" class="rounded border-slate-300" />
-            <span>接入后直接自动升级为安全事件</span>
-          </label>
-        </div>
-        <div class="px-4 py-3 border-t border-slate-200 dark:border-[#2a2f3c] flex justify-end gap-2">
-          <button
-            type="button"
-            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px]"
-            @click="showCreateAlertModal = false"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            :disabled="actionBusy === 'create-alert'"
-            class="h-8 px-3.5 rounded-md bg-[#1476ff] hover:bg-[#0f64de] text-white text-[12px] font-medium"
-            @click="submitCreateAlert"
-          >
-            接入告警
-          </button>
-        </div>
+      <div v-if="loadingMetrics && !incidentMetrics" class="py-12 text-center text-[12.5px] text-slate-400">
+        正在计算 SOC 运营与 SLA 指标...
       </div>
+
+      <template v-else-if="incidentMetrics">
+        <!-- 6-KPI Flat Grid -->
+        <section
+          class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 divide-y md:divide-y-0 md:divide-x divide-slate-200 dark:divide-[#2a2f3c]"
+        >
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">MTTD 平均分诊耗时</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {{ incidentMetrics.summary.mttd_minutes }}m
+            </div>
+            <div class="text-[11px] text-slate-400">告警入库至事件升级</div>
+          </div>
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">MTTR 平均闭环耗时</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {{ incidentMetrics.summary.mttr_minutes }}m
+            </div>
+            <div class="text-[11px] text-slate-400">
+              已解决 {{ incidentMetrics.summary.resolved_incidents }} / {{ incidentMetrics.summary.total_incidents }} 起
+            </div>
+          </div>
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">告警自动抑制率</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-[#1476ff] dark:text-[#6ea8ff]">
+              {{ incidentMetrics.summary.suppression_rate }}%
+            </div>
+            <div class="text-[11px] text-slate-400">
+              已抑制 {{ incidentMetrics.summary.suppressed_alerts }} / {{ incidentMetrics.summary.total_alerts }} 条
+            </div>
+          </div>
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">事件误报率 (FP)</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-amber-600 dark:text-amber-400">
+              {{ incidentMetrics.summary.false_positive_rate }}%
+            </div>
+            <div class="text-[11px] text-slate-400">未闭环 {{ incidentMetrics.summary.open_incidents }} 起</div>
+          </div>
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">处置清单完成率</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+              {{ incidentMetrics.summary.task_completion_rate }}%
+            </div>
+            <div class="text-[11px] text-slate-400">
+              {{ incidentMetrics.summary.done_tasks }} / {{ incidentMetrics.summary.total_tasks }} 核查项
+            </div>
+          </div>
+          <div class="p-4 space-y-1">
+            <div class="text-[11.5px] text-slate-500 dark:text-slate-400">高危审批通过率</div>
+            <div class="text-[20px] font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {{ incidentMetrics.approval_stats.approval_rate }}%
+            </div>
+            <div class="text-[11px] text-slate-400">
+              待审 {{ incidentMetrics.approval_stats.pending }} · 已批 {{ incidentMetrics.approval_stats.approved }}
+            </div>
+          </div>
+        </section>
+
+        <!-- Two-Column Breakdown: Alert Sources + Rule Hits -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c]">
+              <h3 class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">告警源质量与降噪表现</h3>
+            </div>
+            <table class="w-full text-left border-collapse text-[12px]">
+              <thead class="bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500">
+                <tr>
+                  <th class="py-2 px-4">告警来源</th>
+                  <th class="py-2 px-3 text-right">总数</th>
+                  <th class="py-2 px-3 text-right">已升级</th>
+                  <th class="py-2 px-3 text-right">已抑制</th>
+                  <th class="py-2 px-4 text-right">抑制率</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
+                <tr v-for="src in incidentMetrics.source_stats" :key="src.source">
+                  <td class="py-2.5 px-4 font-mono uppercase text-slate-800 dark:text-slate-100">{{ src.source }}</td>
+                  <td class="py-2.5 px-3 text-right font-mono tabular-nums">{{ src.total }}</td>
+                  <td class="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">{{ src.promoted }}</td>
+                  <td class="py-2.5 px-3 text-right font-mono tabular-nums text-slate-500">{{ src.suppressed }}</td>
+                  <td class="py-2.5 px-4 text-right font-mono tabular-nums">{{ src.suppression_rate }}%</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c]">
+              <h3 class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">自动化规则命中排行</h3>
+            </div>
+            <table class="w-full text-left border-collapse text-[12px]">
+              <thead class="bg-slate-50 dark:bg-[#14171f] border-b border-slate-200 dark:border-[#2a2f3c] text-[11px] text-slate-500">
+                <tr>
+                  <th class="py-2 px-4">规则名称</th>
+                  <th class="py-2 px-3">时机</th>
+                  <th class="py-2 px-3 text-right">命中次数</th>
+                  <th class="py-2 px-4 text-right">状态</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-[#232836]">
+                <tr v-for="rs in incidentMetrics.rule_stats" :key="rs.id">
+                  <td class="py-2.5 px-4 text-slate-800 dark:text-slate-100">{{ rs.name }}</td>
+                  <td class="py-2.5 px-3 text-slate-500">{{ RULE_EVENT_LABEL[rs.event_type] || rs.event_type }}</td>
+                  <td class="py-2.5 px-3 text-right font-mono tabular-nums font-medium">{{ rs.hit_count }}</td>
+                  <td class="py-2.5 px-4 text-right">
+                    <span :class="rs.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'">
+                      {{ rs.enabled ? '启用' : '停用' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+        </div>
+
+        <!-- Incident Verdict & Severity Breakdown -->
+        <section class="bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] rounded-lg p-4 grid grid-cols-1 md:grid-cols-2 gap-6 text-[12px]">
+          <div class="space-y-2">
+            <h3 class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">事件定性结论分布</h3>
+            <div class="divide-y divide-slate-100 dark:divide-[#232836]">
+              <div
+                v-for="(cnt, key) in incidentMetrics.verdict_breakdown"
+                :key="key"
+                class="py-1.5 flex items-center justify-between"
+              >
+                <span :class="verdictTextClass(String(key))">{{ VERDICT_LABEL[String(key)] || key }}</span>
+                <span class="font-mono tabular-nums font-medium">{{ cnt }}</span>
+              </div>
+            </div>
+          </div>
+          <div class="space-y-2">
+            <h3 class="text-[13px] font-semibold text-slate-900 dark:text-slate-100">事件严重级别分布</h3>
+            <div class="divide-y divide-slate-100 dark:divide-[#232836]">
+              <div
+                v-for="(cnt, key) in incidentMetrics.severity_breakdown"
+                :key="key"
+                class="py-1.5 flex items-center justify-between"
+              >
+                <span :class="severityTextClass(String(key))">{{ SEVERITY_LABEL[String(key)] || key }}</span>
+                <span class="font-mono tabular-nums font-medium">{{ cnt }}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      </template>
     </div>
 
-    <!-- ==================== MODAL: MERGE ALERT INTO INCIDENT ==================== -->
-    <div
-      v-if="mergeAlertTarget"
-      class="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
-    >
-      <div
-        class="w-full max-w-md rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-xl overflow-hidden"
-      >
-        <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between">
-          <h3 class="text-[14px] font-semibold">归并告警至已有事件</h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="mergeAlertTarget = null">
-            <X class="w-4 h-4" />
-          </button>
-        </div>
-        <div class="p-4 space-y-3 text-[12px]">
-          <p class="text-slate-600 dark:text-slate-300">
-            将告警 <span class="font-mono">{{ mergeAlertTarget.id }}</span>（{{ mergeAlertTarget.title }}）归并到：
-          </p>
-          <select
-            v-model="mergeIncidentId"
-            class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-          >
-            <option
-              v-for="inc in openIncidentsForMerge"
-              :key="inc.id"
-              :value="inc.id"
-            >
-              [{{ inc.id }}] {{ inc.title }}
-            </option>
-          </select>
-        </div>
-        <div class="px-4 py-3 border-t border-slate-200 dark:border-[#2a2f3c] flex justify-end gap-2">
-          <button
-            type="button"
-            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px]"
-            @click="mergeAlertTarget = null"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            :disabled="!mergeIncidentId || actionBusy === 'merge-alert'"
-            class="h-8 px-3.5 rounded-md bg-[#1476ff] text-white text-[12px] font-medium disabled:opacity-50"
-            @click="confirmMergeAlert"
-          >
-            确认归并
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- ==================== RIGHT-SIDE INCIDENT DETAIL DRAWER ==================== -->
+    <IncidentDetailDrawer
+      :open="incidentDrawerOpen"
+      :incident-id="selectedIncidentId"
+      :detail="detail"
+      :loading="loadingDetail"
+      :current-index="selectedIncidentIndex"
+      :total-count="displayedIncidents.length"
+      :modal-open="anyModalOpen"
+      :active-execution="activeExecution"
+      @close="closeIncidentDrawer"
+      @navigate="handleNavigateIncident"
+      @refresh="(id, silent) => fetchIncidentDetail(id, silent)"
+      @mutated="handleDrawerMutated"
+      @toast="(msg, type) => emit('toast', msg, type)"
+      @start-incident-chat="(id) => emit('start-incident-chat', id)"
+      @open-conversation="(id) => emit('open-conversation', id)"
+      @open-swarm="(id) => emit('open-swarm', id)"
+      @open-task="(id) => emit('open-task', id)"
+      @open-playbook-run="(id) => emit('open-playbook-run', id)"
+      @open-kb="(id) => emit('open-kb', id)"
+      @jump-incident="jumpToIncident"
+      @open-playbook-modal="handleOpenPlaybookModal"
+      @execution-started="(t) => (activeExecution = t)"
+      @execution-dismissed="activeExecution = null"
+    />
 
-    <!-- ==================== MODAL: TRIGGER SOAR PLAYBOOK ==================== -->
-    <div
-      v-if="showPlaybookModal && activeIncident"
-      class="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
-    >
-      <div
-        class="w-full max-w-md rounded-lg bg-white dark:bg-[#181b22] border border-slate-200 dark:border-[#2a2f3c] shadow-xl overflow-hidden"
-      >
-        <div class="px-4 py-3 border-b border-slate-200 dark:border-[#2a2f3c] flex items-center justify-between">
-          <h3 class="text-[14px] font-semibold">触发 SOAR 处置剧本</h3>
-          <button type="button" class="text-slate-400 hover:text-slate-600" @click="showPlaybookModal = false">
-            <X class="w-4 h-4" />
-          </button>
-        </div>
-        <div class="p-4 space-y-3 text-[12px]">
-          <div class="text-slate-500">
-            目标事件：<span class="font-mono text-slate-800 dark:text-slate-200">{{ activeIncident.id }}</span>
-          </div>
-          <div>
-            <label class="block text-[11.5px] text-slate-500 mb-1">选择剧本</label>
-            <select
-              v-model="selectedPlaybookId"
-              class="w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-[#323846] bg-slate-50 dark:bg-[#14171d]"
-            >
-              <option v-for="pb in playbooks" :key="pb.id" :value="pb.id">
-                {{ pb.name }} ({{ pb.id }})
-              </option>
-            </select>
-          </div>
-          <div v-if="playbookUseSelectedIocs && selectedIocValues.length > 0" class="text-slate-500">
-            将携带已选 IOC（{{ selectedIocValues.length }} 条）：
-            <div class="mt-1 font-mono text-[11px] text-slate-700 dark:text-slate-300 break-all">
-              {{ selectedIocValues.join(', ') }}
-            </div>
-          </div>
-          <p class="text-[11.5px] text-slate-400">
-            若剧本包含高危动作审批节点，审批单将自动回挂在当前事件顶部审批横幅，可直接在此批准或驳回。
-          </p>
-        </div>
-        <div class="px-4 py-3 border-t border-slate-200 dark:border-[#2a2f3c] flex justify-end gap-2">
-          <button
-            type="button"
-            class="h-8 px-3 rounded-md border border-slate-200 dark:border-[#323846] text-[12px]"
-            @click="showPlaybookModal = false"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            :disabled="!selectedPlaybookId || actionBusy === 'playbook'"
-            class="h-8 px-3.5 rounded-md bg-[#1476ff] text-white text-[12px] font-medium disabled:opacity-50"
-            @click="handleRunPlaybook"
-          >
-            启动剧本
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- ==================== RIGHT-SIDE ALERT DETAIL DRAWER ==================== -->
+    <AlertDetailDrawer
+      :open="alertDrawerOpen"
+      :alert="selectedAlert"
+      :current-index="selectedAlertIndex"
+      :total-count="displayedAlerts.length"
+      :action-busy="actionBusy"
+      :modal-open="anyModalOpen"
+      @close="alertDrawerOpen = false"
+      @navigate="handleNavigateAlert"
+      @promote="handlePromoteAlertNew"
+      @merge="(al) => (mergeAlertTargets = [al])"
+      @toggle-suppress="handleToggleSuppressAlert"
+      @jump-incident="jumpToIncident"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
+
+    <!-- ==================== MODALS ==================== -->
+    <IncidentModals
+      :show-create-incident="showCreateIncidentModal"
+      :create-incident-prefill="createIncidentPrefill"
+      :show-create-alert="showCreateAlertModal"
+      :merge-alert-targets="mergeAlertTargets"
+      :open-incidents="openIncidentsForMerge"
+      :show-playbook-modal="showPlaybookModal"
+      :playbook-incident="detail?.incident || null"
+      :playbooks="playbooks"
+      :playbook-batch-iocs="playbookBatchIocs"
+      :selected-ioc-values="playbookSelectedIocs"
+      :show-lookup-modal="showLookupModal"
+      :editing-lookup-table="editingLookupTable"
+      :show-rule-modal="showRuleModal"
+      :editing-rule="editingRule"
+      :lookup-tables="lookupTables"
+      :testing-rule="testingRule"
+      @close-create-incident="showCreateIncidentModal = false"
+      @incident-created="handleIncidentCreated"
+      @close-create-alert="showCreateAlertModal = false"
+      @alert-created="handleAlertCreated"
+      @close-merge="mergeAlertTargets = []"
+      @alert-merged="handleAlertMerged"
+      @close-playbook="showPlaybookModal = false"
+      @playbook-started="handlePlaybookStarted"
+      @close-lookup="showLookupModal = false"
+      @lookup-saved="loadAutomationData"
+      @close-rule="showRuleModal = false"
+      @rule-saved="loadAutomationData"
+      @close-rule-test="testingRule = null"
+      @toast="(msg, type) => emit('toast', msg, type)"
+    />
   </div>
 </template>

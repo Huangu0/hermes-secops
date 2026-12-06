@@ -2212,6 +2212,21 @@ class AlertPromoteBody(BaseModel):
     dedup_key: Optional[str] = None
 
 
+class AlertBatchBody(BaseModel):
+    alert_ids: List[str] = []
+    action: str
+    target_incident_id: Optional[str] = None
+    title: Optional[str] = None
+    category: Optional[str] = None
+
+
+class IncidentBatchBody(BaseModel):
+    incident_ids: List[str] = []
+    action: str
+    status: Optional[str] = None
+    resolution_summary: Optional[str] = None
+
+
 class IncidentCreateBody(BaseModel):
     id: Optional[str] = None
     title: str
@@ -2249,6 +2264,18 @@ class IncidentCommentBody(BaseModel):
     event_type: str = "comment"
 
 
+class IncidentNoteBody(BaseModel):
+    content: str
+    note_type: str = "manual_note"
+    title: Optional[str] = None
+    actor_type: str = "user"
+    actor_id: Optional[str] = None
+    source_type: Optional[str] = None
+    source_id: Optional[str] = None
+    verdict_candidate: Optional[Dict[str, Any]] = None
+    metadata: Optional[Dict[str, Any]] = None
+
+
 class IncidentArtifactsBody(BaseModel):
     artifacts: List[Dict[str, Any]] = []
     actor_type: str = "user"
@@ -2283,6 +2310,59 @@ class IncidentArchiveKbBody(BaseModel):
     kb_id: str = "kb-soc-runbooks"
 
 
+class LookupTableSaveBody(BaseModel):
+    id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+    key_type: Optional[str] = None
+    entries: Optional[List[Any]] = None
+
+
+class AutomationRuleSaveBody(BaseModel):
+    id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+    event_type: Optional[str] = None
+    enabled: Optional[bool] = None
+    priority: Optional[int] = None
+    conditions: Optional[List[Dict[str, Any]]] = None
+    actions: Optional[List[Dict[str, Any]]] = None
+
+
+class AutomationRuleTestBody(BaseModel):
+    sample_payload: Dict[str, Any] = {}
+
+
+class ArtifactEnrichBody(BaseModel):
+    artifact_ids: List[str] = []
+    value: Optional[str] = None
+    artifact_type: Optional[str] = None
+
+
+class IncidentTaskCreateBody(BaseModel):
+    id: Optional[str] = None
+    title: str
+    status: str = "pending"
+    priority: str = "P1"
+    assignee: str = "admin"
+    playbook_id: Optional[str] = None
+    notes: str = ""
+    due_at: Optional[str] = None
+
+
+class IncidentTaskPatchBody(BaseModel):
+    title: Optional[str] = None
+    status: Optional[str] = None
+    priority: Optional[str] = None
+    assignee: Optional[str] = None
+    playbook_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class IncidentCommandBody(BaseModel):
+    command_text: str
+
+
 @app.get("/api/v1/alerts")
 async def list_alerts_api(
     request: Request,
@@ -2315,6 +2395,24 @@ async def create_alert_api(
     return JSONResponse(
         status_code=st,
         content={"alert": alert, "folded": folded, "incident": promoted_inc},
+    )
+
+
+@app.post("/api/v1/alerts/batch")
+async def batch_alerts_api(
+    request: Request,
+    body: AlertBatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/alerts/batch", user)
+    return mock_bridge._ensure_mock_incidents().batch_alerts(
+        body.alert_ids,
+        body.action,
+        target_incident_id=body.target_incident_id,
+        title=body.title,
+        category=body.category,
+        operator=user.user_id,
     )
 
 
@@ -2395,6 +2493,164 @@ async def create_incident_api(
     return JSONResponse(status_code=201, content={"incident": created})
 
 
+@app.get("/api/v1/incidents/by-artifact")
+async def find_incidents_by_artifact_api(
+    request: Request,
+    value: str = Query(..., min_length=1, max_length=512),
+    artifact_type: Optional[str] = None,
+    exclude_incident_id: Optional[str] = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/by-artifact", user)
+    return mock_bridge._ensure_mock_incidents().find_incidents_by_artifact(
+        value,
+        artifact_type=artifact_type,
+        exclude_incident_id=exclude_incident_id,
+        limit=limit,
+    )
+
+
+@app.post("/api/v1/incidents/batch")
+async def batch_incidents_api(
+    request: Request,
+    body: IncidentBatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/batch", user)
+    return mock_bridge._ensure_mock_incidents().batch_incidents(
+        body.incident_ids,
+        body.action,
+        status=body.status,
+        resolution_summary=body.resolution_summary,
+        operator=user.user_id,
+    )
+
+
+@app.get("/api/v1/incidents/lookup-tables")
+async def list_lookup_tables_api(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/lookup-tables", user)
+    return mock_bridge._ensure_mock_incidents().list_lookup_tables()
+
+
+@app.post("/api/v1/incidents/lookup-tables")
+async def create_lookup_table_api(
+    request: Request,
+    body: LookupTableSaveBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/lookup-tables", user)
+    tbl = mock_bridge._ensure_mock_incidents().save_lookup_table(
+        body.model_dump(exclude_unset=True), operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content={"table": tbl})
+
+
+@app.patch("/api/v1/incidents/lookup-tables/{table_id}")
+async def patch_lookup_table_api(
+    request: Request,
+    table_id: str,
+    body: LookupTableSaveBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/lookup-tables/{table_id}", user)
+    tbl = mock_bridge._ensure_mock_incidents().save_lookup_table(
+        body.model_dump(exclude_unset=True), table_id=table_id, operator=user.user_id
+    )
+    return {"table": tbl}
+
+
+@app.delete("/api/v1/incidents/lookup-tables/{table_id}")
+async def delete_lookup_table_api(
+    request: Request,
+    table_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/lookup-tables/{table_id}", user)
+    return mock_bridge._ensure_mock_incidents().delete_lookup_table(table_id)
+
+
+@app.get("/api/v1/incidents/automation-rules")
+async def list_automation_rules_api(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/automation-rules", user)
+    return mock_bridge._ensure_mock_incidents().list_automation_rules()
+
+
+@app.post("/api/v1/incidents/automation-rules")
+async def create_automation_rule_api(
+    request: Request,
+    body: AutomationRuleSaveBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/automation-rules", user)
+    rule = mock_bridge._ensure_mock_incidents().save_automation_rule(
+        body.model_dump(exclude_unset=True), operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content={"rule": rule})
+
+
+@app.patch("/api/v1/incidents/automation-rules/{rule_id}")
+async def patch_automation_rule_api(
+    request: Request,
+    rule_id: str,
+    body: AutomationRuleSaveBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}", user)
+    rule = mock_bridge._ensure_mock_incidents().save_automation_rule(
+        body.model_dump(exclude_unset=True), rule_id=rule_id, operator=user.user_id
+    )
+    return {"rule": rule}
+
+
+@app.delete("/api/v1/incidents/automation-rules/{rule_id}")
+async def delete_automation_rule_api(
+    request: Request,
+    rule_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}", user)
+    return mock_bridge._ensure_mock_incidents().delete_automation_rule(rule_id)
+
+
+@app.post("/api/v1/incidents/automation-rules/{rule_id}/test")
+async def test_automation_rule_api(
+    request: Request,
+    rule_id: str,
+    body: AutomationRuleTestBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/automation-rules/{rule_id}/test", user)
+    return mock_bridge._ensure_mock_incidents().test_automation_rule(rule_id, body.sample_payload)
+
+
+@app.get("/api/v1/incidents/metrics")
+async def get_incident_metrics_api(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/incidents/metrics", user)
+    return mock_bridge._ensure_mock_incidents().get_incident_metrics()
+
+
 @app.get("/api/v1/incidents/{incident_id}")
 async def get_incident_detail_api(
     request: Request,
@@ -2436,6 +2692,30 @@ async def add_incident_comment_api(
         operator=user.user_id,
         actor_type=body.actor_type or "user",
         event_type=body.event_type or "comment",
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/notes")
+async def add_incident_note_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentNoteBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/notes", user)
+    res = mock_bridge._ensure_mock_incidents().add_followup_note(
+        incident_id,
+        content=body.content,
+        note_type=body.note_type or "manual_note",
+        title=body.title or "",
+        operator=(body.actor_id or "").strip() or user.user_id,
+        actor_type=body.actor_type or "user",
+        source_type=body.source_type,
+        source_id=body.source_id,
+        verdict_candidate=body.verdict_candidate,
+        metadata=body.metadata,
     )
     return JSONResponse(status_code=201, content=res)
 
@@ -2520,6 +2800,84 @@ async def incident_action_archive_kb_api(
         return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/actions/archive-kb", user)
     res = mock_bridge.archive_mock_incident_kb(
         incident_id, kb_id=body.kb_id, operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content=res)
+
+
+@app.post("/api/v1/incidents/{incident_id}/artifacts/enrich")
+async def enrich_incident_artifacts_api(
+    request: Request,
+    incident_id: str,
+    body: ArtifactEnrichBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/artifacts/enrich", user)
+    return mock_bridge.enrich_mock_incident_artifacts(
+        incident_id,
+        artifact_ids=body.artifact_ids,
+        value=body.value,
+        artifact_type=body.artifact_type,
+        operator=user.user_id,
+    )
+
+
+@app.post("/api/v1/incidents/{incident_id}/tasks")
+async def create_incident_task_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentTaskCreateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks", user)
+    task = mock_bridge._ensure_mock_incidents().create_incident_task(
+        incident_id, body.model_dump(exclude_none=True), operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content={"task": task})
+
+
+@app.patch("/api/v1/incidents/{incident_id}/tasks/{task_id}")
+async def patch_incident_task_api(
+    request: Request,
+    incident_id: str,
+    task_id: str,
+    body: IncidentTaskPatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks/{task_id}", user)
+    task = mock_bridge._ensure_mock_incidents().update_incident_task(
+        incident_id, task_id, body.model_dump(exclude_unset=True), operator=user.user_id
+    )
+    return {"task": task}
+
+
+@app.delete("/api/v1/incidents/{incident_id}/tasks/{task_id}")
+async def delete_incident_task_api(
+    request: Request,
+    incident_id: str,
+    task_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/tasks/{task_id}", user)
+    return mock_bridge._ensure_mock_incidents().delete_incident_task(
+        incident_id, task_id, operator=user.user_id
+    )
+
+
+@app.post("/api/v1/incidents/{incident_id}/commands")
+async def execute_incident_command_api(
+    request: Request,
+    incident_id: str,
+    body: IncidentCommandBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/incidents/{incident_id}/commands", user)
+    res = mock_bridge.execute_mock_incident_command(
+        incident_id, command_text=body.command_text, user=user
     )
     return JSONResponse(status_code=201, content=res)
 

@@ -16,13 +16,15 @@ Tables owned (5 independent tables, zero mutation of legacy tables):
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import sqlite3
+import threading
 import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from backend.errors import ErrorCode, raise_api_error
+from backend.errors import ErrorCode, PlatformApiError, raise_api_error
 from bridge.ioc_extractor import extract_iocs, normalize_artifact_value
 
 SEED_INCIDENTS: Tuple[str, ...] = (
@@ -35,6 +37,24 @@ SEED_ALERTS: Tuple[str, ...] = (
     "seed-alt-siem-c2-002",
     "seed-alt-waf-sqli-003",
     "seed-alt-dns-tunnel-004",
+)
+
+SEED_LOOKUP_TABLES: Tuple[str, ...] = (
+    "seed-tbl-known-scanners",
+    "seed-tbl-vip-assets",
+    "seed-tbl-trusted-egress",
+)
+
+SEED_AUTOMATION_RULES: Tuple[str, ...] = (
+    "seed-rule-suppress-scanner",
+    "seed-rule-vip-escalate",
+    "seed-rule-auto-triage-c2",
+)
+
+SEED_INCIDENT_TASKS: Tuple[str, ...] = (
+    "seed-itask-001",
+    "seed-itask-002",
+    "seed-itask-003",
 )
 
 VALID_SEVERITIES: Set[str] = {"critical", "high", "medium", "low"}
@@ -86,6 +106,64 @@ VALID_LINK_TYPES: Set[str] = {
     "approval",
     "kb_doc",
 }
+VALID_FOLLOWUP_NOTE_TYPES: Set[str] = {
+    "manual_note",
+    "triage_result",
+    "remediation_result",
+    "handoff",
+}
+VALID_NOTE_ACTOR_TYPES: Set[str] = {"user", "agent", "playbook", "system"}
+VALID_NOTE_SOURCE_TYPES: Set[str] = {"manual", "task", "swarm", "playbook_run", "conversation"}
+FOLLOWUP_NOTE_EVENT_MAP: Dict[str, str] = {
+    "manual_note": "followup_note",
+    "triage_result": "triage_note",
+    "remediation_result": "remediation_note",
+    "handoff": "handoff_note",
+}
+FOLLOWUP_NOTE_LABEL_MAP: Dict[str, str] = {
+    "manual_note": "人工跟进",
+    "triage_result": "研判结果",
+    "remediation_result": "处理结果",
+    "handoff": "交接/升级说明",
+}
+
+VALID_RULE_EVENTS: Set[str] = {"alert_ingest", "incident_created"}
+VALID_RULE_OPS: Set[str] = {"eq", "neq", "contains", "in", "in_lookup_table"}
+VALID_RULE_FIELDS_BY_EVENT: Dict[str, Set[str]] = {
+    "alert_ingest": {
+        "source",
+        "severity",
+        "asset",
+        "src_ip",
+        "dst_ip",
+        "rule_id",
+        "title",
+        "description",
+        "mitre_technique",
+        "hit_count",
+    },
+    "incident_created": {
+        "category",
+        "severity",
+        "priority",
+        "source_type",
+        "title",
+        "summary",
+        "affected_assets",
+        "tags",
+    },
+}
+VALID_RULE_ACTIONS: Set[str] = {
+    "suppress_alert",
+    "escalate_severity",
+    "add_tags",
+    "auto_promote",
+    "trigger_triage",
+    "trigger_playbook",
+}
+VALID_TASK_STATUSES: Set[str] = {"pending", "in_progress", "done"}
+VALID_LOOKUP_KEY_TYPES: Set[str] = {"ip", "domain", "host", "cidr", "mixed"}
+VALID_FOLLOWUP_COMMANDS: Set[str] = {"enrich", "whois", "asset", "waf", "lookup", "triage"}
 
 ALERT_TRANSITIONS: Dict[str, Set[str]] = {
     "new": {"acknowledged", "promoted", "suppressed"},
@@ -181,6 +259,8 @@ class IncidentService:
 
     def __init__(self, storage_ref: Any) -> None:
         self._storage = storage_ref
+        self._trigger_lock = threading.Lock()
+        self._pending_rule_triggers: List[Dict[str, Any]] = []
         self.init_tables()
         self.seed_if_missing()
 
@@ -305,6 +385,55 @@ class IncidentService:
                     ON incident_links (incident_id);
                 CREATE INDEX IF NOT EXISTS idx_links_target
                     ON incident_links (link_type, target_id);
+
+                CREATE TABLE IF NOT EXISTS incident_lookup_tables (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    key_type TEXT NOT NULL DEFAULT 'mixed',
+                    entries_json TEXT NOT NULL DEFAULT '[]',
+                    is_seed INTEGER NOT NULL DEFAULT 0,
+                    updated_by TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS incident_automation_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    event_type TEXT NOT NULL DEFAULT 'alert_ingest',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    conditions_json TEXT NOT NULL DEFAULT '[]',
+                    actions_json TEXT NOT NULL DEFAULT '[]',
+                    hit_count INTEGER NOT NULL DEFAULT 0,
+                    last_hit_at TEXT,
+                    is_seed INTEGER NOT NULL DEFAULT 0,
+                    created_by TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rules_event_enabled
+                    ON incident_automation_rules (event_type, enabled, priority ASC);
+
+                CREATE TABLE IF NOT EXISTS incident_tasks (
+                    id TEXT PRIMARY KEY,
+                    incident_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    priority TEXT NOT NULL DEFAULT 'P1',
+                    assignee TEXT NOT NULL DEFAULT 'admin',
+                    playbook_id TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    due_at TEXT,
+                    completed_at TEXT,
+                    created_by TEXT NOT NULL DEFAULT 'admin',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_incident_tasks_inc
+                    ON incident_tasks (incident_id, status);
                 """
             )
 
@@ -729,6 +858,158 @@ class IncidentService:
                     ),
                 )
 
+            # 4. Seed Lookup Tables (3 baseline tables)
+            seed_tables = [
+                (
+                    "seed-tbl-known-scanners",
+                    "授权扫描器白名单",
+                    "企业授权周期性漏扫与红蓝演练出口地址清单，命中告警自动降噪抑制。",
+                    "ip",
+                    [
+                        {"value": "192.0.2.50", "note": "企业授权周期性漏洞扫描器出口节点", "tag": "scanner"},
+                        {"value": "198.51.100.200", "note": "授权红蓝对抗演练白名单地址", "tag": "redteam-allowlist"},
+                    ],
+                ),
+                (
+                    "seed-tbl-vip-assets",
+                    "核心 VIP 资产清单",
+                    "核心生产支付、统一门户及高敏数据资产列表，命中后自动升级告警/事件严重度。",
+                    "mixed",
+                    [
+                        {"value": "prod-app-07.corp.local", "note": "P0 核心支付应用节点", "tag": "P0-Core"},
+                        {"value": "10.20.14.88", "note": "prod-app-07 生产内网 IP", "tag": "P0-Core"},
+                        {"value": "portal.corp.example", "note": "对外门户与结算主站", "tag": "DMZ-VIP"},
+                    ],
+                ),
+                (
+                    "seed-tbl-trusted-egress",
+                    "可信外联域名清单",
+                    "经审批的企业软件升级与统一身份认证外联域名白名单。",
+                    "domain",
+                    [
+                        {"value": "update.corp.example", "note": "企业内网软件分发域名", "tag": "trusted"},
+                        {"value": "auth-sso.corp.example", "note": "统一身份认证网关", "tag": "trusted"},
+                    ],
+                ),
+            ]
+            for tid, tname, tdesc, ktype, entries in seed_tables:
+                if conn.execute("SELECT id FROM incident_lookup_tables WHERE id = ?", (tid,)).fetchone():
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO incident_lookup_tables (
+                        id, name, description, key_type, entries_json, is_seed, updated_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 1, 'system', ?, ?)
+                    """,
+                    (tid, tname, tdesc, ktype, json.dumps(entries, ensure_ascii=False), now, now),
+                )
+
+            # 5. Seed Automation Rules (3 baseline rules; auto-triage seeded disabled)
+            seed_rules = [
+                (
+                    "seed-rule-suppress-scanner",
+                    "已知授权扫描器告警自动抑制",
+                    "当原始告警源 IP 命中《授权扫描器白名单》查找表时，自动置为 suppressed 降噪。",
+                    "alert_ingest",
+                    1,
+                    10,
+                    [{"field": "src_ip", "op": "in_lookup_table", "value": "seed-tbl-known-scanners"}],
+                    [{"type": "suppress_alert"}],
+                ),
+                (
+                    "seed-rule-vip-escalate",
+                    "VIP 资产告警自动升级高危",
+                    "当告警关联资产命中《核心 VIP 资产清单》时，自动将严重度提级至 critical。",
+                    "alert_ingest",
+                    1,
+                    20,
+                    [{"field": "asset", "op": "in_lookup_table", "value": "seed-tbl-vip-assets"}],
+                    [{"type": "escalate_severity", "value": "critical"}],
+                ),
+                (
+                    "seed-rule-auto-triage-c2",
+                    "C2 新建事件自动补充标签与 AI 初判",
+                    "新建 C2 类型安全事件时，自动打标 Auto-Triaged 并触发 AI 分诊（默认关闭，按需开启）。",
+                    "incident_created",
+                    0,
+                    30,
+                    [{"field": "category", "op": "eq", "value": "c2"}],
+                    [{"type": "add_tags", "value": ["Auto-Triaged"]}, {"type": "trigger_triage"}],
+                ),
+            ]
+            for rid, rname, rdesc, revt, renabled, rprio, rconds, racts in seed_rules:
+                if conn.execute("SELECT id FROM incident_automation_rules WHERE id = ?", (rid,)).fetchone():
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO incident_automation_rules (
+                        id, name, description, event_type, enabled, priority,
+                        conditions_json, actions_json, hit_count, is_seed, created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'system', ?, ?)
+                    """,
+                    (
+                        rid,
+                        rname,
+                        rdesc,
+                        revt,
+                        renabled,
+                        rprio,
+                        json.dumps(rconds, ensure_ascii=False),
+                        json.dumps(racts, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+
+            # 6. Seed Incident Checklist Tasks (3 baseline checklist items)
+            seed_tasks = [
+                (
+                    "seed-itask-001",
+                    "seed-inc-powershell-c2",
+                    "验证 EDR 进程树并留存 w3wp.exe / powershell.exe 内存转储",
+                    "done",
+                    "P0",
+                    "admin",
+                    None,
+                    "已确认 w3wp.exe 拉起编码 PowerShell，阶段2载荷 sha256 已入库。",
+                    now,
+                ),
+                (
+                    "seed-itask-002",
+                    "seed-inc-powershell-c2",
+                    "审批并执行外网 WAF / 边界防火墙封禁 C2 IP 185.220.101.42",
+                    "pending",
+                    "P0",
+                    "admin",
+                    "seed-pb-waf-block-ip",
+                    "待确认审批单后阻断出向回连。",
+                    None,
+                ),
+                (
+                    "seed-itask-003",
+                    "seed-inc-waf-sqli",
+                    "通过 /waf 检索 /api/v2/settlement/export 原始请求体核查误报",
+                    "pending",
+                    "P2",
+                    "admin",
+                    None,
+                    "结合业务研发确认导出参数是否含保留 SQL 关键字。",
+                    None,
+                ),
+            ]
+            for tk_id, tk_inc, tk_title, tk_status, tk_prio, tk_assignee, tk_pb, tk_notes, tk_done_at in seed_tasks:
+                if conn.execute("SELECT id FROM incident_tasks WHERE id = ?", (tk_id,)).fetchone():
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO incident_tasks (
+                        id, incident_id, title, status, priority, assignee,
+                        playbook_id, notes, completed_at, created_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'system', ?, ?)
+                    """,
+                    (tk_id, tk_inc, tk_title, tk_status, tk_prio, tk_assignee, tk_pb, tk_notes, tk_done_at, now, now),
+                )
+
     # ==================== Row Serializers ====================
 
     def _row_to_alert(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -826,6 +1107,60 @@ class IncidentService:
             "title": str(row["title"] or ""),
             "meta": _safe_json_loads(row["meta_json"], {}),
             "created_at": str(row["created_at"]),
+        }
+
+    def _row_to_lookup_table(self, row: sqlite3.Row) -> Dict[str, Any]:
+        entries = _safe_json_loads(row["entries_json"], [])
+        if not isinstance(entries, list):
+            entries = []
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "description": str(row["description"] or ""),
+            "key_type": str(row["key_type"] or "mixed"),
+            "entries": entries,
+            "entry_count": len(entries),
+            "is_seed": bool(row["is_seed"]),
+            "updated_by": str(row["updated_by"] or "admin"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def _row_to_automation_rule(self, row: sqlite3.Row) -> Dict[str, Any]:
+        conds = _safe_json_loads(row["conditions_json"], [])
+        acts = _safe_json_loads(row["actions_json"], [])
+        return {
+            "id": str(row["id"]),
+            "name": str(row["name"]),
+            "description": str(row["description"] or ""),
+            "event_type": str(row["event_type"]),
+            "enabled": bool(row["enabled"]),
+            "priority": int(row["priority"] or 100),
+            "conditions": conds if isinstance(conds, list) else [],
+            "actions": acts if isinstance(acts, list) else [],
+            "hit_count": int(row["hit_count"] or 0),
+            "last_hit_at": row["last_hit_at"],
+            "is_seed": bool(row["is_seed"]),
+            "created_by": str(row["created_by"] or "admin"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def _row_to_incident_task(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "incident_id": str(row["incident_id"]),
+            "title": str(row["title"]),
+            "status": str(row["status"] or "pending"),
+            "priority": str(row["priority"] or "P1"),
+            "assignee": str(row["assignee"] or "admin"),
+            "playbook_id": row["playbook_id"],
+            "notes": str(row["notes"] or ""),
+            "due_at": row["due_at"],
+            "completed_at": row["completed_at"],
+            "created_by": str(row["created_by"] or "admin"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
         }
 
     # ==================== Internal Helpers ====================
@@ -1138,7 +1473,38 @@ class IncidentService:
         )
         now = _now_iso()
 
+        # Apply automation rules on alert ingest
+        rule_eval_record = {
+            "source": source,
+            "severity": severity,
+            "asset": asset,
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "rule_id": rule_id,
+            "title": title,
+            "description": description,
+            "mitre_technique": mitre_technique,
+            "hit_count": 1,
+        }
+
         with self._conn() as conn:
+            suppress_by_rule = False
+            rule_hits: List[str] = []
+            matched_rules = self._run_rules_for_event_conn(conn, "alert_ingest", rule_eval_record)
+            sev_rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+            for mr in matched_rules:
+                rule_hits.append(mr["id"])
+                for act in mr["actions"]:
+                    atype = str(act.get("type") or "")
+                    if atype == "suppress_alert":
+                        suppress_by_rule = True
+                    elif atype == "escalate_severity":
+                        target_sev = str(act.get("value") or "high").strip().lower()
+                        if target_sev in VALID_SEVERITIES and sev_rank.get(target_sev, 0) > sev_rank.get(severity, 0):
+                            severity = target_sev
+                    elif atype == "auto_promote":
+                        auto_promote = True
+
             # Check active alert with same fingerprint for folding
             existing = conn.execute(
                 """
@@ -1148,7 +1514,7 @@ class IncidentService:
                 """,
                 (fingerprint,),
             ).fetchone()
-            if existing:
+            if existing and not suppress_by_rule:
                 old_iocs = _safe_json_loads(existing["extracted_iocs_json"], [])
                 seen_k = {(x.get("artifact_type"), x.get("normalized_value")) for x in old_iocs if isinstance(x, dict)}
                 merged_iocs = list(old_iocs)
@@ -1158,7 +1524,6 @@ class IncidentService:
                         seen_k.add(k)
                         merged_iocs.append(x)
                 new_hits = int(existing["hit_count"] or 1) + 1
-                sev_rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
                 old_sev = str(existing["severity"] or "medium")
                 merged_sev = severity if sev_rank.get(severity, 0) > sev_rank.get(old_sev, 0) else old_sev
                 conn.execute(
@@ -1183,6 +1548,9 @@ class IncidentService:
                     promoted_inc, alert_dict = self.promote_alert(alert_dict["id"], operator=operator)
                 return 200, alert_dict, True, promoted_inc
 
+            init_status = "suppressed" if suppress_by_rule else "new"
+            if rule_hits:
+                raw_payload = {**raw_payload, "_matched_rule_ids": rule_hits}
             alert_id = custom_id or f"alt-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6]}"
             conn.execute(
                 """
@@ -1204,7 +1572,7 @@ class IncidentService:
                     title[:300],
                     description[:4000],
                     severity,
-                    "new",
+                    init_status,
                     asset[:200],
                     src_ip[:120],
                     dst_ip[:120],
@@ -1224,7 +1592,7 @@ class IncidentService:
             alert_dict = self._row_to_alert(created_row)
 
         promoted_inc = None
-        if auto_promote:
+        if auto_promote and alert_dict["status"] != "suppressed":
             promoted_inc, alert_dict = self.promote_alert(
                 alert_dict["id"],
                 dedup_key=str(payload.get("dedup_key") or "").strip() or None,
@@ -1419,6 +1787,7 @@ class IncidentService:
                 summary=f"由告警 [{alert_id}] 升级创建安全事件，自动提取 {added_iocs} 项 IOC",
                 detail={"alert_id": alert_id, "added_iocs": added_iocs},
             )
+            self._apply_incident_created_rules_conn(conn, inc_id)
             final_inc_row = conn.execute("SELECT * FROM incidents WHERE id = ?", (inc_id,)).fetchone()
             final_alt_row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
             return self._row_to_incident(final_inc_row), self._row_to_alert(final_alt_row)
@@ -1599,6 +1968,7 @@ class IncidentService:
                 summary=f"创建安全事件（来源：{source_type}），自动提取 {added_iocs} 项 IOC",
                 detail={"source_type": source_type, "source_id": source_id, "added_iocs": added_iocs},
             )
+            self._apply_incident_created_rules_conn(conn, inc_id)
             row = conn.execute("SELECT * FROM incidents WHERE id = ?", (inc_id,)).fetchone()
         return self._row_to_incident(row)
 
@@ -1640,6 +2010,10 @@ class IncidentService:
                 "SELECT * FROM incident_links WHERE incident_id = ? ORDER BY created_at DESC",
                 (incident_id,),
             ).fetchall()
+            task_rows = conn.execute(
+                "SELECT * FROM incident_tasks WHERE incident_id = ? ORDER BY CASE status WHEN 'done' THEN 2 WHEN 'in_progress' THEN 0 ELSE 1 END, created_at ASC",
+                (incident_id,),
+            ).fetchall()
             approvals = self._get_pending_approvals_for_incident(conn, incident_id)
 
         inc = self._row_to_incident(inc_row)
@@ -1653,6 +2027,7 @@ class IncidentService:
             ],
             "timeline": [self._row_to_timeline(r) for r in tl_rows],
             "links": [self._row_to_link(r) for r in link_rows],
+            "tasks": [self._row_to_incident_task(r) for r in task_rows],
             "approvals": approvals,
         }
 
@@ -1796,6 +2171,109 @@ class IncidentService:
                 actor_id=operator,
                 summary=body,
                 detail={"extracted_iocs_added": added},
+            )
+        return {"timeline_entry": tl, "extracted_iocs_added": added}
+
+    def is_verdict_human_locked(self, incident_id: str) -> bool:
+        """Return True if an analyst has already manually set/overridden the top verdict."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT verdict, verdict_json FROM incidents WHERE id = ?",
+                (incident_id,),
+            ).fetchone()
+        if not row:
+            return False
+        verdict_val = str(row["verdict"] or "pending")
+        vd = _safe_json_loads(row["verdict_json"], {})
+        return verdict_val != "pending" and str(vd.get("source_type") or "") == "user"
+
+    def add_followup_note(
+        self,
+        incident_id: str,
+        *,
+        content: str,
+        note_type: str = "manual_note",
+        title: str = "",
+        operator: str = "admin",
+        actor_type: str = "user",
+        source_type: Optional[str] = None,
+        source_id: Optional[str] = None,
+        verdict_candidate: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Append a structured human or agent follow-up note without 600-char content truncation."""
+        body = (content or "").strip()
+        if not body:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "跟进说明内容不能为空")
+        if len(body) > 12000:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "跟进说明内容长度不能超过 12000 字符")
+
+        clean_note_type = (note_type or "manual_note").strip().lower()
+        if clean_note_type not in VALID_FOLLOWUP_NOTE_TYPES:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"不支持的跟进类型 [{clean_note_type}]，允许值：manual_note / triage_result / remediation_result / handoff",
+            )
+
+        clean_actor_type = (actor_type or "user").strip().lower()
+        if clean_actor_type not in VALID_NOTE_ACTOR_TYPES:
+            clean_actor_type = "user"
+
+        clean_source_type = (source_type or "").strip().lower() or None
+        if clean_source_type and clean_source_type not in VALID_NOTE_SOURCE_TYPES:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的来源类型 [{clean_source_type}]")
+        clean_source_id = (source_id or "").strip()[:160] or None
+        clean_title = (title or "").strip()[:200]
+        clean_operator = (operator or "admin").strip()[:120] or "admin"
+
+        event_type = FOLLOWUP_NOTE_EVENT_MAP[clean_note_type]
+        label = FOLLOWUP_NOTE_LABEL_MAP[clean_note_type]
+        first_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), body)
+        summary_text = f"[{label}] {clean_title}：{first_line}" if clean_title else f"[{label}] {first_line}"
+
+        with self._conn() as conn:
+            exists = conn.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+            if not exists:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到安全事件 [{incident_id}]")
+
+            extracted = extract_iocs({"title": clean_title, "content": body}, source="auto_extracted")
+            added = self._merge_artifacts_conn(conn, incident_id, extracted)
+
+            if clean_source_type in VALID_LINK_TYPES and clean_source_id:
+                self._add_link_conn(
+                    conn,
+                    incident_id,
+                    link_type=clean_source_type,
+                    target_id=clean_source_id,
+                    title=clean_title or f"来源 {clean_source_type}: {clean_source_id}",
+                    meta={"via_followup_note": True, "note_type": clean_note_type},
+                )
+
+            detail_payload: Dict[str, Any] = {
+                "is_followup": True,
+                "note_type": clean_note_type,
+                "title": clean_title,
+                "full_content": body,
+                "extracted_iocs_added": added,
+            }
+            if clean_source_type:
+                detail_payload["source_type"] = clean_source_type
+            if clean_source_id:
+                detail_payload["source_id"] = clean_source_id
+            if isinstance(verdict_candidate, dict) and verdict_candidate.get("verdict"):
+                detail_payload["verdict_candidate"] = verdict_candidate
+            if isinstance(metadata, dict) and metadata:
+                detail_payload["metadata"] = metadata
+
+            tl = self._append_timeline(
+                conn,
+                incident_id,
+                event_type=event_type,
+                actor_type=clean_actor_type,
+                actor_id=clean_operator,
+                summary=summary_text,
+                detail=detail_payload,
             )
         return {"timeline_entry": tl, "extracted_iocs_added": added}
 
@@ -2022,21 +2500,78 @@ class IncidentService:
                     detail={"run_id": run_id, "approval_id": apr_id, "decision": decision, "comment": comment},
                 )
 
-    def on_playbook_run_finished(self, run_id: str, status: str, playbook_name: str = "") -> None:
+    def on_playbook_run_finished(
+        self,
+        run_id: str,
+        status: str,
+        playbook_name: str = "",
+        *,
+        context: Optional[Dict[str, Any]] = None,
+        error_message: str = "",
+    ) -> None:
         inc_ids = self.find_incident_ids_by_link("playbook_run", run_id)
         if not inc_ids:
             return
-        with self._conn() as conn:
-            for inc_id in inc_ids:
-                self._append_timeline(
-                    conn,
+        ctx = context if isinstance(context, dict) else {}
+        vars_map = ctx.get("variables") if isinstance(ctx.get("variables"), dict) else {}
+        nodes_map = ctx.get("nodes") if isinstance(ctx.get("nodes"), dict) else {}
+
+        status_label = "执行成功" if status == "succeeded" else ("执行失败" if status == "failed" else status)
+        pb_label = playbook_name or run_id
+        lines = [f"剧本「{pb_label}」({run_id}) {status_label}。"]
+
+        target_bits: List[str] = []
+        for k, cn in (("src_ip", "来源IP"), ("host", "受影响主机"), ("ioc", "处置IOC")):
+            v = vars_map.get(k)
+            if v:
+                target_bits.append(f"{cn}: {v}")
+        ioc_list = vars_map.get("ioc_list")
+        if isinstance(ioc_list, list) and ioc_list:
+            target_bits.append(f"批量IOC({len(ioc_list)}项): {', '.join(str(x) for x in ioc_list[:8])}")
+        if target_bits:
+            lines.append("处置对象：" + " | ".join(target_bits))
+
+        if nodes_map:
+            lines.append("关键节点产出：")
+            shown = 0
+            for nid, nout in nodes_map.items():
+                if shown >= 8:
+                    break
+                if isinstance(nout, dict):
+                    brief = (
+                        nout.get("summary")
+                        or nout.get("message")
+                        or nout.get("action_summary")
+                        or nout.get("decision")
+                        or nout.get("status")
+                    )
+                    if not brief:
+                        brief = json.dumps(nout, ensure_ascii=False)[:180]
+                    lines.append(f"- `{nid}`: {str(brief)[:220]}")
+                    shown += 1
+                elif nout is not None:
+                    lines.append(f"- `{nid}`: {str(nout)[:220]}")
+                    shown += 1
+
+        if error_message:
+            lines.append(f"异常原因：{error_message[:500]}")
+
+        full_body = "\n".join(lines)
+        for inc_id in inc_ids:
+            try:
+                self.add_followup_note(
                     inc_id,
-                    event_type="playbook_triggered",
+                    content=full_body,
+                    note_type="remediation_result",
+                    title=f"剧本处置回执 · {pb_label} ({status_label})",
+                    operator=pb_label,
                     actor_type="playbook",
-                    actor_id=playbook_name or "playbook",
-                    summary=f"关联处置剧本 [{playbook_name or run_id}] 执行结束（状态：{status}）",
-                    detail={"run_id": run_id, "status": status},
+                    source_type="playbook_run",
+                    source_id=run_id,
+                    metadata={"run_id": run_id, "status": status, "node_count": len(nodes_map)},
                 )
+            except Exception:
+                continue
 
     # ==================== Context & KB Builders ====================
 
@@ -2130,13 +2665,1284 @@ class IncidentService:
                 f"- `{a['id']}` [{a['source'].upper()}/{a['severity']}] {a['title']}（命中 {a['hit_count']} 次）"
             )
 
-        lines.extend(["", "## 5. 根因与结案总结", inc["resolution_summary"] or "（暂未填写根因总结）"])
+        followup_entries = [
+            tl
+            for tl in timeline
+            if tl.get("event_type")
+            in {"followup_note", "triage_note", "remediation_note", "handoff_note", "comment", "agent_finding"}
+            or (isinstance(tl.get("detail"), dict) and tl["detail"].get("is_followup"))
+        ]
+        lines.extend(["", f"## 5. 跟进说明与人机处置记录（共 {len(followup_entries)} 条）"])
+        if followup_entries:
+            for tl in followup_entries:
+                det = tl.get("detail") if isinstance(tl.get("detail"), dict) else {}
+                ntype = str(det.get("note_type") or ("triage_result" if tl.get("event_type") == "agent_finding" else "manual_note"))
+                nlabel = FOLLOWUP_NOTE_LABEL_MAP.get(ntype, "跟进记录")
+                ntitle = str(det.get("title") or "").strip()
+                nbody = str(det.get("full_content") or tl.get("summary") or "").strip()
+                header = f"### `#{tl['seq']}` [{nlabel}] {ntitle or ''} ({tl['actor_type']}:{tl['actor_id']} · {tl['created_at']})"
+                lines.extend(["", header.strip(), nbody])
+        else:
+            lines.append("（暂无跟进说明）")
 
-        lines.extend(["", "## 6. 处置时间线"])
+        tasks = detail.get("tasks") or []
+        lines.extend(["", f"## 6. 处置清单（共 {len(tasks)} 项）"])
+        if tasks:
+            for tk in tasks:
+                mark = "x" if tk.get("status") == "done" else " "
+                pb = f"（剧本 `{tk['playbook_id']}`）" if tk.get("playbook_id") else ""
+                lines.append(f"- [{mark}] [{tk.get('priority', 'P1')}] {tk.get('title', '')}{pb}")
+        else:
+            lines.append("（暂无处置清单项）")
+
+        lines.extend(["", "## 7. 根因与结案总结", inc["resolution_summary"] or "（暂未填写根因总结）"])
+
+        lines.extend(["", "## 8. 完整审计时间线"])
         for tl in timeline:
             lines.append(f"- `#{tl['seq']}` [{tl['created_at']}] ({tl['actor_type']}:{tl['actor_id']}) {tl['summary']}")
 
         return filename, "\n".join(lines) + "\n"
+
+    # ==================== P1: Cross-Incident Artifact Lookup & Batch Operations ====================
+
+    def find_incidents_by_artifact(
+        self,
+        value: str,
+        *,
+        artifact_type: Optional[str] = None,
+        exclude_incident_id: Optional[str] = None,
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        raw_val = (value or "").strip()
+        if not raw_val:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "IOC 指标值 value 不能为空")
+        if len(raw_val) > 512:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "IOC 指标值长度不能超过 512 字符")
+
+        clean_type = (artifact_type or "").strip().lower()
+        norm_val, _ = normalize_artifact_value(clean_type, raw_val)
+        candidates = list(
+            dict.fromkeys(
+                [v for v in (norm_val, norm_val.lower(), norm_val.upper(), raw_val, raw_val.lower(), raw_val.upper()) if v]
+            )
+        )
+        limit_clamped = max(1, min(100, int(limit or 20)))
+
+        clauses = [f"a.normalized_value IN ({','.join('?' for _ in candidates)})"]
+        params: List[Any] = [*candidates]
+
+        if clean_type:
+            clauses.append("a.artifact_type = ?")
+            params.append(clean_type)
+        if exclude_incident_id and exclude_incident_id.strip():
+            clauses.append("a.incident_id != ?")
+            params.append(exclude_incident_id.strip())
+
+        where_sql = " AND ".join(clauses)
+        params.append(limit_clamped * 2)
+
+        with self._conn() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    i.id,
+                    i.title,
+                    i.category,
+                    i.severity,
+                    i.priority,
+                    i.status,
+                    i.verdict,
+                    i.verdict_confidence,
+                    i.updated_at,
+                    a.artifact_type,
+                    a.value AS matched_value,
+                    a.reputation,
+                    a.is_internal
+                FROM incident_artifacts a
+                JOIN incidents i ON i.id = a.incident_id
+                WHERE {where_sql}
+                ORDER BY i.updated_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        items: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        for r in rows:
+            inc_id = str(r["id"])
+            if inc_id in seen_ids:
+                continue
+            seen_ids.add(inc_id)
+            items.append(
+                {
+                    "id": inc_id,
+                    "title": str(r["title"]),
+                    "category": str(r["category"]),
+                    "severity": str(r["severity"]),
+                    "priority": str(r["priority"]),
+                    "status": str(r["status"]),
+                    "verdict": str(r["verdict"]),
+                    "verdict_confidence": r["verdict_confidence"],
+                    "updated_at": str(r["updated_at"]),
+                    "artifact_type": str(r["artifact_type"]),
+                    "matched_value": str(r["matched_value"]),
+                    "reputation": str(r["reputation"]),
+                    "is_internal": bool(r["is_internal"]),
+                }
+            )
+            if len(items) >= limit_clamped:
+                break
+
+        return {
+            "value": raw_val,
+            "normalized_value": norm_val,
+            "total": len(items),
+            "items": items,
+        }
+
+    def batch_alerts(
+        self,
+        alert_ids: List[str],
+        action: str,
+        *,
+        target_incident_id: Optional[str] = None,
+        title: Optional[str] = None,
+        category: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        clean_action = (action or "").strip().lower()
+        if clean_action not in {"suppress", "activate", "promote_new", "merge"}:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"不支持的告警批量操作 [{clean_action}]，允许值：suppress / activate / promote_new / merge",
+            )
+
+        clean_ids = list(dict.fromkeys(str(x).strip() for x in (alert_ids or []) if str(x).strip()))
+        if not clean_ids:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请至少选择一条告警")
+        if len(clean_ids) > 100:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "单次批量操作最多支持 100 条告警")
+
+        succeeded_ids: List[str] = []
+        skipped: List[Dict[str, str]] = []
+        result_incident: Optional[Dict[str, Any]] = None
+
+        if clean_action in ("suppress", "activate"):
+            next_status = "suppressed" if clean_action == "suppress" else "new"
+            for aid in clean_ids:
+                try:
+                    al = self.get_alert(aid)
+                    if al["status"] == "promoted" or al.get("incident_id"):
+                        skipped.append({"id": aid, "reason": "告警已升级关联至事件，不支持批量状态覆盖"})
+                        continue
+                    if al["status"] == next_status:
+                        skipped.append({"id": aid, "reason": "已处于目标状态"})
+                        continue
+                    self.update_alert(aid, status=next_status)
+                    succeeded_ids.append(aid)
+                except PlatformApiError as exc:
+                    skipped.append({"id": aid, "reason": exc.message})
+            return {
+                "action": clean_action,
+                "succeeded_ids": succeeded_ids,
+                "skipped": skipped,
+                "incident": None,
+                "updated_count": len(succeeded_ids),
+            }
+
+        if clean_action == "merge":
+            clean_target = (target_incident_id or "").strip()
+            if not clean_target:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "批量归并必须指定 target_incident_id")
+            # Validate target incident exists before mutating
+            self.get_incident_detail(clean_target)
+            for aid in clean_ids:
+                try:
+                    al = self.get_alert(aid)
+                    if al.get("incident_id"):
+                        skipped.append({"id": aid, "reason": f"告警已归属于事件 {al['incident_id']}"})
+                        continue
+                    inc, _ = self.promote_alert(
+                        aid,
+                        target_incident_id=clean_target,
+                        operator=operator,
+                    )
+                    result_incident = inc
+                    succeeded_ids.append(aid)
+                except PlatformApiError as exc:
+                    skipped.append({"id": aid, "reason": exc.message})
+            return {
+                "action": clean_action,
+                "succeeded_ids": succeeded_ids,
+                "skipped": skipped,
+                "incident": result_incident,
+                "updated_count": len(succeeded_ids),
+            }
+
+        # clean_action == "promote_new": promote highest-severity eligible alert first, merge remaining into it
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+        eligible: List[Dict[str, Any]] = []
+        for aid in clean_ids:
+            try:
+                al = self.get_alert(aid)
+                if al.get("incident_id"):
+                    skipped.append({"id": aid, "reason": f"告警已归属于事件 {al['incident_id']}"})
+                else:
+                    eligible.append(al)
+            except PlatformApiError as exc:
+                skipped.append({"id": aid, "reason": exc.message})
+
+        if not eligible:
+            return {
+                "action": clean_action,
+                "succeeded_ids": [],
+                "skipped": skipped,
+                "incident": None,
+                "updated_count": 0,
+            }
+
+        eligible.sort(key=lambda a: sev_rank.get(str(a.get("severity")), 0), reverse=True)
+        primary_alert = eligible[0]
+        try:
+            created_inc, _ = self.promote_alert(
+                primary_alert["id"],
+                title=(title or "").strip() or None,
+                category=(category or "").strip() or None,
+                operator=operator,
+            )
+            result_incident = created_inc
+            succeeded_ids.append(primary_alert["id"])
+        except PlatformApiError as exc:
+            skipped.append({"id": primary_alert["id"], "reason": exc.message})
+            return {
+                "action": clean_action,
+                "succeeded_ids": succeeded_ids,
+                "skipped": skipped,
+                "incident": None,
+                "updated_count": 0,
+            }
+
+        created_inc_id = str(created_inc["id"])
+        for extra_alert in eligible[1:]:
+            try:
+                inc, _ = self.promote_alert(
+                    extra_alert["id"],
+                    target_incident_id=created_inc_id,
+                    operator=operator,
+                )
+                result_incident = inc
+                succeeded_ids.append(extra_alert["id"])
+            except PlatformApiError as exc:
+                skipped.append({"id": extra_alert["id"], "reason": exc.message})
+
+        return {
+            "action": clean_action,
+            "succeeded_ids": succeeded_ids,
+            "skipped": skipped,
+            "incident": result_incident,
+            "updated_count": len(succeeded_ids),
+        }
+
+    def batch_incidents(
+        self,
+        incident_ids: List[str],
+        action: str,
+        *,
+        status: Optional[str] = None,
+        resolution_summary: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        clean_action = (action or "").strip().lower()
+        action_to_status = {
+            "close": "closed",
+            "false_positive": "false_positive",
+            "reopen": "triaging",
+        }
+        if clean_action == "set_status":
+            target_status = (status or "").strip().lower()
+            if target_status not in VALID_INCIDENT_STATUSES:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"不合法的目标事件状态 [{target_status}]")
+        elif clean_action in action_to_status:
+            target_status = action_to_status[clean_action]
+        else:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"不支持的事件批量操作 [{clean_action}]，允许值：close / false_positive / reopen / set_status",
+            )
+
+        clean_ids = list(dict.fromkeys(str(x).strip() for x in (incident_ids or []) if str(x).strip()))
+        if not clean_ids:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "请至少选择一条安全事件")
+        if len(clean_ids) > 100:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "单次批量操作最多支持 100 条事件")
+
+        succeeded_ids: List[str] = []
+        skipped: List[Dict[str, str]] = []
+        clean_resolution = (resolution_summary or "").strip()
+
+        for inc_id in clean_ids:
+            try:
+                with self._conn() as conn:
+                    row = conn.execute("SELECT status FROM incidents WHERE id = ?", (inc_id,)).fetchone()
+                if not row:
+                    skipped.append({"id": inc_id, "reason": f"未找到安全事件 [{inc_id}]"})
+                    continue
+                if str(row["status"]) == target_status:
+                    skipped.append({"id": inc_id, "reason": "已处于目标状态"})
+                    continue
+                patch: Dict[str, Any] = {"status": target_status}
+                if clean_resolution:
+                    patch["resolution_summary"] = clean_resolution
+                self.update_incident(inc_id, patch, operator=operator)
+                succeeded_ids.append(inc_id)
+            except PlatformApiError as exc:
+                skipped.append({"id": inc_id, "reason": exc.message})
+
+        return {
+            "action": clean_action,
+            "target_status": target_status,
+            "succeeded_ids": succeeded_ids,
+            "skipped": skipped,
+            "updated_count": len(succeeded_ids),
+        }
+
+    # ==================== Tracecat Stage 1: Lookup Tables & IOC Enrichment ====================
+
+    def _value_matches_entry(self, candidate: str, entry_val: str) -> bool:
+        c = (candidate or "").strip().lower()
+        e = (entry_val or "").strip().lower()
+        if not c or not e:
+            return False
+        if c == e:
+            return True
+        if "/" in e:
+            try:
+                net = ipaddress.ip_network(e, strict=False)
+                ip_obj = ipaddress.ip_address(c)
+                return ip_obj in net
+            except ValueError:
+                return False
+        return False
+
+    def list_lookup_tables(self) -> Dict[str, Any]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM incident_lookup_tables ORDER BY is_seed DESC, updated_at DESC"
+            ).fetchall()
+        items = [self._row_to_lookup_table(r) for r in rows]
+        return {"items": items, "total": len(items)}
+
+    def get_lookup_table(self, table_id: str) -> Dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM incident_lookup_tables WHERE id = ?", (table_id,)
+            ).fetchone()
+        if not row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到查找表 [{table_id}]")
+        return self._row_to_lookup_table(row)
+
+    def save_lookup_table(
+        self,
+        payload: Dict[str, Any],
+        *,
+        table_id: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        clean_id = (table_id or payload.get("id") or "").strip() or None
+        name = str(payload.get("name") or "").strip()
+        if not name and not clean_id:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "查找表名称 name 不能为空")
+        key_type = str(payload.get("key_type") or "mixed").strip().lower()
+        if key_type not in VALID_LOOKUP_KEY_TYPES:
+            key_type = "mixed"
+        description = str(payload.get("description") or "").strip()[:500]
+
+        raw_entries = payload.get("entries")
+        clean_entries: Optional[List[Dict[str, str]]] = None
+        if isinstance(raw_entries, list):
+            clean_entries = []
+            seen_vals: Set[str] = set()
+            for item in raw_entries[:500]:
+                if isinstance(item, str):
+                    val = item.strip()
+                    note = ""
+                    tag = ""
+                elif isinstance(item, dict):
+                    val = str(item.get("value") or "").strip()
+                    note = str(item.get("note") or "").strip()[:240]
+                    tag = str(item.get("tag") or "").strip()[:60]
+                else:
+                    continue
+                if not val:
+                    continue
+                low = val.lower()
+                if low in seen_vals:
+                    continue
+                seen_vals.add(low)
+                clean_entries.append({"value": val[:256], "note": note, "tag": tag})
+
+        now = _now_iso()
+        with self._conn() as conn:
+            if clean_id:
+                existing = conn.execute(
+                    "SELECT * FROM incident_lookup_tables WHERE id = ?", (clean_id,)
+                ).fetchone()
+            else:
+                existing = None
+
+            if existing:
+                next_name = name[:120] if name else str(existing["name"])
+                next_desc = description if "description" in payload else str(existing["description"])
+                next_kt = key_type if "key_type" in payload else str(existing["key_type"])
+                next_entries_json = (
+                    json.dumps(clean_entries, ensure_ascii=False)
+                    if clean_entries is not None
+                    else str(existing["entries_json"])
+                )
+                conn.execute(
+                    """
+                    UPDATE incident_lookup_tables
+                    SET name = ?, description = ?, key_type = ?, entries_json = ?, updated_by = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_name, next_desc, next_kt, next_entries_json, operator, now, clean_id),
+                )
+                row = conn.execute(
+                    "SELECT * FROM incident_lookup_tables WHERE id = ?", (clean_id,)
+                ).fetchone()
+                return self._row_to_lookup_table(row)
+
+            if not name:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "查找表名称 name 不能为空")
+            new_id = clean_id or f"tbl-{uuid.uuid4().hex[:8]}"
+            conn.execute(
+                """
+                INSERT INTO incident_lookup_tables (
+                    id, name, description, key_type, entries_json, is_seed, updated_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    name[:120],
+                    description,
+                    key_type,
+                    json.dumps(clean_entries or [], ensure_ascii=False),
+                    operator,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM incident_lookup_tables WHERE id = ?", (new_id,)
+            ).fetchone()
+        return self._row_to_lookup_table(row)
+
+    def delete_lookup_table(self, table_id: str) -> Dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM incident_lookup_tables WHERE id = ?", (table_id,)
+            ).fetchone()
+            if not row:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到查找表 [{table_id}]")
+            if bool(row["is_seed"]) or table_id in SEED_LOOKUP_TABLES:
+                raise_api_error(403, ErrorCode.FORBIDDEN, f"内置基线查找表 [{table_id}] 受保护，不可删除")
+            conn.execute("DELETE FROM incident_lookup_tables WHERE id = ?", (table_id,))
+        return {"deleted": True, "id": table_id}
+
+    def _match_lookup_tables_conn(
+        self,
+        conn: sqlite3.Connection,
+        values: List[str],
+        *,
+        table_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_vals = [str(v).strip() for v in values if str(v).strip()]
+        if not clean_vals:
+            return []
+        if table_id:
+            rows = conn.execute(
+                "SELECT * FROM incident_lookup_tables WHERE id = ?", (table_id,)
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM incident_lookup_tables").fetchall()
+
+        matches: List[Dict[str, Any]] = []
+        for row in rows:
+            entries = _safe_json_loads(row["entries_json"], [])
+            if not isinstance(entries, list):
+                continue
+            for val in clean_vals:
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    eval_str = str(entry.get("value") or "")
+                    if self._value_matches_entry(val, eval_str):
+                        matches.append(
+                            {
+                                "table_id": str(row["id"]),
+                                "table_name": str(row["name"]),
+                                "matched_value": val,
+                                "entry_value": eval_str,
+                                "note": str(entry.get("note") or ""),
+                                "tag": str(entry.get("tag") or ""),
+                            }
+                        )
+        return matches
+
+    def match_lookup_tables(
+        self,
+        values: List[str],
+        *,
+        table_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clean_vals = [str(v).strip() for v in values if str(v).strip()]
+        if not clean_vals:
+            return []
+        with self._conn() as conn:
+            return self._match_lookup_tables_conn(conn, clean_vals, table_id=table_id)
+
+    def apply_artifact_enrichments(
+        self,
+        incident_id: str,
+        enriched_records: List[Dict[str, Any]],
+        *,
+        operator: str = "admin",
+        actor_type: str = "user",
+        gateway_used: bool = True,
+    ) -> Dict[str, Any]:
+        now = _now_iso()
+        updated_items: List[Dict[str, Any]] = []
+        with self._conn() as conn:
+            inc = conn.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+            if not inc:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到安全事件 [{incident_id}]")
+
+            for rec in enriched_records:
+                art_id = str(rec.get("artifact_id") or "").strip()
+                raw_val = str(rec.get("value") or rec.get("ioc") or "").strip()
+                if not raw_val and not art_id:
+                    continue
+
+                if art_id:
+                    art_row = conn.execute(
+                        "SELECT * FROM incident_artifacts WHERE id = ? AND incident_id = ?",
+                        (art_id, incident_id),
+                    ).fetchone()
+                else:
+                    art_row = conn.execute(
+                        "SELECT * FROM incident_artifacts WHERE incident_id = ? AND (normalized_value = ? OR value = ?) LIMIT 1",
+                        (incident_id, raw_val.lower(), raw_val),
+                    ).fetchone()
+
+                match_target = raw_val or (str(art_row["value"]) if art_row else "")
+                lookup_matches = self._match_lookup_tables_conn(conn, [match_target]) if match_target else []
+                enr_data = dict(rec.get("enrichment") or {})
+                enr_data["lookup_matches"] = lookup_matches
+                enr_data["gateway_mode"] = "mcp_gateway" if gateway_used else "local_simulator"
+                enr_data["enriched_at"] = str(enr_data.get("enriched_at") or now)
+
+                rep = str(rec.get("reputation") or enr_data.get("reputation") or "unknown").strip().lower()
+                if rep not in VALID_REPUTATIONS:
+                    rep = "unknown"
+
+                if art_row:
+                    old_enr = _safe_json_loads(art_row["enrichment_json"], {})
+                    merged = {**old_enr, **enr_data}
+                    final_rep = rep if rep != "unknown" else str(art_row["reputation"] or "unknown")
+                    conn.execute(
+                        """
+                        UPDATE incident_artifacts
+                        SET reputation = ?, enrichment_json = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (final_rep, json.dumps(merged, ensure_ascii=False), now, art_row["id"]),
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM incident_artifacts WHERE id = ?", (art_row["id"],)
+                    ).fetchone()
+                    updated_items.append(self._row_to_artifact(refreshed))
+                elif raw_val:
+                    atype = str(rec.get("artifact_type") or enr_data.get("ioc_type") or "domain").strip().lower()
+                    if atype not in VALID_ARTIFACT_TYPES:
+                        atype = "domain" if "." in raw_val else "hostname"
+                    self._merge_artifacts_conn(
+                        conn,
+                        incident_id,
+                        [
+                            {
+                                "artifact_type": atype,
+                                "value": raw_val,
+                                "reputation": rep,
+                                "source": "mcp_enrichment",
+                                "enrichment": enr_data,
+                            }
+                        ],
+                    )
+                    refreshed = conn.execute(
+                        "SELECT * FROM incident_artifacts WHERE incident_id = ? AND value = ? ORDER BY updated_at DESC LIMIT 1",
+                        (incident_id, raw_val),
+                    ).fetchone()
+                    if refreshed:
+                        updated_items.append(self._row_to_artifact(refreshed))
+
+            if updated_items:
+                preview_vals = ", ".join(f"{x['value']}({x['reputation']})" for x in updated_items[:4])
+                self._append_timeline(
+                    conn,
+                    incident_id,
+                    event_type="ioc_enriched",
+                    actor_type=actor_type,
+                    actor_id=operator,
+                    summary=f"通过 MCP Gateway 富化 {len(updated_items)} 项 IOC 证据：{preview_vals}",
+                    detail={
+                        "enriched_count": len(updated_items),
+                        "gateway_used": gateway_used,
+                        "iocs": [x["value"] for x in updated_items],
+                    },
+                )
+
+        return {
+            "incident_id": incident_id,
+            "enriched_count": len(updated_items),
+            "gateway_used": gateway_used,
+            "items": updated_items,
+        }
+
+    # ==================== Tracecat Stage 2: Safe Automation Rules ====================
+
+    def pop_pending_rule_triggers(self) -> List[Dict[str, Any]]:
+        with self._trigger_lock:
+            items = list(self._pending_rule_triggers)
+            self._pending_rule_triggers.clear()
+            return items
+
+    def _validate_rule_payload(
+        self,
+        event_type: str,
+        conditions: Any,
+        actions: Any,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        if event_type not in VALID_RULE_EVENTS:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"不支持的触发事件类型 [{event_type}]")
+        if not isinstance(conditions, list) or not conditions:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "自动化规则至少需要包含一条匹配条件")
+        if not isinstance(actions, list) or not actions:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "自动化规则至少需要包含一个执行动作")
+
+        allowed_fields = VALID_RULE_FIELDS_BY_EVENT[event_type]
+        clean_conds: List[Dict[str, Any]] = []
+        for idx, c in enumerate(conditions[:12]):
+            if not isinstance(c, dict):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"条件 #{idx + 1} 格式无效")
+            field = str(c.get("field") or "").strip()
+            op = str(c.get("op") or "").strip()
+            if field not in allowed_fields:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"字段 [{field}] 不在 {event_type} 允许白名单内")
+            if op not in VALID_RULE_OPS:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"操作符 [{op}] 不在允许白名单内")
+            val = c.get("value")
+            if val is None or val == "":
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"条件 #{idx + 1} 缺少比较值 value")
+            clean_conds.append({"field": field, "op": op, "value": val})
+
+        clean_acts: List[Dict[str, Any]] = []
+        for idx, a in enumerate(actions[:8]):
+            if not isinstance(a, dict):
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"动作 #{idx + 1} 格式无效")
+            atype = str(a.get("type") or "").strip()
+            if atype not in VALID_RULE_ACTIONS:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, f"动作类型 [{atype}] 不在允许白名单内")
+            act_item: Dict[str, Any] = {"type": atype}
+            if "value" in a and a["value"] is not None:
+                act_item["value"] = a["value"]
+            clean_acts.append(act_item)
+
+        return clean_conds, clean_acts
+
+    def _eval_single_condition(
+        self,
+        conn: sqlite3.Connection,
+        record: Dict[str, Any],
+        cond: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        field = str(cond.get("field") or "")
+        op = str(cond.get("op") or "")
+        target = cond.get("value")
+        actual = record.get(field)
+
+        # Normalize scalar vs list values
+        candidates = actual if isinstance(actual, list) else [actual]
+        candidates_str = [str(x).strip() for x in candidates if x is not None and str(x).strip() != ""]
+
+        matched = False
+        if op == "eq":
+            t_low = str(target).strip().lower()
+            matched = any(c.lower() == t_low for c in candidates_str)
+        elif op == "neq":
+            t_low = str(target).strip().lower()
+            matched = all(c.lower() != t_low for c in candidates_str) if candidates_str else True
+        elif op == "contains":
+            t_low = str(target).strip().lower()
+            matched = any(t_low in c.lower() for c in candidates_str)
+        elif op == "in":
+            t_list = target if isinstance(target, list) else [x.strip() for x in str(target).split(",") if x.strip()]
+            t_set = {str(x).strip().lower() for x in t_list}
+            matched = any(c.lower() in t_set for c in candidates_str)
+        elif op == "in_lookup_table":
+            tbl_id = str(target).strip()
+            tbl_row = conn.execute(
+                "SELECT entries_json FROM incident_lookup_tables WHERE id = ?", (tbl_id,)
+            ).fetchone()
+            if tbl_row:
+                entries = _safe_json_loads(tbl_row["entries_json"], [])
+                entry_vals = [str(e.get("value") or "") for e in entries if isinstance(e, dict)]
+                matched = any(
+                    self._value_matches_entry(c, ev)
+                    for c in candidates_str
+                    for ev in entry_vals
+                )
+
+        return {"field": field, "op": op, "target": target, "actual": actual, "matched": matched}
+
+    def _run_rules_for_event_conn(
+        self,
+        conn: sqlite3.Connection,
+        event_type: str,
+        record: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        rows = conn.execute(
+            """
+            SELECT * FROM incident_automation_rules
+            WHERE event_type = ? AND enabled = 1
+            ORDER BY priority ASC, created_at ASC
+            """,
+            (event_type,),
+        ).fetchall()
+        matched_rules: List[Dict[str, Any]] = []
+        now = _now_iso()
+        for r in rows:
+            rule = self._row_to_automation_rule(r)
+            conds = rule["conditions"]
+            if not conds:
+                continue
+            evals = [self._eval_single_condition(conn, record, c) for c in conds]
+            if all(ev["matched"] for ev in evals):
+                conn.execute(
+                    "UPDATE incident_automation_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                    (now, rule["id"]),
+                )
+                rule["hit_count"] += 1
+                rule["last_hit_at"] = now
+                matched_rules.append(rule)
+        return matched_rules
+
+    def _apply_incident_created_rules_conn(self, conn: sqlite3.Connection, incident_id: str) -> None:
+        inc_row = conn.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+        if not inc_row:
+            return
+        inc = self._row_to_incident(inc_row)
+        matched = self._run_rules_for_event_conn(conn, "incident_created", inc)
+        if not matched:
+            return
+
+        now = _now_iso()
+        sev_rank = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+        cur_sev = inc["severity"]
+        cur_prio = inc["priority"]
+        cur_tags = list(inc["tags"])
+        queued_actions: List[Dict[str, Any]] = []
+
+        for rule in matched:
+            for act in rule["actions"]:
+                atype = str(act.get("type") or "")
+                if atype == "escalate_severity":
+                    tsev = str(act.get("value") or "high").strip().lower()
+                    if tsev in VALID_SEVERITIES and sev_rank.get(tsev, 0) > sev_rank.get(cur_sev, 0):
+                        cur_sev = tsev
+                        cur_prio = SEVERITY_TO_PRIORITY.get(tsev, cur_prio)
+                elif atype == "add_tags":
+                    raw_tags = act.get("value")
+                    extra_tags = raw_tags if isinstance(raw_tags, list) else [str(raw_tags or "")]
+                    for tg in extra_tags:
+                        t_clean = str(tg).strip()
+                        if t_clean and t_clean not in cur_tags:
+                            cur_tags.append(t_clean)
+                elif atype in ("trigger_triage", "trigger_playbook"):
+                    queued_actions.append({"rule_id": rule["id"], "rule_name": rule["name"], **act})
+
+        conn.execute(
+            "UPDATE incidents SET severity = ?, priority = ?, tags_json = ?, updated_at = ? WHERE id = ?",
+            (cur_sev, cur_prio, json.dumps(cur_tags, ensure_ascii=False), now, incident_id),
+        )
+        rule_names = ", ".join(r["name"] for r in matched)
+        self._append_timeline(
+            conn,
+            incident_id,
+            event_type="automation_rule_matched",
+            actor_type="system",
+            actor_id="rule-engine",
+            summary=f"命中自动化编排规则（{len(matched)} 条）：{rule_names}",
+            detail={"rule_ids": [r["id"] for r in matched], "queued_actions": queued_actions},
+        )
+        if queued_actions:
+            with self._trigger_lock:
+                for qa in queued_actions:
+                    self._pending_rule_triggers.append({"incident_id": incident_id, **qa})
+
+    def list_automation_rules(self) -> Dict[str, Any]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM incident_automation_rules ORDER BY priority ASC, is_seed DESC, created_at DESC"
+            ).fetchall()
+        items = [self._row_to_automation_rule(r) for r in rows]
+        return {"items": items, "total": len(items)}
+
+    def get_automation_rule(self, rule_id: str) -> Dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM incident_automation_rules WHERE id = ?", (rule_id,)
+            ).fetchone()
+        if not row:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自动化规则 [{rule_id}]")
+        return self._row_to_automation_rule(row)
+
+    def save_automation_rule(
+        self,
+        payload: Dict[str, Any],
+        *,
+        rule_id: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        clean_id = (rule_id or payload.get("id") or "").strip() or None
+        now = _now_iso()
+        with self._conn() as conn:
+            existing = (
+                conn.execute("SELECT * FROM incident_automation_rules WHERE id = ?", (clean_id,)).fetchone()
+                if clean_id
+                else None
+            )
+            if existing:
+                old = self._row_to_automation_rule(existing)
+                event_type = str(payload.get("event_type") or old["event_type"]).strip()
+                conditions = payload.get("conditions") if "conditions" in payload else old["conditions"]
+                actions = payload.get("actions") if "actions" in payload else old["actions"]
+                clean_conds, clean_acts = self._validate_rule_payload(event_type, conditions, actions)
+                next_name = str(payload.get("name") or old["name"]).strip()[:120]
+                next_desc = str(payload.get("description") if "description" in payload else old["description"]).strip()[:500]
+                next_enabled = 1 if bool(payload["enabled"]) else 0 if "enabled" in payload else (1 if old["enabled"] else 0)
+                next_prio = int(payload.get("priority") or old["priority"])
+                conn.execute(
+                    """
+                    UPDATE incident_automation_rules
+                    SET name = ?, description = ?, event_type = ?, enabled = ?, priority = ?,
+                        conditions_json = ?, actions_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_name,
+                        next_desc,
+                        event_type,
+                        next_enabled,
+                        max(1, min(999, next_prio)),
+                        json.dumps(clean_conds, ensure_ascii=False),
+                        json.dumps(clean_acts, ensure_ascii=False),
+                        now,
+                        clean_id,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM incident_automation_rules WHERE id = ?", (clean_id,)).fetchone()
+                return self._row_to_automation_rule(row)
+
+            name = str(payload.get("name") or "").strip()
+            if not name:
+                raise_api_error(400, ErrorCode.BAD_REQUEST, "自动化规则名称 name 不能为空")
+            event_type = str(payload.get("event_type") or "alert_ingest").strip()
+            clean_conds, clean_acts = self._validate_rule_payload(
+                event_type, payload.get("conditions"), payload.get("actions")
+            )
+            new_id = clean_id or f"rule-{uuid.uuid4().hex[:8]}"
+            enabled = 1 if bool(payload.get("enabled", True)) else 0
+            prio = max(1, min(999, int(payload.get("priority") or 100)))
+            desc = str(payload.get("description") or "").strip()[:500]
+            conn.execute(
+                """
+                INSERT INTO incident_automation_rules (
+                    id, name, description, event_type, enabled, priority,
+                    conditions_json, actions_json, hit_count, is_seed, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    name[:120],
+                    desc,
+                    event_type,
+                    enabled,
+                    prio,
+                    json.dumps(clean_conds, ensure_ascii=False),
+                    json.dumps(clean_acts, ensure_ascii=False),
+                    operator,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM incident_automation_rules WHERE id = ?", (new_id,)).fetchone()
+        return self._row_to_automation_rule(row)
+
+    def delete_automation_rule(self, rule_id: str) -> Dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM incident_automation_rules WHERE id = ?", (rule_id,)).fetchone()
+            if not row:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自动化规则 [{rule_id}]")
+            if bool(row["is_seed"]) or rule_id in SEED_AUTOMATION_RULES:
+                raise_api_error(403, ErrorCode.FORBIDDEN, f"内置基线规则 [{rule_id}] 受保护，不可删除")
+            conn.execute("DELETE FROM incident_automation_rules WHERE id = ?", (rule_id,))
+        return {"deleted": True, "id": rule_id}
+
+    def test_automation_rule(self, rule_id: str, sample_payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(sample_payload, dict):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "演练样本 sample_payload 必须是 JSON 对象")
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM incident_automation_rules WHERE id = ?", (rule_id,)).fetchone()
+            if not row:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到自动化规则 [{rule_id}]")
+            rule = self._row_to_automation_rule(row)
+            cond_results = [
+                self._eval_single_condition(conn, sample_payload, c) for c in rule["conditions"]
+            ]
+        matched = bool(cond_results) and all(cr["matched"] for cr in cond_results)
+        return {
+            "rule_id": rule["id"],
+            "rule_name": rule["name"],
+            "event_type": rule["event_type"],
+            "matched": matched,
+            "condition_results": cond_results,
+            "planned_actions": rule["actions"] if matched else [],
+        }
+
+    # ==================== Tracecat Stage 3: Case Checklist Tasks & /commands ====================
+
+    def list_incident_tasks(self, incident_id: str) -> Dict[str, Any]:
+        with self._conn() as conn:
+            inc = conn.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+            if not inc:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到安全事件 [{incident_id}]")
+            rows = conn.execute(
+                "SELECT * FROM incident_tasks WHERE incident_id = ? ORDER BY CASE status WHEN 'done' THEN 2 WHEN 'in_progress' THEN 0 ELSE 1 END, created_at ASC",
+                (incident_id,),
+            ).fetchall()
+        items = [self._row_to_incident_task(r) for r in rows]
+        return {"items": items, "total": len(items)}
+
+    def create_incident_task(
+        self,
+        incident_id: str,
+        payload: Dict[str, Any],
+        *,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        title = str(payload.get("title") or "").strip()
+        if not title:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "任务清单项标题 title 不能为空")
+        status = str(payload.get("status") or "pending").strip().lower()
+        if status not in VALID_TASK_STATUSES:
+            status = "pending"
+        priority = str(payload.get("priority") or "P1").strip().upper()
+        if priority not in VALID_PRIORITIES:
+            priority = "P1"
+        assignee = str(payload.get("assignee") or operator or "admin").strip()[:120]
+        playbook_id = str(payload.get("playbook_id") or "").strip()[:120] or None
+        notes = str(payload.get("notes") or "").strip()[:1000]
+        now = _now_iso()
+        completed_at = now if status == "done" else None
+        task_id = str(payload.get("id") or "").strip() or f"itask-{uuid.uuid4().hex[:8]}"
+
+        with self._conn() as conn:
+            inc = conn.execute("SELECT id FROM incidents WHERE id = ?", (incident_id,)).fetchone()
+            if not inc:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到安全事件 [{incident_id}]")
+            conn.execute(
+                """
+                INSERT INTO incident_tasks (
+                    id, incident_id, title, status, priority, assignee,
+                    playbook_id, notes, due_at, completed_at, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    incident_id,
+                    title[:240],
+                    status,
+                    priority,
+                    assignee,
+                    playbook_id,
+                    notes,
+                    payload.get("due_at"),
+                    completed_at,
+                    operator,
+                    now,
+                    now,
+                ),
+            )
+            self._append_timeline(
+                conn,
+                incident_id,
+                event_type="task_created",
+                actor_type="user",
+                actor_id=operator,
+                summary=f"新增处置清单项 [{priority}]：{title[:180]}",
+                detail={"task_id": task_id, "priority": priority, "playbook_id": playbook_id},
+            )
+            row = conn.execute("SELECT * FROM incident_tasks WHERE id = ?", (task_id,)).fetchone()
+        return self._row_to_incident_task(row)
+
+    def update_incident_task(
+        self,
+        incident_id: str,
+        task_id: str,
+        patch: Dict[str, Any],
+        *,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        now = _now_iso()
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM incident_tasks WHERE id = ? AND incident_id = ?", (task_id, incident_id)
+            ).fetchone()
+            if not row:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到事件处置清单项 [{task_id}]")
+            old = self._row_to_incident_task(row)
+            updates: Dict[str, Any] = {}
+            if "title" in patch and patch["title"] is not None:
+                t = str(patch["title"]).strip()
+                if not t:
+                    raise_api_error(400, ErrorCode.BAD_REQUEST, "任务标题不能为空")
+                updates["title"] = t[:240]
+            if "status" in patch and patch["status"] is not None:
+                st = str(patch["status"]).strip().lower()
+                if st not in VALID_TASK_STATUSES:
+                    raise_api_error(400, ErrorCode.BAD_REQUEST, f"不合法的任务状态 [{st}]")
+                updates["status"] = st
+                if st == "done" and old["status"] != "done":
+                    updates["completed_at"] = now
+                elif st != "done":
+                    updates["completed_at"] = None
+            if "priority" in patch and patch["priority"] is not None:
+                pr = str(patch["priority"]).strip().upper()
+                if pr in VALID_PRIORITIES:
+                    updates["priority"] = pr
+            if "assignee" in patch and patch["assignee"] is not None:
+                updates["assignee"] = str(patch["assignee"]).strip()[:120]
+            if "notes" in patch and patch["notes"] is not None:
+                updates["notes"] = str(patch["notes"]).strip()[:1000]
+            if "playbook_id" in patch:
+                updates["playbook_id"] = str(patch["playbook_id"] or "").strip()[:120] or None
+
+            if updates:
+                updates["updated_at"] = now
+                set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+                conn.execute(
+                    f"UPDATE incident_tasks SET {set_clause} WHERE id = ?",
+                    (*updates.values(), task_id),
+                )
+                if updates.get("status") == "done" and old["status"] != "done":
+                    self._append_timeline(
+                        conn,
+                        incident_id,
+                        event_type="task_completed",
+                        actor_type="user",
+                        actor_id=operator,
+                        summary=f"完成处置清单项：{updates.get('title') or old['title']}",
+                        detail={"task_id": task_id},
+                    )
+            refreshed = conn.execute("SELECT * FROM incident_tasks WHERE id = ?", (task_id,)).fetchone()
+        return self._row_to_incident_task(refreshed)
+
+    def delete_incident_task(
+        self,
+        incident_id: str,
+        task_id: str,
+        *,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM incident_tasks WHERE id = ? AND incident_id = ?", (task_id, incident_id)
+            ).fetchone()
+            if not row:
+                raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到事件处置清单项 [{task_id}]")
+            conn.execute("DELETE FROM incident_tasks WHERE id = ?", (task_id,))
+        return {"deleted": True, "id": task_id, "incident_id": incident_id}
+
+    def parse_followup_command(self, raw_text: str) -> Tuple[str, str]:
+        text = (raw_text or "").strip()
+        if not text.startswith("/"):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "斜杠指令必须以 / 开头，支持：/enrich /whois /asset /waf /lookup /triage")
+        parts = text[1:].strip().split(None, 1)
+        cmd = (parts[0] if parts else "").strip().lower()
+        arg = (parts[1] if len(parts) > 1 else "").strip()
+        if cmd not in VALID_FOLLOWUP_COMMANDS:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"不支持的快捷指令 [/{cmd}]，允许指令：/enrich /whois /asset /waf /lookup /triage",
+            )
+        if cmd != "triage" and not arg:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"指令 /{cmd} 需要指定目标参数，例如 /{cmd} 185.220.101.42")
+        return cmd, arg
+
+    # ==================== Tracecat Stage 3: SOC Metrics & SLA ====================
+
+    def _parse_ts(self, ts: Optional[str]) -> Optional[datetime]:
+        if not ts:
+            return None
+        s = str(ts).strip().replace("T", " ").replace("Z", "")
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(s[:26], fmt)
+            except Exception:
+                continue
+        return None
+
+    def get_incident_metrics(self) -> Dict[str, Any]:
+        with self._conn() as conn:
+            inc_rows = conn.execute("SELECT * FROM incidents").fetchall()
+            alt_rows = conn.execute("SELECT * FROM alerts").fetchall()
+            rule_rows = conn.execute(
+                "SELECT id, name, event_type, enabled, hit_count, last_hit_at FROM incident_automation_rules ORDER BY hit_count DESC, priority ASC"
+            ).fetchall()
+            task_rows = conn.execute("SELECT status FROM incident_tasks").fetchall()
+            try:
+                apr_rows = conn.execute("SELECT status FROM playbook_approvals").fetchall()
+            except Exception:
+                apr_rows = []
+
+            # Build earliest alert first_seen per incident for MTTD
+            alert_min_rows = conn.execute(
+                "SELECT incident_id, MIN(first_seen_at) AS min_first FROM alerts WHERE incident_id IS NOT NULL GROUP BY incident_id"
+            ).fetchall()
+            min_alert_map = {str(r["incident_id"]): str(r["min_first"]) for r in alert_min_rows if r["min_first"]}
+
+        total_inc = len(inc_rows)
+        open_inc = 0
+        resolved_inc = 0
+        fp_count = 0
+        verdict_breakdown: Dict[str, int] = {}
+        severity_breakdown: Dict[str, int] = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        mttd_samples: List[float] = []
+        mttr_samples: List[float] = []
+
+        for r in inc_rows:
+            st = str(r["status"] or "open")
+            sev = str(r["severity"] or "medium")
+            vrd = str(r["verdict"] or "pending")
+            verdict_breakdown[vrd] = verdict_breakdown.get(vrd, 0) + 1
+            severity_breakdown[sev] = severity_breakdown.get(sev, 0) + 1
+            if st not in ("closed", "false_positive"):
+                open_inc += 1
+            else:
+                resolved_inc += 1
+            if st == "resolved":
+                resolved_inc += 1
+            if st == "false_positive" or vrd == "false_positive":
+                fp_count += 1
+
+            c_dt = self._parse_ts(r["created_at"])
+            end_dt = self._parse_ts(r["resolved_at"] or r["closed_at"])
+            if c_dt and end_dt and end_dt >= c_dt:
+                mttr_samples.append((end_dt - c_dt).total_seconds() / 60.0)
+            a_first = min_alert_map.get(str(r["id"]))
+            a_dt = self._parse_ts(a_first)
+            if a_dt and c_dt and c_dt >= a_dt:
+                mttd_samples.append((c_dt - a_dt).total_seconds() / 60.0)
+
+        source_map: Dict[str, Dict[str, int]] = {}
+        suppressed_alerts = 0
+        for a in alt_rows:
+            src = str(a["source"] or "manual")
+            st = str(a["status"] or "new")
+            bucket = source_map.setdefault(src, {"total": 0, "promoted": 0, "suppressed": 0, "new": 0})
+            bucket["total"] += 1
+            if st == "promoted":
+                bucket["promoted"] += 1
+            elif st == "suppressed":
+                bucket["suppressed"] += 1
+                suppressed_alerts += 1
+            elif st == "new":
+                bucket["new"] += 1
+
+        source_stats = [
+            {
+                "source": src,
+                "total": b["total"],
+                "promoted": b["promoted"],
+                "suppressed": b["suppressed"],
+                "new": b["new"],
+                "suppression_rate": round((b["suppressed"] / b["total"]) * 100.0, 1) if b["total"] else 0.0,
+            }
+            for src, b in sorted(source_map.items(), key=lambda kv: kv[1]["total"], reverse=True)
+        ]
+
+        task_counts = {"pending": 0, "in_progress": 0, "done": 0}
+        for t in task_rows:
+            ts_val = str(t["status"] or "pending")
+            task_counts[ts_val] = task_counts.get(ts_val, 0) + 1
+        total_tasks = len(task_rows)
+        task_completion_rate = round((task_counts["done"] / total_tasks) * 100.0, 1) if total_tasks else 0.0
+
+        apr_counts = {"pending": 0, "approved": 0, "rejected": 0}
+        for a in apr_rows:
+            ast = str(a["status"] or "pending")
+            apr_counts[ast] = apr_counts.get(ast, 0) + 1
+        total_apr = len(apr_rows)
+        decided_apr = apr_counts["approved"] + apr_counts["rejected"]
+
+        total_alerts = len(alt_rows)
+        suppression_rate = round((suppressed_alerts / total_alerts) * 100.0, 1) if total_alerts else 0.0
+        fp_rate = round((fp_count / total_inc) * 100.0, 1) if total_inc else 0.0
+
+        return {
+            "summary": {
+                "total_incidents": total_inc,
+                "open_incidents": open_inc,
+                "resolved_incidents": resolved_inc,
+                "total_alerts": total_alerts,
+                "suppressed_alerts": suppressed_alerts,
+                "suppression_rate": suppression_rate,
+                "false_positive_rate": fp_rate,
+                "mttd_minutes": round(sum(mttd_samples) / len(mttd_samples), 1) if mttd_samples else 0.0,
+                "mttr_minutes": round(sum(mttr_samples) / len(mttr_samples), 1) if mttr_samples else 0.0,
+                "total_tasks": total_tasks,
+                "done_tasks": task_counts["done"],
+                "task_completion_rate": task_completion_rate,
+            },
+            "verdict_breakdown": verdict_breakdown,
+            "severity_breakdown": severity_breakdown,
+            "source_stats": source_stats,
+            "rule_stats": [
+                {
+                    "id": str(r["id"]),
+                    "name": str(r["name"]),
+                    "event_type": str(r["event_type"]),
+                    "enabled": bool(r["enabled"]),
+                    "hit_count": int(r["hit_count"] or 0),
+                    "last_hit_at": r["last_hit_at"],
+                }
+                for r in rule_rows
+            ],
+            "task_stats": {
+                "total": total_tasks,
+                **task_counts,
+                "completion_rate": task_completion_rate,
+            },
+            "approval_stats": {
+                "total": total_apr,
+                **apr_counts,
+                "approval_rate": round((apr_counts["approved"] / decided_apr) * 100.0, 1) if decided_apr else 0.0,
+            },
+        }
 
 
 def create_incident_service(storage_ref: Any) -> IncidentService:

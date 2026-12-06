@@ -1309,12 +1309,29 @@ export interface IncidentLinkItem {
   created_at: string;
 }
 
+export interface IncidentTaskItem {
+  id: string;
+  incident_id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | string;
+  priority: 'P0' | 'P1' | 'P2' | 'P3' | string;
+  assignee: string;
+  playbook_id: string | null;
+  notes: string;
+  due_at: string | null;
+  completed_at: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface IncidentDetailPayload {
   incident: IncidentItem;
   alerts: AlertItem[];
   artifacts: IncidentArtifactItem[];
   timeline: IncidentTimelineItem[];
   links: IncidentLinkItem[];
+  tasks?: IncidentTaskItem[];
   approvals: PlaybookApprovalItem[];
 }
 
@@ -1326,6 +1343,205 @@ export interface PendingIncidentLaunch {
   sourceType?: string;
   sourceId?: string;
 }
+
+export interface ArtifactRelatedIncidentItem {
+  id: string;
+  title: string;
+  category: string;
+  severity: AlertSeverity;
+  priority: string;
+  status: IncidentStatus;
+  verdict: IncidentVerdictType;
+  verdict_confidence: number | null;
+  updated_at: string;
+  artifact_type: string;
+  matched_value: string;
+  reputation: string;
+  is_internal: boolean;
+}
+
+export interface BatchOperationSkippedItem {
+  id: string;
+  reason: string;
+}
+
+export interface AlertBatchResponse {
+  action: 'suppress' | 'activate' | 'promote_new' | 'merge' | string;
+  succeeded_ids: string[];
+  skipped: BatchOperationSkippedItem[];
+  incident: IncidentItem | null;
+  updated_count: number;
+}
+
+export interface IncidentBatchResponse {
+  action: 'close' | 'false_positive' | 'reopen' | 'set_status' | string;
+  target_status: IncidentStatus | string;
+  succeeded_ids: string[];
+  skipped: BatchOperationSkippedItem[];
+  updated_count: number;
+}
+
+export type FollowupNoteType =
+  | 'manual_note'
+  | 'triage_result'
+  | 'remediation_result'
+  | 'handoff';
+
+export interface IncidentFollowupNotePayload {
+  content: string;
+  note_type?: FollowupNoteType;
+  title?: string;
+  actor_type?: 'user' | 'agent' | 'playbook' | 'system';
+  actor_id?: string;
+  source_type?: 'manual' | 'task' | 'swarm' | 'playbook_run' | 'conversation';
+  source_id?: string;
+  verdict_candidate?: Record<string, unknown>;
+  metadata?: Record<string, unknown>;
+}
+
+// ==================== Lookup Tables, Automation Rules, Enrichment, Commands & Metrics ====================
+
+export interface LookupTableEntry {
+  value: string;
+  note?: string;
+  tag?: string;
+}
+
+export interface LookupTableItem {
+  id: string;
+  name: string;
+  description: string;
+  key_type: 'ip_cidr' | 'domain' | 'asset' | 'hash' | 'mixed' | string;
+  entries: LookupTableEntry[];
+  entry_count: number;
+  is_seed: boolean;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AutomationRuleEventType = 'alert_ingest' | 'incident_created';
+export type AutomationRuleOp = 'eq' | 'neq' | 'contains' | 'in' | 'in_lookup_table';
+export type AutomationRuleActionType =
+  | 'suppress_alert'
+  | 'escalate_severity'
+  | 'add_tags'
+  | 'auto_promote'
+  | 'trigger_triage'
+  | 'trigger_playbook';
+
+export interface AutomationRuleCondition {
+  field: string;
+  op: AutomationRuleOp | string;
+  value: unknown;
+}
+
+export interface AutomationRuleAction {
+  type: AutomationRuleActionType | string;
+  value?: unknown;
+}
+
+export interface AutomationRuleItem {
+  id: string;
+  name: string;
+  description: string;
+  event_type: AutomationRuleEventType | string;
+  enabled: boolean;
+  priority: number;
+  conditions: AutomationRuleCondition[];
+  actions: AutomationRuleAction[];
+  hit_count: number;
+  last_hit_at: string | null;
+  is_seed: boolean;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AutomationRuleTestResponse {
+  rule_id: string;
+  rule_name: string;
+  event_type: string;
+  matched: boolean;
+  condition_results: Array<{
+    field: string;
+    op: string;
+    target: unknown;
+    actual: unknown;
+    matched: boolean;
+  }>;
+  planned_actions: AutomationRuleAction[];
+}
+
+export interface IncidentEnrichResponse {
+  incident_id: string;
+  enriched_count: number;
+  gateway_used: boolean;
+  items: IncidentArtifactItem[];
+}
+
+export interface IncidentCommandResponse {
+  command: string;
+  arg: string;
+  tool_used: string;
+  gateway_used: boolean;
+  result: Record<string, unknown>;
+  timeline_entry: IncidentTimelineItem;
+  extracted_iocs_added: number;
+  task?: SingleTaskRunItem | null;
+}
+
+export interface IncidentMetricsPayload {
+  summary: {
+    total_incidents: number;
+    open_incidents: number;
+    resolved_incidents: number;
+    total_alerts: number;
+    suppressed_alerts: number;
+    suppression_rate: number;
+    false_positive_rate: number;
+    mttd_minutes: number;
+    mttr_minutes: number;
+    total_tasks: number;
+    done_tasks: number;
+    task_completion_rate: number;
+  };
+  verdict_breakdown: Record<string, number>;
+  severity_breakdown: Record<string, number>;
+  source_stats: Array<{
+    source: string;
+    total: number;
+    promoted: number;
+    suppressed: number;
+    new: number;
+    suppression_rate: number;
+  }>;
+  rule_stats: Array<{
+    id: string;
+    name: string;
+    event_type: string;
+    enabled: boolean;
+    hit_count: number;
+    last_hit_at: string | null;
+  }>;
+  task_stats: {
+    total: number;
+    pending: number;
+    in_progress: number;
+    done: number;
+    completion_rate: number;
+  };
+  approval_stats: {
+    total: number;
+    pending: number;
+    approved: number;
+    rejected: number;
+    approval_rate: number;
+  };
+}
+
+
+
 
 
 

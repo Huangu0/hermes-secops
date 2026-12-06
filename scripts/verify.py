@@ -41,6 +41,16 @@ SEED_ALERTS = [
     "seed-alt-waf-sqli-003",
     "seed-alt-dns-tunnel-004",
 ]
+SEED_LOOKUP_TABLES = [
+    "seed-tbl-known-scanners",
+    "seed-tbl-vip-assets",
+    "seed-tbl-trusted-egress",
+]
+SEED_AUTOMATION_RULES = [
+    "seed-rule-suppress-scanner",
+    "seed-rule-vip-escalate",
+    "seed-rule-auto-triage-c2",
+]
 
 # Lightweight source-to-domain mapping aligned with .verification/features.md
 DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
@@ -479,28 +489,37 @@ def cmd_doctor() -> int:
         if gw_code == 200 and isinstance(gw_payload, dict)
         else 0
     )
-    gw_has_outnet_waf = (
-        any(
-            isinstance(t, dict)
-            and t.get("name") == "out-net/waf/getlogs"
-            and t.get("service_type") == "waf"
-            and t.get("is_cross_network") is True
-            for t in (gw_payload.get("tools") or [])
-        )
-        if gw_code == 200 and isinstance(gw_payload, dict)
-        else False
+    gw_tools = (gw_payload.get("tools") or []) if gw_code == 200 and isinstance(gw_payload, dict) else []
+    gw_names = {t.get("name") for t in gw_tools if isinstance(t, dict)}
+    gw_has_outnet_waf = any(
+        isinstance(t, dict)
+        and t.get("name") == "out-net/waf/getlogs"
+        and t.get("service_type") == "waf"
+        and t.get("is_cross_network") is True
+        for t in gw_tools
     )
-    gw_ok = gw_code == 200 and gw_status == "connected" and gw_total >= 10 and gw_has_outnet_waf
+    gw_has_enrich_ioc = "ti/enrich_ioc" in gw_names
+    gw_has_whois = "out-net/ti/whois_lookup" in gw_names
+    gw_ok = (
+        gw_code == 200
+        and gw_status == "connected"
+        and gw_total >= 10
+        and gw_has_outnet_waf
+        and gw_has_enrich_ioc
+        and gw_has_whois
+    )
     checks["mcp_gateway"] = {
         "ok": gw_ok,
         "status": gw_status,
         "total_tools": gw_total,
         "cross_network_tools": gw_cross,
         "has_out_net_waf_getlogs": gw_has_outnet_waf,
+        "has_enrich_ioc": gw_has_enrich_ioc,
+        "has_whois_lookup": gw_has_whois,
     }
     if not gw_ok:
         failures.append(
-            f"mcp_gateway check failed (http={gw_code}, status={gw_status}, total={gw_total}, out-net/waf/getlogs={gw_has_outnet_waf})"
+            f"mcp_gateway check failed (http={gw_code}, status={gw_status}, total={gw_total}, out-net/waf/getlogs={gw_has_outnet_waf}, enrich={gw_has_enrich_ioc}, whois={gw_has_whois})"
         )
 
     ok_all = len(failures) == 0
@@ -649,6 +668,9 @@ def cmd_cleanup() -> int:
         "playbook_approvals": 0,
         "alerts": 0,
         "incidents": 0,
+        "incident_tasks": 0,
+        "lookup_tables": 0,
+        "automation_rules": 0,
         "shared_skills": 0,
         "kbs": 0,
         "kb_docs": 0,
@@ -693,6 +715,8 @@ def cmd_cleanup() -> int:
         "playbooks_ok": False,
         "incidents_ok": False,
         "alerts_ok": False,
+        "lookup_tables_ok": False,
+        "automation_rules_ok": False,
     }
     if DB_PATH.exists():
         conn = sqlite3.connect(str(DB_PATH))
@@ -954,7 +978,7 @@ def cmd_cleanup() -> int:
                             cur.execute(f"DELETE FROM playbook_step_logs WHERE run_id IN ({lph})", linked_runs)
                             cur.execute(f"DELETE FROM playbook_runs WHERE id IN ({lph})", linked_runs)
                             removed["playbook_runs"] += max(0, cur.rowcount)
-                    for child_tbl in ("incident_artifacts", "incident_timeline", "incident_links"):
+                    for child_tbl in ("incident_artifacts", "incident_timeline", "incident_links", "incident_tasks"):
                         if cur.execute(
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (child_tbl,)
                         ).fetchone():
@@ -966,6 +990,16 @@ def cmd_cleanup() -> int:
                 seed_check["incidents_ok"] = set(SEED_INCIDENTS).issubset(inc_ids)
             else:
                 seed_check["incidents_ok"] = True
+
+            # Clean standalone vrf- incident checklist tasks (e.g. attached to seed incidents during E2E)
+            has_itask_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incident_tasks'"
+            ).fetchone()
+            if has_itask_tbl:
+                cur.execute(
+                    "DELETE FROM incident_tasks WHERE id LIKE 'vrf-%' OR title LIKE '%vrf-%' OR notes LIKE '%vrf-%'"
+                )
+                removed["incident_tasks"] += max(0, cur.rowcount)
 
             has_alt_tbl = cur.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='alerts'"
@@ -981,6 +1015,38 @@ def cmd_cleanup() -> int:
                 seed_check["alerts_ok"] = set(SEED_ALERTS).issubset(alt_ids)
             else:
                 seed_check["alerts_ok"] = True
+
+            # Clean vrf- lookup tables & protect 3 baseline seed lookup tables
+            has_ltbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incident_lookup_tables'"
+            ).fetchone()
+            if has_ltbl:
+                cur.execute(
+                    "DELETE FROM incident_lookup_tables WHERE (id LIKE 'vrf-%' OR name LIKE '%vrf-%') AND id NOT IN (?, ?, ?)",
+                    tuple(SEED_LOOKUP_TABLES),
+                )
+                removed["lookup_tables"] += max(0, cur.rowcount)
+                cur.execute("SELECT id FROM incident_lookup_tables")
+                ltbl_ids = {r[0] for r in cur.fetchall()}
+                seed_check["lookup_tables_ok"] = set(SEED_LOOKUP_TABLES).issubset(ltbl_ids)
+            else:
+                seed_check["lookup_tables_ok"] = True
+
+            # Clean vrf- automation rules & protect 3 baseline seed rules
+            has_rtbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='incident_automation_rules'"
+            ).fetchone()
+            if has_rtbl:
+                cur.execute(
+                    "DELETE FROM incident_automation_rules WHERE (id LIKE 'vrf-%' OR name LIKE '%vrf-%') AND id NOT IN (?, ?, ?)",
+                    tuple(SEED_AUTOMATION_RULES),
+                )
+                removed["automation_rules"] += max(0, cur.rowcount)
+                cur.execute("SELECT id FROM incident_automation_rules")
+                rtbl_ids = {r[0] for r in cur.fetchall()}
+                seed_check["automation_rules_ok"] = set(SEED_AUTOMATION_RULES).issubset(rtbl_ids)
+            else:
+                seed_check["automation_rules_ok"] = True
 
             conn.commit()
         finally:
@@ -1027,6 +1093,8 @@ def cmd_cleanup() -> int:
         and seed_check["playbooks_ok"]
         and seed_check["incidents_ok"]
         and seed_check["alerts_ok"]
+        and seed_check["lookup_tables_ok"]
+        and seed_check["automation_rules_ok"]
     )
     report = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),

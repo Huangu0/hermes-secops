@@ -1882,6 +1882,11 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/playbooks/capabilities",
         "/api/v1/playbooks/runs",
         "/api/v1/playbooks/approvals",
+        "/api/v1/alerts",
+        "/api/v1/incidents",
+        "/api/v1/incidents/lookup-tables",
+        "/api/v1/incidents/automation-rules",
+        "/api/v1/incidents/metrics",
         "/api/v1/providers",
         "/api/v1/runtime/processes",
         "/api/v1/snapshots",
@@ -3057,6 +3062,409 @@ async def tc_m2_incident_playbook_approval_kb_archive_and_ui_modules(client: htt
     return f"incident={inc_id}, playbook={run_id} HITL approved ({pending_apr['id']}), KB archived & IncidentHubView.vue 200 OK"
 
 
+async def tc_m3_incident_p1_ioc_drilldown_batch_triage_and_drawers(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    shared_ip = "203.0.113.177"
+
+    # 1. Ingest 3 vrf- alerts sharing the same IOC IP with varying severities
+    alert_ids: List[str] = []
+    for idx, (sev, src) in enumerate([("medium", "ids"), ("critical", "edr"), ("high", "waf")], start=1):
+        r = await client.post(
+            "/api/v1/alerts",
+            json={
+                "title": f"vrf-批量处置告警-{idx}-{uniq}",
+                "source": src,
+                "severity": sev,
+                "rule_id": f"vrf-batch-rule-{idx}-{uniq}",
+                "asset": f"srv-batch-{idx}.corp.local",
+                "src_ip": f"10.55.0.{idx}",
+                "dst_ip": shared_ip,
+                "description": f"外联可疑节点 {shared_ip.replace('.', '[.]')}/stage{idx}",
+            },
+        )
+        assert r.status_code == 201, r.text
+        alert_ids.append(r.json()["alert"]["id"])
+
+    # 2. Batch suppress -> activate
+    b_sup = await client.post("/api/v1/alerts/batch", json={"alert_ids": alert_ids[:2], "action": "suppress"})
+    assert b_sup.status_code == 200 and b_sup.json()["updated_count"] == 2, b_sup.text
+    b_act = await client.post("/api/v1/alerts/batch", json={"alert_ids": alert_ids[:2], "action": "activate"})
+    assert b_act.status_code == 200 and b_act.json()["updated_count"] == 2, b_act.text
+
+    # 3. Batch promote_new merges alerts[0..1] into one critical incident
+    b_pro = await client.post(
+        "/api/v1/alerts/batch",
+        json={
+            "alert_ids": alert_ids[:2],
+            "action": "promote_new",
+            "title": f"vrf-批量合并升级事件 {uniq}",
+        },
+    )
+    assert b_pro.status_code == 200 and b_pro.json()["updated_count"] == 2, b_pro.text
+    inc1 = b_pro.json()["incident"]
+    assert inc1 and inc1["severity"] == "critical" and inc1["alert_count"] == 2, inc1
+    inc1_id = inc1["id"]
+
+    # 4. Batch merge adds alert_ids[2] and skips already-promoted alert_ids[0]
+    b_mrg = await client.post(
+        "/api/v1/alerts/batch",
+        json={
+            "alert_ids": [alert_ids[2], alert_ids[0]],
+            "action": "merge",
+            "target_incident_id": inc1_id,
+        },
+    )
+    assert b_mrg.status_code == 200 and b_mrg.json()["updated_count"] == 1, b_mrg.text
+    assert len(b_mrg.json()["skipped"]) == 1 and b_mrg.json()["incident"]["alert_count"] == 3, b_mrg.text
+
+    # 5. Create second incident with same IOC and test GET /api/v1/incidents/by-artifact
+    r_inc2 = await client.post(
+        "/api/v1/incidents",
+        json={
+            "title": f"vrf-IOC跨事件关联测试 {uniq}",
+            "summary": f"发现另一主机访问 {shared_ip.replace('.', '[.]')} 节点",
+            "severity": "high",
+            "category": "c2",
+        },
+    )
+    assert r_inc2.status_code == 201, r_inc2.text
+    inc2_id = r_inc2.json()["incident"]["id"]
+
+    r_drill = await client.get(
+        "/api/v1/incidents/by-artifact",
+        params={"value": shared_ip.replace(".", "[.]"), "artifact_type": "ipv4", "exclude_incident_id": inc1_id},
+    )
+    assert r_drill.status_code == 200, r_drill.text
+    drill_ids = {x["id"] for x in r_drill.json()["items"]}
+    assert inc2_id in drill_ids and inc1_id not in drill_ids, r_drill.json()
+
+    # 6. Batch incident actions: false_positive -> reopen -> close + mixed set_status skip
+    b_fp = await client.post(
+        "/api/v1/incidents/batch",
+        json={"incident_ids": [inc1_id, inc2_id, "vrf-nonexistent-inc"], "action": "false_positive"},
+    )
+    assert b_fp.status_code == 200 and b_fp.json()["updated_count"] == 2 and len(b_fp.json()["skipped"]) == 1, b_fp.text
+
+    b_re = await client.post(
+        "/api/v1/incidents/batch",
+        json={"incident_ids": [inc1_id, inc2_id], "action": "reopen"},
+    )
+    assert b_re.status_code == 200 and b_re.json()["updated_count"] == 2, b_re.text
+
+    b_cl = await client.post(
+        "/api/v1/incidents/batch",
+        json={"incident_ids": [inc1_id], "action": "close", "resolution_summary": "vrf-批量处置关闭"},
+    )
+    assert b_cl.status_code == 200 and b_cl.json()["updated_count"] == 1, b_cl.text
+
+    b_mix = await client.post(
+        "/api/v1/incidents/batch",
+        json={"incident_ids": [inc1_id, inc2_id], "action": "set_status", "status": "resolved"},
+    )
+    assert b_mix.status_code == 200 and b_mix.json()["succeeded_ids"] == [inc2_id], b_mix.text
+    assert len(b_mix.json()["skipped"]) == 1 and b_mix.json()["skipped"][0]["id"] == inc1_id, b_mix.text
+
+    # 7. Verify Vite serves modular drawer & modal components cleanly
+    headers = {"Host": "ais-dev-preview.run.app"}
+    for mod in (
+        "/src/components/incidents/IncidentDetailDrawer.vue",
+        "/src/components/incidents/AlertDetailDrawer.vue",
+        "/src/components/incidents/IncidentModals.vue",
+        "/src/components/incidents/incidentHelpers.ts",
+    ):
+        resp = await client.get(mod, headers=headers)
+        assert resp.status_code == 200, (mod, resp.status_code)
+
+    return f"batch alerts->inc1({inc1_id}, alerts=3), IOC drill-down->inc2({inc2_id}), batch incidents & 4 drawer modules 200 OK"
+
+
+async def tc_m4_incident_followup_notes_and_chat_writeback_e2e(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    cr = await client.post(
+        "/api/v1/incidents",
+        json={
+            "title": f"vrf-跟进说明端到端测试 {uniq}",
+            "summary": "验证人工跟进与智能体研判/处理结果统一写入能力",
+            "severity": "high",
+            "category": "c2",
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    inc_id = cr.json()["incident"]["id"]
+
+    # 1. Manual follow-up note with >700 chars + defanged IOC
+    long_content = (
+        f"人工排查记录 {uniq}："
+        + ("核查 EDR 进程树、网络外联与认证日志，确认可疑横向移动迹象；" * 24)
+        + " 发现新外联地址 198[.]51[.]100[.]222 与域名 beacon[.]vrf-note[.]net。"
+    )
+    assert len(long_content) > 700
+    r_manual = await client.post(
+        f"/api/v1/incidents/{inc_id}/notes",
+        json={
+            "content": long_content,
+            "note_type": "manual_note",
+            "title": "人工一线排查核实",
+            "actor_type": "user",
+            "source_type": "manual",
+        },
+    )
+    assert r_manual.status_code == 201, r_manual.text
+    man_body = r_manual.json()
+    assert man_body["extracted_iocs_added"] >= 2, man_body
+    assert man_body["timeline_entry"]["detail"]["full_content"] == long_content
+
+    # 2. Agent-attributed triage_result write-back from conversation (ChatWorkspace flow)
+    r_agent = await client.post(
+        f"/api/v1/incidents/{inc_id}/notes",
+        json={
+            "content": "对话研判摘录：确认 198.51.100.222 为高危 C2 节点，建议封禁并排查同网段主机。",
+            "note_type": "triage_result",
+            "title": "对话研判摘录 · incident-triage",
+            "actor_type": "agent",
+            "actor_id": "incident-triage",
+            "source_type": "conversation",
+            "source_id": f"vrf-conv-note-{uniq}",
+            "verdict_candidate": {
+                "verdict": "true_positive",
+                "confidence": 0.93,
+                "summary": "确认真实 C2 通信",
+                "evidence": ["外联 198.51.100.222"],
+                "recommended_actions": ["封禁 198.51.100.222"],
+            },
+        },
+    )
+    assert r_agent.status_code == 201, r_agent.text
+
+    # 3. Remediation result note + invalid note_type 400 guard
+    r_rem = await client.post(
+        f"/api/v1/incidents/{inc_id}/notes",
+        json={
+            "content": "WAF/FW 已完成 198.51.100.222 阻断策略下发，复测无后续外联。",
+            "note_type": "remediation_result",
+            "title": "边界封禁处置回执",
+            "actor_type": "user",
+        },
+    )
+    assert r_rem.status_code == 201, r_rem.text
+
+    r_bad = await client.post(
+        f"/api/v1/incidents/{inc_id}/notes",
+        json={"content": "非法类型测试", "note_type": "not_allowed"},
+    )
+    assert r_bad.status_code == 400 and r_bad.json()["code"] == "BAD_REQUEST", (r_bad.status_code, r_bad.text)
+
+    # 4. Verify persisted detail has all 3 follow-up notes, auto-extracted IOCs & auto conversation link
+    det = (await client.get(f"/api/v1/incidents/{inc_id}")).json()
+    ev_types = {t["event_type"] for t in det["timeline"]}
+    assert {"followup_note", "triage_note", "remediation_note"}.issubset(ev_types), ev_types
+    assert any(a["normalized_value"] == "198.51.100.222" for a in det["artifacts"])
+    assert any(l["link_type"] == "conversation" and l["target_id"] == f"vrf-conv-note-{uniq}" for l in det["links"])
+
+    # 5. Verify Vite serves updated IncidentDetailDrawer.vue & ChatWorkspace.vue cleanly
+    headers = {"Host": "ais-dev-preview.run.app"}
+    for mod, marker in (
+        ("/src/components/incidents/IncidentDetailDrawer.vue", "添加跟进说明"),
+        ("/src/components/ChatWorkspace.vue", "写入事件跟进说明"),
+    ):
+        resp = await client.get(mod, headers=headers)
+        assert resp.status_code == 200 and marker in resp.text, (mod, resp.status_code)
+
+    return f"inc={inc_id}, 3 follow-up types + >700-char body + IOC extraction + conversation link + UI modules 200 OK"
+
+
+async def tc_m5_lookup_tables_automation_rules_and_mcp_enrichment(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+
+    # 1. Seed lookup tables & rules present + delete seed blocked with 403
+    r_tbls = await client.get("/api/v1/incidents/lookup-tables")
+    assert r_tbls.status_code == 200, r_tbls.text
+    tbl_ids = {t["id"] for t in r_tbls.json()["items"]}
+    assert {"seed-tbl-known-scanners", "seed-tbl-vip-assets", "seed-tbl-trusted-egress"}.issubset(tbl_ids)
+
+    del_seed_tbl = await client.delete("/api/v1/incidents/lookup-tables/seed-tbl-known-scanners")
+    assert del_seed_tbl.status_code == 403, del_seed_tbl.text
+
+    r_rules = await client.get("/api/v1/incidents/automation-rules")
+    assert r_rules.status_code == 200, r_rules.text
+    rule_ids = {r["id"] for r in r_rules.json()["items"]}
+    assert {"seed-rule-suppress-scanner", "seed-rule-vip-escalate", "seed-rule-auto-triage-c2"}.issubset(rule_ids)
+
+    # 2. Custom Lookup Table CRUD + Automation Rule CRUD + Dry-Run Test
+    tbl_id = ""
+    rule_id = ""
+    try:
+        cr_tbl = await client.post(
+            "/api/v1/incidents/lookup-tables",
+            json={
+                "id": f"vrf-tbl-m5-{uniq}",
+                "name": f"vrf-M5测试网段表-{uniq}",
+                "key_type": "cidr",
+                "description": "E2E 验证 CIDR 查找表与规则关联",
+                "entries": [{"value": "10.77.0.0/24", "note": "测试网段", "tag": "vrf_net"}],
+            },
+        )
+        assert cr_tbl.status_code == 201, cr_tbl.text
+        tbl_id = cr_tbl.json()["table"]["id"]
+
+        cr_rule = await client.post(
+            "/api/v1/incidents/automation-rules",
+            json={
+                "id": f"vrf-rule-m5-{uniq}",
+                "name": f"vrf-M5网段升级规则-{uniq}",
+                "description": "命中测试网段自动提升至 critical",
+                "event_type": "alert_ingest",
+                "enabled": True,
+                "priority": 40,
+                "conditions": [{"field": "src_ip", "op": "in_lookup_table", "value": tbl_id}],
+                "actions": [{"type": "escalate_severity", "value": "critical"}],
+            },
+        )
+        assert cr_rule.status_code == 201, cr_rule.text
+        rule_id = cr_rule.json()["rule"]["id"]
+
+        dry = await client.post(
+            f"/api/v1/incidents/automation-rules/{rule_id}/test",
+            json={"sample_payload": {"src_ip": "10.77.0.88", "severity": "low"}},
+        )
+        assert dry.status_code == 200 and dry.json()["matched"] is True, dry.text
+
+        # 3. Live alert ingest tests: custom CIDR rule escalation + seed scanner suppression
+        alt_vip = await client.post(
+            "/api/v1/alerts",
+            json={
+                "title": f"vrf-M5 CIDR 升级告警 {uniq}",
+                "source": "edr",
+                "severity": "low",
+                "rule_id": f"vrf-m5-vip-{uniq}",
+                "src_ip": "10.77.0.88",
+                "dst_ip": "185.220.101.42",
+                "asset": f"vrf-srv-{uniq}",
+            },
+        )
+        assert alt_vip.status_code == 201 and alt_vip.json()["alert"]["severity"] == "critical", alt_vip.text
+
+        alt_sup = await client.post(
+            "/api/v1/alerts",
+            json={
+                "title": f"vrf-M5 扫描器抑制告警 {uniq}",
+                "source": "waf",
+                "severity": "low",
+                "rule_id": f"vrf-m5-sup-{uniq}",
+                "src_ip": "192.0.2.50",
+                "asset": "edge-gw",
+            },
+        )
+        assert alt_sup.status_code == 201 and alt_sup.json()["alert"]["status"] == "suppressed", alt_sup.text
+
+        # 4. Promote VIP alert -> incident -> MCP Gateway IOC enrichment + lookup cross-match
+        promo = await client.post(f"/api/v1/alerts/{alt_vip.json()['alert']['id']}/promote", json={})
+        assert promo.status_code == 201, promo.text
+        inc_id = promo.json()["incident"]["id"]
+
+        enr = await client.post(f"/api/v1/incidents/{inc_id}/artifacts/enrich", json={})
+        assert enr.status_code == 200, enr.text
+        enr_body = enr.json()
+        assert enr_body["enriched_count"] >= 1, enr_body
+        assert any(
+            item["normalized_value"] == "185.220.101.42"
+            and item["reputation"] == "malicious"
+            and item["enrichment"].get("threat_score", 0) >= 80
+            for item in enr_body["items"]
+        ), enr_body
+
+        det = (await client.get(f"/api/v1/incidents/{inc_id}")).json()
+        assert any(t["event_type"] == "ioc_enriched" for t in det["timeline"]), det["timeline"]
+    finally:
+        if rule_id:
+            await client.delete(f"/api/v1/incidents/automation-rules/{rule_id}")
+        if tbl_id:
+            await client.delete(f"/api/v1/incidents/lookup-tables/{tbl_id}")
+
+    return f"lookup_table={tbl_id}, rule={rule_id} dry-run & escalation, scanner suppress, & MCP IOC enrichment ({inc_id}) verified"
+
+
+async def tc_m6_checklist_slash_commands_and_metrics(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    cr = await client.post(
+        "/api/v1/incidents",
+        json={
+            "title": f"vrf-M6 清单指令与指标闭环 {uniq}",
+            "summary": "主机 prod-app-07.corp.local 访问 185.220.101.42",
+            "severity": "high",
+            "category": "c2",
+            "affected_assets": ["prod-app-07.corp.local"],
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    inc_id = cr.json()["incident"]["id"]
+
+    # 1. Checklist Task CRUD -> done -> appears in detail & delete
+    tk_cr = await client.post(
+        f"/api/v1/incidents/{inc_id}/tasks",
+        json={
+            "title": f"vrf-阻断恶意IP外联 {uniq}",
+            "priority": "P0",
+            "playbook_id": "tpl-pb-high-risk-triage",
+        },
+    )
+    assert tk_cr.status_code == 201, tk_cr.text
+    task_id = tk_cr.json()["task"]["id"]
+
+    tk_done = await client.patch(
+        f"/api/v1/incidents/{inc_id}/tasks/{task_id}",
+        json={"status": "done"},
+    )
+    assert tk_done.status_code == 200 and tk_done.json()["task"]["status"] == "done", tk_done.text
+
+    # 2. Inline /commands (/lookup, /whois, /enrich + invalid /unknown -> 400)
+    cmd_lk = await client.post(
+        f"/api/v1/incidents/{inc_id}/commands",
+        json={"command_text": "/lookup prod-app-07.corp.local"},
+    )
+    assert cmd_lk.status_code == 201 and cmd_lk.json()["command"] == "lookup", cmd_lk.text
+    assert cmd_lk.json()["result"]["matches"], cmd_lk.text
+
+    cmd_who = await client.post(
+        f"/api/v1/incidents/{inc_id}/commands",
+        json={"command_text": "/whois 185.220.101.42"},
+    )
+    assert cmd_who.status_code == 201 and cmd_who.json()["command"] == "whois", cmd_who.text
+
+    cmd_bad = await client.post(
+        f"/api/v1/incidents/{inc_id}/commands",
+        json={"command_text": "/invalid_cmd 1.1.1.1"},
+    )
+    assert cmd_bad.status_code == 400 and cmd_bad.json()["code"] == "BAD_REQUEST", cmd_bad.text
+
+    det = (await client.get(f"/api/v1/incidents/{inc_id}")).json()
+    assert any(t["id"] == task_id and t["status"] == "done" for t in det.get("tasks") or [])
+    assert any(t["event_type"] == "triage_note" and "/lookup" in (t.get("detail") or {}).get("title", "") for t in det["timeline"])
+
+    tk_del = await client.delete(f"/api/v1/incidents/{inc_id}/tasks/{task_id}")
+    assert tk_del.status_code == 200 and tk_del.json()["deleted"] is True
+
+    # 3. SOC Metrics endpoint validation
+    met = await client.get("/api/v1/incidents/metrics")
+    assert met.status_code == 200, met.text
+    met_body = met.json()
+    for key in ("summary", "verdict_breakdown", "severity_breakdown", "source_stats", "rule_stats", "task_stats", "approval_stats"):
+        assert key in met_body, f"Metrics missing {key}"
+    assert met_body["summary"]["total_incidents"] >= 3
+
+    # 4. Verify Vite serves updated Incident UI modules cleanly
+    headers = {"Host": "ais-dev-preview.run.app"}
+    for mod, marker in (
+        ("/src/components/incidents/IncidentHubView.vue", "查找表与规则"),
+        ("/src/components/incidents/IncidentDetailDrawer.vue", "处置清单"),
+        ("/src/components/incidents/IncidentModals.vue", "规则沙箱试跑"),
+    ):
+        resp = await client.get(mod, headers=headers)
+        assert resp.status_code == 200 and marker in resp.text, (mod, resp.status_code)
+
+    return f"inc={inc_id}, task={task_id} CRUD, /lookup & /whois commands, SOC metrics, & 3 UI modules 200 OK"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
@@ -3136,6 +3544,10 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-L3", "playbooks", "剧本编排中心", "Vue Flow 画布模块、对话 /playbook 指令与定时任务 target_type=playbook 联动触发闭环", tc_l3_playbook_studio_chat_slash_and_scheduled_playbook_e2e),
         ("TC-M1", "incidents", "安全事件中心", "种子告警事件保护、告警指纹折叠、升级事件 IOC 自动提取、研判写回与状态机流转守卫", tc_m1_alerts_folding_promote_iocs_and_state_machine),
         ("TC-M2", "incidents", "安全事件中心", "事件联动 DBOS 高危剧本审批闭环、复盘归档知识库与 IncidentHubView 前端模块加载", tc_m2_incident_playbook_approval_kb_archive_and_ui_modules),
+        ("TC-M3", "incidents", "安全事件中心", "P1 跨事件 IOC 钻取、告警/事件批量处置闭环与抽屉组件模块加载", tc_m3_incident_p1_ioc_drilldown_batch_triage_and_drawers),
+        ("TC-M4", "incidents", "安全事件中心", "事件跟进说明(人工/智能体/处理结果)全文落盘、IOC 提取、对话回写与前端模块校验", tc_m4_incident_followup_notes_and_chat_writeback_e2e),
+        ("TC-M5", "incidents", "安全事件中心", "内置查找表与自动化规则(含CIDR匹配/Dry-Run演练/自动抑制升级)与 MCP Gateway IOC 富化闭环", tc_m5_lookup_tables_automation_rules_and_mcp_enrichment),
+        ("TC-M6", "incidents", "安全事件中心", "事件处置清单 CRUD、行内斜杠指令(/lookup /whois)执行与 SOC 运营指标看板端到端校验", tc_m6_checklist_slash_commands_and_metrics),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}
