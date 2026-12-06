@@ -142,13 +142,22 @@ def expand_time_macros_in_vars(
     *,
     now: Optional[datetime] = None,
     tz_name: str = "Asia/Shanghai",
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     macros = build_time_macro_map(now=now, tz_name=tz_name)
-    resolved: Dict[str, str] = {}
+    resolved: Dict[str, Any] = {}
     for k, v in (variables or {}).items():
         if v is None:
             continue
-        resolved[str(k).strip()] = render_single_pass(str(v), macros)
+        key = str(k).strip()
+        if isinstance(v, str):
+            resolved[key] = render_single_pass(v, macros)
+        elif isinstance(v, list):
+            resolved[key] = [
+                render_single_pass(item, macros) if isinstance(item, str) else item
+                for item in v
+            ]
+        else:
+            resolved[key] = v
     return resolved
 
 

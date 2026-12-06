@@ -29,6 +29,7 @@ import {
   ShieldAlert,
   Square,
   User,
+  Workflow,
   Wrench,
   X,
 } from 'lucide-vue-next';
@@ -36,7 +37,9 @@ import { platformApi } from '../api/endpoints';
 import { useChatSessionStore } from '../stores/chatSessionStore';
 import type {
   ConversationItem,
+  PendingPlaybookLaunch,
   PendingSwarmLaunch,
+  PlaybookAiAssistResponse,
   SwarmTemplateItem,
 } from '../types';
 import MessageContent from './MessageContent.vue';
@@ -50,6 +53,7 @@ const emit = defineEmits<{
   (e: 'open-audit'): void;
   (e: 'consumed-initial-profile'): void;
   (e: 'promote-swarm', launch: PendingSwarmLaunch): void;
+  (e: 'promote-playbook', launch: PendingPlaybookLaunch): void;
 }>();
 
 const store = useChatSessionStore();
@@ -78,6 +82,8 @@ const bubbleListRef = ref<HTMLDivElement | null>(null);
 const swarmTemplates = ref<SwarmTemplateItem[]>([]);
 const showTopTemplateMenu = ref(false);
 const slashDismissed = ref(false);
+const playbookDraft = ref<PlaybookAiAssistResponse | null>(null);
+const generatingPlaybookDraft = ref(false);
 
 const isSlashCommandMode = computed(() => {
   const trimmed = inputValue.value.trimStart();
@@ -286,9 +292,73 @@ function triggerSlashTemplatePicker() {
   }
 }
 
+async function generatePlaybookDraftFromConversation(customPrompt?: string) {
+  const convBg = buildConversationBackground();
+  const promptText =
+    (customPrompt || '').trim() ||
+    convBg ||
+    `请将当前会话「${activeConversation.value?.title || '安全告警研判'}」编排为自动化 SOAR 处置剧本`;
+  generatingPlaybookDraft.value = true;
+  try {
+    const res = await platformApi.aiAssistPlaybook({
+      prompt: promptText,
+      agent: activeAgent.value?.name || 'incident-triage',
+      auto_save: false,
+    });
+    playbookDraft.value = res;
+    emit('toast', `已由智能体生成剧本草稿「${res.name}」（${res.dsl.nodes.length} 节点）`, 'success');
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '生成剧本草稿失败', 'warn');
+  } finally {
+    generatingPlaybookDraft.value = false;
+  }
+}
+
+function openDraftInPlaybookStudio() {
+  if (!playbookDraft.value) return;
+  emit('promote-playbook', {
+    action: 'ai-draft',
+    draftName: playbookDraft.value.name,
+    draftCategory: playbookDraft.value.category,
+    draftDescription: playbookDraft.value.description,
+    draftDsl: playbookDraft.value.dsl,
+  });
+}
+
+async function saveAndRunDraftFromChat() {
+  if (!playbookDraft.value) return;
+  try {
+    const created = await platformApi.createPlaybook({
+      name: playbookDraft.value.name,
+      category: playbookDraft.value.category,
+      description: playbookDraft.value.description,
+      status: 'published',
+      dsl: playbookDraft.value.dsl,
+    });
+    const runRes = await platformApi.runPlaybook(created.playbook.id, {
+      trigger_source: 'manual',
+    });
+    emit('toast', `已保存剧本并启动 DBOS 持久化实例 ${runRes.run.id}`, 'success');
+    emit('promote-playbook', {
+      action: 'run-detail',
+      runId: runRes.run.id,
+    });
+  } catch (err) {
+    emit('toast', err instanceof Error ? err.message : '保存并运行剧本失败', 'warn');
+  }
+}
+
 async function handleSend(val?: string) {
   const text = (typeof val === 'string' ? val : inputValue.value).trim();
   if (!text) return;
+
+  // Intercept `/playbook <prompt>` slash command for AI Playbook Orchestration
+  if (/^\/playbook(\s+|$)/i.test(text) && !slashDismissed.value) {
+    const pbGoal = text.replace(/^\/playbook\s*/i, '').trim();
+    inputValue.value = '';
+    await generatePlaybookDraftFromConversation(pbGoal);
+    return;
+  }
 
   // Intercept slash command when matching a collaboration task template
   if (text.startsWith('/') && !slashDismissed.value) {
@@ -570,6 +640,20 @@ onUnmounted(() => {
           <button
             v-if="activeConversation"
             type="button"
+            data-testid="chat-promote-playbook-btn"
+            :disabled="generatingPlaybookDraft"
+            class="h-7 px-2.5 rounded border border-violet-300 dark:border-violet-800/60 bg-violet-50/70 dark:bg-violet-950/30 text-[12px] text-violet-700 dark:text-violet-300 hover:bg-violet-100/80 inline-flex items-center gap-1 whitespace-nowrap"
+            title="调用智能体将当前会话上下文一键编排为 DBOS 自动化剧本"
+            @click="generatePlaybookDraftFromConversation()"
+          >
+            <Loader2 v-if="generatingPlaybookDraft" class="w-3.5 h-3.5 animate-spin" />
+            <Workflow v-else class="w-3.5 h-3.5" />
+            <span>{{ generatingPlaybookDraft ? '编排中...' : '转剧本编排' }}</span>
+          </button>
+
+          <button
+            v-if="activeConversation"
+            type="button"
             class="h-7 px-2.5 rounded border border-slate-200 dark:border-[#323846] text-[12px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222733] inline-flex items-center gap-1"
             @click="handleArchiveActive"
           >
@@ -748,6 +832,63 @@ onUnmounted(() => {
             </button>
           </div>
 
+          <!-- Inline AI Playbook Draft Preview Card -->
+          <div
+            v-if="playbookDraft"
+            data-testid="chat-playbook-draft-card"
+            class="mb-2.5 p-3.5 rounded-xl bg-white dark:bg-[#181b22] border-2 border-violet-300 dark:border-violet-800/70 shadow-md space-y-2.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="px-2 py-0.5 rounded bg-violet-100 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 text-[11px] font-semibold">
+                  ✨ AI 剧本编排草稿 (DBOS DAG)
+                </span>
+                <span class="text-[13px] font-bold text-slate-900 dark:text-slate-100 truncate">
+                  {{ playbookDraft.name }}
+                </span>
+                <span class="text-[11px] text-slate-500 font-mono">
+                  {{ playbookDraft.dsl.nodes.length }} 节点 · {{ playbookDraft.dsl.edges.length }} 连线
+                </span>
+              </div>
+              <button
+                type="button"
+                class="text-xs text-slate-400 hover:text-slate-700"
+                @click="playbookDraft = null"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span
+                v-for="node in playbookDraft.dsl.nodes"
+                :key="node.id"
+                class="px-2 py-0.5 rounded border border-slate-200 dark:border-[#2e3545] bg-slate-50 dark:bg-[#13161e] text-slate-700 dark:text-slate-200 font-medium"
+              >
+                {{ node.label }}
+              </span>
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="chat-open-playbook-studio-btn"
+                class="px-3 py-1.5 rounded-lg border border-violet-600 text-violet-700 dark:text-violet-300 hover:bg-violet-50 text-xs font-medium"
+                @click="openDraftInPlaybookStudio"
+              >
+                在 Vue Flow 画布中打开编辑
+              </button>
+              <button
+                type="button"
+                data-testid="chat-save-run-playbook-btn"
+                class="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-semibold"
+                @click="saveAndRunDraftFromChat"
+              >
+                ▶ 一键保存并启动剧本
+              </button>
+            </div>
+          </div>
+
           <!-- Floating "/" Slash Command Template Menu -->
           <div
             v-if="isSlashCommandMode"
@@ -859,6 +1000,16 @@ onUnmounted(() => {
                   >
                     <FileText class="w-3 h-3" />
                     <span>/ 按模板创建协作任务</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="chat-footer-playbook-btn"
+                    class="inline-flex items-center gap-1 text-violet-600 dark:text-violet-400 hover:underline"
+                    title="使用 /playbook 指令通过智能体编排 SOAR 剧本"
+                    @click="inputValue = '/playbook 请编排高危告警研判与人工审批封禁剧本'"
+                  >
+                    <Workflow class="w-3 h-3" />
+                    <span>/playbook 智能体编排剧本</span>
                   </button>
                 </div>
                 <button

@@ -28,6 +28,7 @@ export interface ViewQuickPrompt {
 export const VIEW_LABELS: Record<ViewId, string> = {
   chat: '对话',
   tasks: '任务',
+  playbooks: '剧本编排',
   agents: '智能体',
   skills: '技能库',
   tools: '工具库',

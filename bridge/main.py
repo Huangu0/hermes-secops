@@ -44,6 +44,9 @@ from bridge.mcp_gateway import (
     build_catalog_view,
 )
 from bridge.openviking_client import openviking_client
+from bridge.playbook_ai_tools import ai_assist_playbook, get_playbook_capabilities
+from bridge.playbook_dsl import validate_playbook_dsl
+from bridge.playbook_runtime import event_bus as playbook_event_bus, playbook_runtime
 from bridge.process_pool import process_pool
 from bridge.profile_distribution import (
     apply_upstream_sync,
@@ -153,10 +156,26 @@ async def _schedule_swarm_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
 
 
+async def _schedule_playbook_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
+    sched_id = str(payload["schedule_id"])
+    pb_id = str(payload.get("template_id") or (payload.get("custom_payload") or {}).get("playbook_id") or "")
+    if not pb_id:
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "定时任务未绑定目标剧本 ID")
+    return await playbook_runtime.start_run(
+        pb_id,
+        variables=payload.get("variables") or {},
+        trigger_source="schedule",
+        creator_id=f"schedule:{sched_id}",
+    )
+
+
 def _schedule_active_checker(target_type: str, target_id: str) -> bool:
     if target_type == "single":
         rec = storage.get_task(target_id)
         return bool(rec and rec.get("status") in ("running", "queued"))
+    if target_type == "playbook":
+        run = storage.get_playbook_run(target_id)
+        return bool(run and run.get("status") in ("running", "queued", "waiting_approval"))
     try:
         detail = swarm_service.get_swarm_detail(target_id)
         return bool(detail and detail.get("status") in ("running", "queued"))
@@ -179,9 +198,16 @@ async def lifespan(_app: FastAPI):
     asyncio.create_task(openviking_client.ensure_remote_bootstrap())
     asyncio.create_task(_sync_mcp_gateway_catalog())
     swarm_service.start_background_dispatcher()
+    playbook_runtime.bind_dependencies(
+        runs_service=runs_service,
+        swarm_service=swarm_service,
+        mcp_gateway_client=mcp_gateway_client,
+    )
+    await playbook_runtime.startup()
     scheduler_service.bind_executors(
         single_trigger=_schedule_single_trigger,
         swarm_trigger=_schedule_swarm_trigger,
+        playbook_trigger=_schedule_playbook_trigger,
         active_checker=_schedule_active_checker,
     )
     scheduler_service.start()
@@ -189,6 +215,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await scheduler_service.stop()
+        await playbook_runtime.shutdown()
         await swarm_service.stop_background_dispatcher()
         await process_pool.shutdown_all()
         await hermes_dashboard_client.close()
@@ -2666,19 +2693,21 @@ def _validate_schedule_fields(
 ) -> Tuple[int, str]:
     if not name.strip():
         raise_api_error(400, ErrorCode.BAD_REQUEST, "定时任务名称不能为空")
-    if target_type not in ("single", "swarm"):
-        raise_api_error(400, ErrorCode.BAD_REQUEST, "target_type 必须为 single 或 swarm")
+    if target_type not in ("single", "swarm", "playbook"):
+        raise_api_error(400, ErrorCode.BAD_REQUEST, "target_type 必须为 single、swarm 或 playbook")
     if source_mode not in ("template", "custom"):
         raise_api_error(400, ErrorCode.BAD_REQUEST, "source_mode 必须为 template 或 custom")
     if overlap_policy not in ("skip", "allow"):
         raise_api_error(400, ErrorCode.BAD_REQUEST, "overlap_policy 必须为 skip 或 allow")
 
-    if source_mode == "template":
-        tid = (template_id or "").strip().lower()
+    if source_mode == "template" or target_type == "playbook":
+        tid = (template_id or custom_payload.get("playbook_id") or "").strip().lower()
         if not tid:
-            raise_api_error(400, ErrorCode.BAD_REQUEST, "模板绑定模式下必须选择任务模板")
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "必须选择绑定的任务模板或剧本")
         if target_type == "single":
             storage.get_single_task_template(tid)
+        elif target_type == "playbook":
+            storage.get_playbook(tid)
         else:
             storage.get_swarm_template(tid)
     else:
@@ -2826,3 +2855,371 @@ async def list_scheduled_task_runs(
     if not storage.get_scheduled_task(schedule_id):
         raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
     return {"items": storage.list_schedule_runs(schedule_id, limit=limit)}
+
+
+# ==================== 11. Playbook Orchestration (v4.0 — DBOS Transact) ====================
+
+
+class BridgePlaybookSaveBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件处置"
+    description: str = ""
+    status: str = "draft"
+    dsl: Dict[str, Any]
+    change_note: str = ""
+
+
+class BridgePlaybookPatchBody(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    dsl: Optional[Dict[str, Any]] = None
+    change_note: Optional[str] = None
+
+
+class BridgePlaybookPublishBody(BaseModel):
+    change_note: str = ""
+
+
+class BridgePlaybookValidateBody(BaseModel):
+    dsl: Dict[str, Any]
+
+
+class BridgePlaybookAiAssistBody(BaseModel):
+    prompt: str
+    agent: str = "incident-triage"
+    current_dsl: Optional[Dict[str, Any]] = None
+    playbook_id: Optional[str] = None
+    auto_save: bool = False
+    playbook_name: Optional[str] = None
+    category: str = "事件处置"
+
+
+class BridgePlaybookRunBody(BaseModel):
+    variables: Dict[str, Any] = {}
+    trigger_source: str = "manual"
+    idempotency_key: Optional[str] = None
+
+
+class BridgePlaybookForkBody(BaseModel):
+    start_step: int = 1
+
+
+class BridgePlaybookApprovalDecisionBody(BaseModel):
+    decision: str  # approve | reject
+    comment: str = ""
+
+
+@app.get("/api/v1/playbooks/capabilities")
+async def get_playbook_capabilities_route(
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return get_playbook_capabilities()
+
+
+@app.post("/api/v1/playbooks/ai-assist")
+async def ai_assist_playbook_route(
+    body: BridgePlaybookAiAssistBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return await ai_assist_playbook(
+        prompt=body.prompt,
+        agent=body.agent,
+        current_dsl=body.current_dsl,
+        playbook_id=body.playbook_id,
+        auto_save=body.auto_save,
+        playbook_name=body.playbook_name,
+        category=body.category,
+        operator=caller.user_id,
+    )
+
+
+@app.post("/api/v1/playbooks/validate")
+async def validate_playbook_route(
+    body: BridgePlaybookValidateBody,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    parsed, errors = validate_playbook_dsl(body.dsl)
+    return {
+        "valid": len(errors) == 0 and parsed is not None,
+        "errors": errors,
+        "normalized_dsl": parsed.model_dump() if parsed else None,
+    }
+
+
+@app.get("/api/v1/playbooks/runs")
+async def list_all_playbook_runs(
+    playbook_id: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {
+        "items": storage.list_playbook_runs(
+            playbook_id=playbook_id, status=status, limit=limit
+        )
+    }
+
+
+@app.get("/api/v1/playbooks/runs/{run_id}")
+async def get_playbook_run_detail(
+    run_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    run = storage.get_playbook_run(run_id)
+    if not run:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
+    steps = storage.list_playbook_step_logs(run_id)
+    approvals = storage.list_playbook_approvals(run_id=run_id)
+    return {"run": run, "steps": steps, "approvals": approvals}
+
+
+@app.post("/api/v1/playbooks/runs/{run_id}/cancel")
+async def cancel_playbook_run_route(
+    run_id: str,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    run = await playbook_runtime.cancel_run(run_id, operator=caller.user_id)
+    return {"run": run}
+
+
+@app.post("/api/v1/playbooks/runs/{run_id}/fork")
+async def fork_playbook_run_route(
+    run_id: str,
+    body: BridgePlaybookForkBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    forked = await playbook_runtime.fork_run(
+        run_id, start_step=body.start_step, operator=caller.user_id
+    )
+    return JSONResponse(status_code=201, content={"run": forked})
+
+
+@app.get("/api/v1/playbooks/approvals")
+async def list_playbook_approvals_route(
+    status: Optional[str] = None,
+    run_id: Optional[str] = None,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {
+        "items": storage.list_playbook_approvals(status=status, run_id=run_id)
+    }
+
+
+@app.post("/api/v1/playbooks/approvals/{approval_id}/decide")
+async def decide_playbook_approval_route(
+    approval_id: str,
+    body: BridgePlaybookApprovalDecisionBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = await playbook_runtime.submit_approval(
+        approval_id,
+        decision=body.decision,
+        operator=caller.user_id,
+        comment=body.comment,
+    )
+    return {"approval": updated}
+
+
+@app.get("/api/v1/playbooks")
+async def list_playbooks_route(
+    category: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {
+        "items": storage.list_playbooks(category=category, status=status, q=q)
+    }
+
+
+@app.post("/api/v1/playbooks")
+async def create_playbook_route(
+    body: BridgePlaybookSaveBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    created = storage.save_playbook(
+        body.model_dump(exclude_none=True),
+        playbook_id=body.id,
+        operator=caller.user_id,
+    )
+    return JSONResponse(status_code=201, content={"playbook": created})
+
+
+@app.get("/api/v1/playbooks/{playbook_id}")
+async def get_playbook_route(
+    playbook_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    pb = storage.get_playbook(playbook_id)
+    versions = storage.list_playbook_versions(playbook_id)
+    return {"playbook": pb, "versions": versions}
+
+
+@app.put("/api/v1/playbooks/{playbook_id}")
+async def update_playbook_route(
+    playbook_id: str,
+    body: BridgePlaybookPatchBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    updated = storage.save_playbook(
+        body.model_dump(exclude_unset=True),
+        playbook_id=playbook_id,
+        operator=caller.user_id,
+    )
+    return {"playbook": updated}
+
+
+@app.delete("/api/v1/playbooks/{playbook_id}")
+async def delete_playbook_route(
+    playbook_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    storage.delete_playbook(playbook_id)
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/publish")
+async def publish_playbook_route(
+    playbook_id: str,
+    body: BridgePlaybookPublishBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    published = storage.publish_playbook(
+        playbook_id, change_note=body.change_note, operator=caller.user_id
+    )
+    return {"playbook": published}
+
+
+@app.get("/api/v1/playbooks/{playbook_id}/versions")
+async def list_playbook_versions_route(
+    playbook_id: str,
+    _caller: CallerContext = Depends(verify_bridge_caller),
+):
+    return {"items": storage.list_playbook_versions(playbook_id)}
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/run")
+async def run_playbook_route(
+    playbook_id: str,
+    body: BridgePlaybookRunBody,
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    run = await playbook_runtime.start_run(
+        playbook_id,
+        variables=body.variables,
+        trigger_source=body.trigger_source or "manual",
+        idempotency_key=body.idempotency_key,
+        creator_id=caller.user_id,
+    )
+    return JSONResponse(status_code=201, content={"run": run})
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/webhook")
+async def webhook_trigger_playbook_route(
+    playbook_id: str,
+    request: Request,
+    x_idempotency_key: Optional[str] = Header(default=None, alias="X-Idempotency-Key"),
+    caller: CallerContext = Depends(verify_bridge_caller),
+):
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            payload = {"data": payload}
+    except Exception:
+        payload = {}
+    idem = x_idempotency_key or str(payload.get("idempotency_key") or "").strip() or None
+    variables = payload.get("variables") if isinstance(payload.get("variables"), dict) else payload
+    run = await playbook_runtime.start_run(
+        playbook_id,
+        variables=variables,
+        trigger_source="webhook",
+        idempotency_key=idem,
+        creator_id=caller.user_id,
+    )
+    return JSONResponse(status_code=202, content={"run": run})
+
+
+@app.websocket("/ws/v1/playbooks/runs/{run_id}")
+async def ws_playbook_run_stream(
+    websocket: WebSocket,
+    run_id: str,
+    after_seq: int = Query(default=0),
+):
+    headers = {k.lower(): v for k, v in websocket.headers.items()}
+    await websocket.accept()
+    token = headers.get("x-bridge-token", "") or websocket.query_params.get("token", "")
+    if token != bridge_settings.service_token:
+        await websocket.send_json(
+            {
+                "seq": after_seq,
+                "type": "error",
+                "code": ErrorCode.UNAUTHORIZED,
+                "message": "Bridge Playbook WS 服务间鉴权失败",
+            }
+        )
+        await websocket.close(code=1008)
+        return
+    run = storage.get_playbook_run(run_id)
+    if not run:
+        await websocket.send_json(
+            {
+                "seq": after_seq,
+                "type": "error",
+                "code": ErrorCode.NOT_FOUND,
+                "message": f"未找到剧本运行记录: {run_id}",
+            }
+        )
+        await websocket.close(code=1008)
+        return
+
+    q, backlog = playbook_event_bus.subscribe(run_id, after_seq=after_seq)
+    try:
+        steps = storage.list_playbook_step_logs(run_id)
+        if backlog:
+            for ev in backlog:
+                await websocket.send_json(ev)
+        else:
+            for step in steps:
+                if int(step.get("step_seq") or 0) > after_seq:
+                    await websocket.send_json(
+                        {
+                            "seq": step["step_seq"],
+                            "run_id": run_id,
+                            "type": f"step.{step['status']}",
+                            "timestamp": step["started_at"],
+                            "step": step,
+                        }
+                    )
+
+        await websocket.send_json(
+            {
+                "seq": int(run.get("last_seq") or len(steps) or 1),
+                "run_id": run_id,
+                "type": "status",
+                "state": "ready",
+                "status": run.get("status", "running"),
+            }
+        )
+
+        while True:
+            try:
+                ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                await websocket.send_json(ev)
+            except asyncio.TimeoutError:
+                curr = storage.get_playbook_run(run_id)
+                await websocket.send_json(
+                    {
+                        "seq": curr["last_seq"] if curr else 0,
+                        "run_id": run_id,
+                        "type": "ping",
+                        "status": curr["status"] if curr else "unknown",
+                    }
+                )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        playbook_event_bus.unsubscribe(run_id, q)
+

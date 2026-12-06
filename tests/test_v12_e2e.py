@@ -1878,6 +1878,10 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         "/api/v1/swarms?view=archived",
         "/api/v1/swarms/templates",
         "/api/v1/swarms/prefill",
+        "/api/v1/playbooks",
+        "/api/v1/playbooks/capabilities",
+        "/api/v1/playbooks/runs",
+        "/api/v1/playbooks/approvals",
         "/api/v1/providers",
         "/api/v1/runtime/processes",
         "/api/v1/snapshots",
@@ -1890,7 +1894,7 @@ async def tc_i5_all_seven_pages_zero_400_sweep(client: httpx.AsyncClient) -> str
         if r.status_code >= 400:
             bad.append((ep, r.status_code))
     assert not bad, f"Page read endpoints returned 4xx/5xx: {bad}"
-    return f"all {len(endpoints)} read endpoints across 7 unified pages returned 200 (zero 400s)"
+    return f"all {len(endpoints)} read endpoints across 8 unified pages returned 200 (zero 400s)"
 
 
 # ==================== Suite J: Multi-Agent Kanban Swarm Workbench (v2.2) ====================
@@ -2628,12 +2632,300 @@ async def tc_k2_floating_assistant_page_context_sync(client: httpx.AsyncClient) 
     return f"conv={conv_id} page-context turn streamed ({len(full_reply)} chars) & synced to SQLite"
 
 
+# ==================== Suite L: Playbook Orchestration (DBOS Transact v4.0) ====================
+
+
+async def tc_l1_playbook_crud_publish_ai_assist_and_rbac(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+
+    # 1. Verify capabilities catalog (14 node types + agents + gateway_tools + mcp_servers)
+    cap_res = await client.get("/api/v1/playbooks/capabilities")
+    assert cap_res.status_code == 200, cap_res.text
+    caps = cap_res.json()
+    assert len(caps["node_catalog"]) == 14, len(caps["node_catalog"])
+    assert len(caps["agents"]) >= 3 and len(caps["gateway_tools"]) >= 3, caps
+
+    # 2. Verify 2 built-in seed playbook templates exist & are protected against deletion
+    pb_list = (await client.get("/api/v1/playbooks")).json()["items"]
+    pb_ids = {p["id"] for p in pb_list}
+    assert "tpl-pb-high-risk-triage" in pb_ids and "tpl-pb-batch-ioc-hunt" in pb_ids, pb_ids
+
+    del_seed = await client.delete("/api/v1/playbooks/tpl-pb-high-risk-triage")
+    assert del_seed.status_code == 400, (del_seed.status_code, del_seed.text)
+
+    # 3. RBAC guard: readonly role cannot create/publish/run playbooks (403 FORBIDDEN)
+    ro_headers = {"X-Dev-User-Id": "vrf-ro-user", "X-Dev-Role": "readonly"}
+    ro_create = await client.post(
+        "/api/v1/playbooks",
+        headers=ro_headers,
+        json={"name": "vrf-ro-denied", "category": "事件处置", "dsl": {}},
+    )
+    assert ro_create.status_code == 403, ro_create.text
+
+    # 4. AI Assist playbook generation + DAG/AST validation
+    ai_res = await client.post(
+        "/api/v1/playbooks/ai-assist",
+        json={
+            "prompt": "当收到高危 C2 外联告警时，先查询威胁情报网关，再调用 incident-triage 智能体研判，若为 CRITICAL 则挂起人工审批，通过后自动下发防火墙封禁。",
+            "agent": "incident-triage",
+            "auto_save": False,
+        },
+    )
+    assert ai_res.status_code == 200, ai_res.text
+    ai_data = ai_res.json()
+    is_valid = ai_data.get("valid") is True or ai_data.get("validation", {}).get("valid") is True
+    assert is_valid and len(ai_data["dsl"]["nodes"]) >= 5, ai_data
+
+    # 5. Validate endpoint rejects cycle DSL
+    bad_val = await client.post(
+        "/api/v1/playbooks/validate",
+        json={
+            "dsl": {
+                "schema_version": "1.0",
+                "variables": [],
+                "nodes": [
+                    {"id": "n_trig", "type": "trigger_manual", "label": "Start"},
+                    {"id": "n_1", "type": "logic_transform", "label": "A"},
+                    {"id": "n_2", "type": "logic_transform", "label": "B"},
+                ],
+                "edges": [
+                    {"id": "e1", "source": "n_trig", "target": "n_1"},
+                    {"id": "e2", "source": "n_1", "target": "n_2"},
+                    {"id": "e3", "source": "n_2", "target": "n_1"},
+                ],
+            }
+        },
+    )
+    assert bad_val.status_code == 200 and bad_val.json()["valid"] is False, bad_val.text
+
+    # 6. Create custom playbook -> Update -> Publish version snapshot -> Delete
+    pb_id = f"vrf-pb-l1-{uniq}"
+    cr = await client.post(
+        "/api/v1/playbooks",
+        json={
+            "id": pb_id,
+            "name": f"vrf-L1剧本-{uniq}",
+            "description": "L1 CRUD 与版本快照验证",
+            "category": "事件处置",
+            "dsl": ai_data["dsl"],
+            "status": "draft",
+        },
+    )
+    assert cr.status_code == 201, cr.text
+    try:
+        up = await client.put(
+            f"/api/v1/playbooks/{pb_id}",
+            json={"name": f"vrf-L1剧本-已更新-{uniq}", "description": "Updated description"},
+        )
+        assert up.status_code == 200 and up.json()["playbook"]["name"] == f"vrf-L1剧本-已更新-{uniq}"
+
+        pub = await client.post(
+            f"/api/v1/playbooks/{pb_id}/publish",
+            json={"change_note": "vrf L1 release v2"},
+        )
+        assert pub.status_code == 200, pub.text
+        pub_pb = pub.json()["playbook"]
+        assert pub_pb["status"] == "published" and pub_pb["current_version"] >= 2
+
+        vers = await client.get(f"/api/v1/playbooks/{pb_id}/versions")
+        assert vers.status_code == 200 and len(vers.json()["items"]) >= 2
+    finally:
+        dl = await client.delete(f"/api/v1/playbooks/{pb_id}")
+        assert dl.status_code == 200 and dl.json()["deleted"] is True
+
+    return f"14 node catalog, 2 seed templates, RBAC 403 guard, AI assist DAG synthesis, & {pb_id} CRUD/publish verified"
+
+
+async def tc_l2_playbook_dbos_execution_hitl_approval_ws_and_fork_replay(client: httpx.AsyncClient) -> str:
+    uniq = int(time.time() * 1000) % 1000000
+    pb_id = f"vrf-pb-l2-{uniq}"
+
+    # 1. Clone tpl-pb-high-risk-triage as a vrf- playbook so all runs/approvals are isolated
+    seed_pb = (await client.get("/api/v1/playbooks/tpl-pb-high-risk-triage")).json()["playbook"]
+    cr = await client.post(
+        "/api/v1/playbooks",
+        json={
+            "id": pb_id,
+            "name": f"vrf-高危告警封禁审批闭环-{uniq}",
+            "description": "验证 DBOS 持久化执行、HITL 审批挂起唤醒、WS after_seq 补帧与步级 Fork 重放",
+            "category": "事件处置",
+            "dsl": seed_pb["dsl"],
+            "status": "published",
+        },
+    )
+    assert cr.status_code == 201, cr.text
+
+    try:
+        # 2. Trigger run with idempotency_key (dedup check) and CRITICAL severity so it hits HITL approval
+        idem_key = f"vrf-alert-{uniq}"
+        run_req = {
+            "variables": {
+                "alert_id": f"ALT-VRF-{uniq}",
+                "alert_title": "核心网关可疑 C2 外联告警",
+                "src_ip": "198.51.100.77",
+                "severity": "CRITICAL",
+            },
+            "trigger_source": "webhook",
+            "idempotency_key": idem_key,
+        }
+        r1 = await client.post(f"/api/v1/playbooks/{pb_id}/run", json=run_req)
+        assert r1.status_code == 201, r1.text
+        run_id = r1.json()["run"]["id"]
+
+        # Deduplicated repeat request returns the same run_id
+        r2 = await client.post(f"/api/v1/playbooks/{pb_id}/run", json=run_req)
+        assert r2.status_code == 201 and r2.json()["run"]["id"] == run_id
+
+        # 3. Poll until the DBOS workflow suspends at waiting_approval (`DBOS.recv_async`)
+        deadline = time.monotonic() + 25.0
+        waiting_run: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            det_resp = (await client.get(f"/api/v1/playbooks/runs/{run_id}")).json()
+            det = det_resp["run"]
+            if det["status"].lower() in ("waiting_approval", "succeeded", "failed"):
+                waiting_run = det
+                break
+            await asyncio.sleep(0.25)
+        assert waiting_run.get("status", "").lower() == "waiting_approval", waiting_run
+
+        # 4. Find pending approval in Approval Inbox and approve it (`DBOS.send_async`)
+        aprs = (await client.get("/api/v1/playbooks/approvals?status=pending")).json()["items"]
+        target_apr = next((a for a in aprs if a["run_id"] == run_id), None)
+        assert target_apr is not None, f"Pending approval for run {run_id} not found in {aprs}"
+
+        dec_res = await client.post(
+            f"/api/v1/playbooks/approvals/{target_apr['id']}/decide",
+            json={"decision": "approved", "comment": "值班专家确认封禁 198.51.100.77"},
+        )
+        assert dec_res.status_code == 200 and dec_res.json()["approval"]["status"].lower() == "approved", dec_res.text
+
+        # 5. Poll until DBOS workflow wakes up, executes firewall block + archive, and reaches succeeded
+        deadline = time.monotonic() + 25.0
+        completed_resp: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            det_resp = (await client.get(f"/api/v1/playbooks/runs/{run_id}")).json()
+            if det_resp["run"]["status"].lower() in ("succeeded", "failed"):
+                completed_resp = det_resp
+                break
+            await asyncio.sleep(0.25)
+        assert completed_resp.get("run", {}).get("status", "").lower() == "succeeded", completed_resp
+        steps_list = completed_resp.get("steps") or completed_resp.get("run", {}).get("steps", [])
+        step_ids = {s["node_id"]: s["status"].lower() for s in steps_list}
+        assert step_ids.get("n_fw_block") == "succeeded" and step_ids.get("n_archive") == "succeeded", step_ids
+
+        # 6. Verify 1:1 WebSocket stream with after_seq=0 replays monotonic seq events
+        ws_uri = f"{WS_BASE_URL}/ws/v1/playbooks/runs/{run_id}?after_seq=0"
+        replayed_seqs: List[int] = []
+        async with websockets.connect(ws_uri, open_timeout=10) as ws:
+            first_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            if "seq" in first_msg:
+                replayed_seqs.append(int(first_msg["seq"]))
+            for _ in range(25):
+                try:
+                    ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=0.4))
+                    if "seq" in ev and ev.get("type") != "ping":
+                        replayed_seqs.append(int(ev["seq"]))
+                except asyncio.TimeoutError:
+                    break
+        assert len(replayed_seqs) >= 1 and replayed_seqs == sorted(replayed_seqs), replayed_seqs
+
+        # 7. Step Fork Replay (`POST /api/v1/playbooks/runs/{run_id}/fork`)
+        fork_res = await client.post(
+            f"/api/v1/playbooks/runs/{run_id}/fork",
+            json={"start_step": 2},
+        )
+        assert fork_res.status_code == 201, fork_res.text
+        fork_run = fork_res.json()["run"]
+        assert fork_run.get("forked_from_run_id") == run_id and fork_run["forked_from_step"] == 2, fork_run
+    finally:
+        await client.delete(f"/api/v1/playbooks/{pb_id}")
+
+    return f"DBOS run={run_id} waiting_approval -> HITL approved -> succeeded, WS after_seq replay & fork={fork_run['id']} verified"
+
+
+async def tc_l3_playbook_studio_chat_slash_and_scheduled_playbook_e2e(client: httpx.AsyncClient) -> str:
+    h = "ais-dev-preview-check.asia-northeast1.run.app"
+    headers = {"Host": h, "Origin": f"https://{h}", "Referer": f"https://{h}/"}
+
+    # 1. Verify Playbook Studio, Vue Flow Canvas Editor, ChatWorkspace /playbook, FloatingAssistant & ScheduledTaskDrawer Vite modules
+    pb_modules = [
+        "/src/components/playbooks/PlaybookStudioView.vue",
+        "/src/components/playbooks/PlaybookCanvasEditor.vue",
+        "/src/components/ChatWorkspace.vue",
+        "/src/components/FloatingAssistant.vue",
+        "/src/components/tasks/ScheduledTaskDrawer.vue",
+        "/src/components/tasks/ScheduledTaskView.vue",
+        "/src/App.vue",
+    ]
+    bodies: Dict[str, str] = {}
+    for path in pb_modules:
+        r = await client.get(path, headers=headers)
+        assert r.status_code == 200, (path, r.status_code, r.text[:200])
+        bodies[path] = r.text
+
+    assert "VueFlow" in bodies["/src/components/playbooks/PlaybookCanvasEditor.vue"]
+    assert "PlaybookCanvasEditor" in bodies["/src/components/playbooks/PlaybookStudioView.vue"]
+    assert "/playbook" in bodies["/src/components/ChatWorkspace.vue"]
+    assert "aiAssistPlaybook" in bodies["/src/components/ChatWorkspace.vue"]
+    assert "/playbook" in bodies["/src/components/FloatingAssistant.vue"]
+    assert "playbook" in bodies["/src/components/tasks/ScheduledTaskDrawer.vue"]
+    assert "PlaybookStudioView" in bodies["/src/App.vue"]
+
+    # 2. Create a scheduled task with target_type='playbook' targeting tpl-pb-batch-ioc-hunt & trigger it manually
+    uniq = int(time.time() * 1000) % 1000000
+    cr_sched = await client.post(
+        "/api/v1/scheduled-tasks",
+        json={
+            "name": f"vrf-定时批量IoC狩猎剧本-{uniq}",
+            "enabled": True,
+            "target_type": "playbook",
+            "source_mode": "template",
+            "template_id": "tpl-pb-batch-ioc-hunt",
+            "variables": {
+                "hunt_batch_id": "vrf-HUNT-{{DATE}}",
+                "ioc_list": ["198.51.100.77", "203.0.113.88"],
+            },
+            "cron_expr": "0 */4 * * *",
+            "timezone": "Asia/Shanghai",
+            "overlap_policy": "skip",
+        },
+    )
+    assert cr_sched.status_code == 201, cr_sched.text
+    sched = cr_sched.json()["schedule"]
+    sched_id = sched["id"]
+    assert sched["target_type"] == "playbook" and sched["template_id"] == "tpl-pb-batch-ioc-hunt", sched
+
+    try:
+        trig = await client.post(f"/api/v1/scheduled-tasks/{sched_id}/trigger")
+        assert trig.status_code == 200, trig.text
+        run_entry = trig.json()["run"]
+        assert run_entry["status"] == "triggered" and run_entry["target_id"], run_entry
+        pb_run_id = run_entry["target_id"]
+
+        # Poll the triggered batch IoC hunt playbook run (ForEach + Swarm) until succeeded
+        deadline = time.monotonic() + 25.0
+        final_run: Dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            det = (await client.get(f"/api/v1/playbooks/runs/{pb_run_id}")).json()["run"]
+            if det["status"].lower() in ("succeeded", "failed"):
+                final_run = det
+                break
+            await asyncio.sleep(0.25)
+        assert final_run.get("status", "").lower() == "succeeded", final_run
+        foreach_out = final_run.get("context", {}).get("nodes", {}).get("n_foreach_ioc", {})
+        assert foreach_out.get("total") == 2, foreach_out
+    finally:
+        await client.delete(f"/api/v1/scheduled-tasks/{sched_id}")
+
+    return f"loaded {len(pb_modules)} Playbook/VueFlow/Chat/Scheduler modules & verified scheduled playbook trigger ({pb_run_id} ForEach+Swarm succeeded)"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 E2E Verification Suite")
     parser.add_argument(
         "--group",
         default="",
-        help="Comma-separated core domain groups to run: auth,profile,chat,floating-assistant,kb-skill,task,preview,swarms (default: all)",
+        help="Comma-separated core domain groups to run: auth,profile,chat,floating-assistant,kb-skill,task,preview,swarms,playbooks (default: all)",
     )
     parser.add_argument(
         "--case",
@@ -2693,7 +2985,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-I2", "preview", "前端与预览网关", "Preview 域名 Host 放行与全量 Vite 模块无报错加载", tc_i2_preview_host_and_vite_crawl),
         ("TC-I3", "preview", "前端与预览网关", "/@vite/client 无死链 HMR WebSocket 建连校验", tc_i3_vite_client_ws_disabled),
         ("TC-I4", "preview", "前端与预览网关", "反代逐跳头剥离与非 /ws/ 升级 404 防挂起", tc_i4_proxy_headers_and_ws_404_guard),
-        ("TC-I5", "preview", "前端与预览网关", "全部 7 个统一页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
+        ("TC-I5", "preview", "前端与预览网关", "全部 8 个统一页面只读接口零 400 全量巡检", tc_i5_all_seven_pages_zero_400_sweep),
         ("TC-J1", "swarms", "多智能体协作任务", "原生 Kanban Swarm 全用户一致调用、Profile 权限继承、MCP 调用与结构化验收", tc_j1_swarm_native_e2e_and_mcp_readonly),
         ("TC-J2", "swarms", "多智能体协作任务", "Swarm 严格取消锁死防重派发与重试恢复验证", tc_j2_swarm_cancel_lock_and_retry),
         ("TC-J3", "swarms", "多智能体协作任务", "非法 done 汇总卡片新建重试与终态无损归档还原", tc_j3_swarm_invalid_synthesizer_retry_and_archive_restore),
@@ -2702,6 +2994,9 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("TC-J6", "swarms", "多智能体协作任务", "协作任务 1800s 默认超时、模板变量校验与同步阻塞执行 API", tc_j6_swarm_template_variables_and_sync_execute_api),
         ("TC-K1", "floating-assistant", "悬浮助手", "TinyRobot 悬浮助手前端模块与页面上下文抓取模块加载校验", tc_k1_floating_assistant_vite_modules),
         ("TC-K2", "floating-assistant", "悬浮助手", "悬浮助手附带页面上下文消息 1:1 WS 流式交互与同步落盘校验", tc_k2_floating_assistant_page_context_sync),
+        ("TC-L1", "playbooks", "剧本编排中心", "14 类节点目录、2 个内置 SOAR 模板保护、RBAC 越权拦截、AI 对话编排与版本发布快照", tc_l1_playbook_crud_publish_ai_assist_and_rbac),
+        ("TC-L2", "playbooks", "剧本编排中心", "DBOS 持久化执行、HITL 人工审批挂起与唤醒、1:1 WS after_seq 补帧与步级 Fork 重放", tc_l2_playbook_dbos_execution_hitl_approval_ws_and_fork_replay),
+        ("TC-L3", "playbooks", "剧本编排中心", "Vue Flow 画布模块、对话 /playbook 指令与定时任务 target_type=playbook 联动触发闭环", tc_l3_playbook_studio_chat_slash_and_scheduled_playbook_e2e),
     ]
 
     selected_groups = {g.strip() for g in args.group.split(",") if g.strip()}

@@ -14,6 +14,7 @@ import {
 } from 'lucide-vue-next';
 import { platformApi } from '../../api/endpoints';
 import type {
+  PlaybookItem,
   ProfileItem,
   ScheduledTaskItem,
   ScheduleRunItem,
@@ -24,13 +25,14 @@ import ScheduledTaskDrawer from './ScheduledTaskDrawer.vue';
 
 const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
-  (e: 'open-target', targetType: 'single' | 'swarm', targetId: string): void;
+  (e: 'open-target', targetType: 'single' | 'swarm' | 'playbook', targetId: string): void;
 }>();
 
 const schedules = ref<ScheduledTaskItem[]>([]);
 const profiles = ref<ProfileItem[]>([]);
 const singleTemplates = ref<SingleTaskTemplateItem[]>([]);
 const swarmTemplates = ref<SwarmTemplateItem[]>([]);
+const playbooks = ref<PlaybookItem[]>([]);
 const loading = ref(true);
 const loadError = ref('');
 
@@ -42,10 +44,14 @@ const scheduleRuns = ref<ScheduleRunItem[]>([]);
 const loadingRuns = ref(false);
 
 function targetTypeLabel(t: string): string {
+  if (t === 'playbook') return 'SOAR 剧本';
   return t === 'swarm' ? '协作任务' : '单次任务';
 }
 
 function sourceModeLabel(item: ScheduledTaskItem): string {
+  if (item.target_type === 'playbook') {
+    return `剧本绑定 (${item.template_id || '—'})`;
+  }
   if (item.source_mode === 'template') {
     return `模板绑定 (${item.template_id || '—'})`;
   }
@@ -54,12 +60,14 @@ function sourceModeLabel(item: ScheduledTaskItem): string {
 
 function runStatusLabel(s: string | null | undefined): string {
   switch (s) {
+    case 'triggered':
     case 'dispatched':
       return '已派发执行';
     case 'completed':
       return '已完成';
     case 'failed':
       return '触发失败';
+    case 'skipped':
     case 'skipped_overlap':
       return '重入跳过';
     default:
@@ -69,14 +77,16 @@ function runStatusLabel(s: string | null | undefined): string {
 
 async function loadMeta() {
   try {
-    const [profRes, stRes, swRes] = await Promise.all([
+    const [profRes, stRes, swRes, pbRes] = await Promise.all([
       platformApi.listProfiles().catch(() => ({ items: [] })),
       platformApi.listSingleTaskTemplates().catch(() => ({ items: [] })),
       platformApi.listSwarmTemplates().catch(() => ({ items: [] })),
+      platformApi.listPlaybooks().catch(() => ({ items: [] })),
     ]);
     profiles.value = profRes.items;
     singleTemplates.value = stRes.items;
     swarmTemplates.value = swRes.items;
+    playbooks.value = pbRes.items;
   } catch {
     // non-fatal
   }
@@ -461,7 +471,11 @@ onMounted(() => {
               @click="
                 emit(
                   'open-target',
-                  run.target_type === 'swarm' ? 'swarm' : 'single',
+                  run.target_type === 'playbook'
+                    ? 'playbook'
+                    : run.target_type === 'swarm'
+                      ? 'swarm'
+                      : 'single',
                   run.target_id
                 )
               "
@@ -481,6 +495,7 @@ onMounted(() => {
       :profiles="profiles"
       :single-templates="singleTemplates"
       :swarm-templates="swarmTemplates"
+      :playbooks="playbooks"
       @close="drawerOpen = false"
       @saved="handleSaved"
       @toast="(msg, type) => emit('toast', msg, type)"

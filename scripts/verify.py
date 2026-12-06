@@ -33,6 +33,7 @@ BASE_URL = os.getenv("TEST_BASE_URL", "http://127.0.0.1:3000")
 
 SEED_PROFILES = ["incident-triage", "sec-product-ops", "biz-consult"]
 SEED_KBS = ["kb-soc-runbooks", "kb-sec-products", "kb-biz-compliance"]
+SEED_PLAYBOOKS = ["tpl-pb-high-risk-triage", "tpl-pb-batch-ioc-hunt"]
 
 # Lightweight source-to-domain mapping aligned with .verification/features.md
 DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
@@ -148,6 +149,27 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "src/components/tasks/",
         ],
         ["L0", "L1", "L4"],
+    ),
+    (
+        "playbooks",
+        [
+            "backend/main.py",
+            "backend/remote_bridge.py",
+            "backend/mock_bridge.py",
+            "bridge/main.py",
+            "bridge/storage.py",
+            "bridge/scheduler_service.py",
+            "bridge/playbook_dsl.py",
+            "bridge/playbook_steps.py",
+            "bridge/playbook_ai_tools.py",
+            "bridge/playbook_runtime.py",
+            "src/api/endpoints.ts",
+            "src/components/playbooks/",
+            "src/components/ChatWorkspace.vue",
+            "src/components/FloatingAssistant.vue",
+            "src/components/tasks/",
+        ],
+        ["L0", "L1", "L3", "L4"],
     ),
     (
         "kb-skill",
@@ -595,6 +617,9 @@ def cmd_cleanup() -> int:
         "schedule_runs": 0,
         "swarms": 0,
         "swarm_templates": 0,
+        "playbooks": 0,
+        "playbook_runs": 0,
+        "playbook_approvals": 0,
         "shared_skills": 0,
         "kbs": 0,
         "kb_docs": 0,
@@ -632,8 +657,8 @@ def cmd_cleanup() -> int:
             f.unlink(missing_ok=True)
             removed["shared_skills"] += 1
 
-    # 3. Clean vrf- records in SQLite without ever touching default seed KBs/profiles
-    seed_check: Dict[str, Any] = {"profiles_ok": False, "kbs_ok": False}
+    # 3. Clean vrf- records in SQLite without ever touching default seed KBs/profiles/playbooks
+    seed_check: Dict[str, Any] = {"profiles_ok": False, "kbs_ok": False, "playbooks_ok": False}
     if DB_PATH.exists():
         conn = sqlite3.connect(str(DB_PATH))
         try:
@@ -777,9 +802,73 @@ def cmd_cleanup() -> int:
                     )
                 kb_ids = {k.get("id") for k in kept_kbs}
                 seed_check["kbs_ok"] = set(SEED_KBS).issubset(kb_ids)
+
+            # Clean vrf- playbooks, playbook_versions, playbook_runs, playbook_step_logs, playbook_approvals
+            has_pb_tbl = cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='playbooks'"
+            ).fetchone()
+            if has_pb_tbl:
+                cur.execute(
+                    "SELECT id FROM playbooks WHERE (id LIKE 'vrf-%' OR name LIKE 'vrf-%') AND id NOT IN (?, ?)",
+                    tuple(SEED_PLAYBOOKS),
+                )
+                vrf_pb_ids = [r[0] for r in cur.fetchall()]
+                has_pbr_tbl = cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='playbook_runs'"
+                ).fetchone()
+                vrf_run_ids: List[str] = []
+                if has_pbr_tbl:
+                    if vrf_pb_ids:
+                        ph = ",".join("?" for _ in vrf_pb_ids)
+                        cur.execute(
+                            f"SELECT id FROM playbook_runs WHERE id LIKE 'vrf-%' OR idempotency_key LIKE 'vrf-%' OR playbook_id LIKE 'vrf-%' OR playbook_id IN ({ph})",
+                            vrf_pb_ids,
+                        )
+                    else:
+                        cur.execute(
+                            "SELECT id FROM playbook_runs WHERE id LIKE 'vrf-%' OR idempotency_key LIKE 'vrf-%' OR playbook_id LIKE 'vrf-%'"
+                        )
+                    vrf_run_ids = [r[0] for r in cur.fetchall()]
+                if vrf_run_ids:
+                    rph = ",".join("?" for _ in vrf_run_ids)
+                    cur.execute(f"DELETE FROM playbook_approvals WHERE run_id IN ({rph}) OR id LIKE 'vrf-%'", vrf_run_ids)
+                    removed["playbook_approvals"] += max(0, cur.rowcount)
+                    cur.execute(f"DELETE FROM playbook_step_logs WHERE run_id IN ({rph})", vrf_run_ids)
+                    cur.execute(f"DELETE FROM playbook_runs WHERE id IN ({rph})", vrf_run_ids)
+                    removed["playbook_runs"] += max(0, cur.rowcount)
+                if vrf_pb_ids:
+                    pph = ",".join("?" for _ in vrf_pb_ids)
+                    cur.execute(f"DELETE FROM playbook_versions WHERE playbook_id IN ({pph})", vrf_pb_ids)
+                    cur.execute(f"DELETE FROM playbooks WHERE id IN ({pph})", vrf_pb_ids)
+                    removed["playbooks"] += max(0, cur.rowcount)
+                cur.execute("SELECT id FROM playbooks")
+                pb_ids = {r[0] for r in cur.fetchall()}
+                seed_check["playbooks_ok"] = set(SEED_PLAYBOOKS).issubset(pb_ids)
+            else:
+                seed_check["playbooks_ok"] = True
+
             conn.commit()
         finally:
             conn.close()
+
+    # Clean vrf- DBOS workflow records in dbos_playbooks.sqlite if present
+    dbos_db = BRIDGE_DATA_DIR / "dbos_playbooks.sqlite"
+    if dbos_db.exists():
+        try:
+            dconn = sqlite3.connect(str(dbos_db))
+            try:
+                dcur = dconn.cursor()
+                for tbl in ("operation_outputs", "workflow_events", "streams", "workflow_status"):
+                    has_t = dcur.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)
+                    ).fetchone()
+                    if has_t:
+                        dcur.execute(f"DELETE FROM {tbl} WHERE workflow_uuid LIKE '%vrf-%'")
+                dconn.commit()
+            finally:
+                dconn.close()
+        except Exception:
+            pass
 
     # Verify seed profiles & static Distribution catalog still exist intact on disk
     seed_check["profiles_ok"] = all((profiles_dir / p).is_dir() for p in SEED_PROFILES)
@@ -796,7 +885,12 @@ def cmd_cleanup() -> int:
         )
     )
 
-    ok = seed_check["profiles_ok"] and seed_check["kbs_ok"] and seed_check["catalog_ok"]
+    ok = (
+        seed_check["profiles_ok"]
+        and seed_check["kbs_ok"]
+        and seed_check["catalog_ok"]
+        and seed_check["playbooks_ok"]
+    )
     report = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "passed": ok,

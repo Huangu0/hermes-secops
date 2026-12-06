@@ -3079,6 +3079,15 @@ class MockBridgeStore:
                     trigger_source="schedule",
                 )
             target_id = task["task_id"]
+        elif sched["target_type"] == "playbook":
+            pb_id = str(sched.get("template_id") or (sched.get("custom_payload") or {}).get("playbook_id") or "tpl-pb-high-risk-triage")
+            run = self.start_mock_playbook_run(
+                pb_id,
+                variables=rendered_vars,
+                trigger_source="schedule",
+                operator=f"schedule:{sched['id']}",
+            )
+            target_id = run["id"]
         else:
             if sched["source_mode"] == "template":
                 swarm = self.create_mock_swarm(
@@ -3126,6 +3135,377 @@ class MockBridgeStore:
         sched["last_target_id"] = target_id
         return copy.deepcopy(run_rec), copy.deepcopy(sched)
 
+    # ==================== Playbook Orchestration Mock Parity (v4.0) ====================
+
+    def _ensure_mock_playbooks(self) -> None:
+        if hasattr(self, "playbooks") and self.playbooks:
+            return
+        from bridge.playbook_dsl import get_builtin_playbook_templates
+
+        now = _now_iso()
+        self.playbooks: Dict[str, Dict[str, Any]] = {}
+        self.playbook_versions: Dict[str, List[Dict[str, Any]]] = {}
+        self.playbook_runs: Dict[str, Dict[str, Any]] = {}
+        self.playbook_step_logs: Dict[str, List[Dict[str, Any]]] = {}
+        self.playbook_approvals: Dict[str, Dict[str, Any]] = {}
+        for tpl in get_builtin_playbook_templates():
+            dsl = copy.deepcopy(tpl["dsl"])
+            self.playbooks[tpl["id"]] = {
+                "id": tpl["id"],
+                "name": tpl["name"],
+                "category": tpl["category"],
+                "description": tpl["description"],
+                "is_builtin": bool(tpl.get("is_builtin", True)),
+                "status": tpl.get("status", "published"),
+                "current_version": 1,
+                "dsl": dsl,
+                "node_count": len(dsl.get("nodes") or []),
+                "edge_count": len(dsl.get("edges") or []),
+                "creator_id": "system",
+                "created_at": now,
+                "updated_at": now,
+            }
+            self.playbook_versions[tpl["id"]] = [
+                {
+                    "id": f"pbv-{tpl['id']}-v1",
+                    "playbook_id": tpl["id"],
+                    "version": 1,
+                    "dsl": copy.deepcopy(dsl),
+                    "change_note": "系统内置标准 SOC 剧本基线 v1",
+                    "published_by": "system",
+                    "published_at": now,
+                }
+            ]
+
+    def get_playbook_capabilities(self) -> Dict[str, Any]:
+        from bridge.playbook_dsl import NODE_CATALOG
+
+        mcp_list: List[Dict[str, Any]] = []
+        seen_mcp: set[str] = set()
+        for prof in self.profiles.values():
+            for m in prof.get("mcp_servers") or []:
+                mid = str(m.get("id") or "")
+                if mid and mid not in seen_mcp:
+                    seen_mcp.add(mid)
+                    mcp_list.append(
+                        {
+                            "id": mid,
+                            "name": m.get("name") or mid,
+                            "target": m.get("target") or "",
+                            "status": m.get("status") or "connected",
+                        }
+                    )
+
+        return {
+            "node_catalog": NODE_CATALOG,
+            "agents": [
+                {
+                    "id": p.get("name"),
+                    "name": p.get("name"),
+                    "display_name": p.get("display_name") or p.get("name"),
+                    "description": p.get("description") or "",
+                    "enabled_toolsets": p.get("enabled_toolsets", []),
+                    "gateway_tools": p.get("gateway_tools", []),
+                }
+                for p in self.list_enabled_agents()
+            ],
+            "gateway_tools": [
+                {
+                    "name": t.get("id") or t.get("name"),
+                    "desc": t.get("description") or t.get("desc") or "",
+                    "risk_level": t.get("risk_level") or "low",
+                }
+                for t in self.toolsets_metadata
+            ],
+            "mcp_servers": mcp_list,
+        }
+
+    def ai_assist_playbook(
+        self, payload: Dict[str, Any], user: Optional[Any] = None
+    ) -> Dict[str, Any]:
+        from bridge.playbook_ai_tools import _synthesize_playbook_dsl
+        from bridge.playbook_dsl import validate_playbook_dsl
+
+        synthesized = _synthesize_playbook_dsl(
+            str(payload.get("prompt") or ""),
+            payload.get("current_dsl"),
+        )
+        parsed, errors = validate_playbook_dsl(synthesized["dsl"])
+        valid = len(errors) == 0 and parsed is not None
+        dsl_out = parsed.model_dump() if parsed else synthesized["dsl"]
+        return {
+            **synthesized,
+            "dsl": dsl_out,
+            "valid": valid,
+            "errors": errors,
+            "validation": {
+                "valid": valid,
+                "errors": errors,
+                "node_count": len(dsl_out.get("nodes") or []),
+                "edge_count": len(dsl_out.get("edges") or []),
+            },
+        }
+
+    def list_playbooks(
+        self,
+        *,
+        category: Optional[str] = None,
+        status: Optional[str] = None,
+        q: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        self._ensure_mock_playbooks()
+        items = list(self.playbooks.values())
+        if category:
+            items = [x for x in items if x["category"] == category]
+        if status:
+            items = [x for x in items if x["status"] == status]
+        if q:
+            kw = q.strip().lower()
+            items = [
+                x
+                for x in items
+                if kw in x["id"].lower()
+                or kw in x["name"].lower()
+                or kw in x["description"].lower()
+            ]
+        return copy.deepcopy(items)
+
+    def get_playbook(self, playbook_id: str) -> Dict[str, Any]:
+        self._ensure_mock_playbooks()
+        slug = (playbook_id or "").strip().lower()
+        pb = self.playbooks.get(slug)
+        if not pb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本 [{slug}]")
+        return copy.deepcopy(pb)
+
+    def save_playbook(
+        self,
+        payload: Dict[str, Any],
+        *,
+        playbook_id: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        from bridge.playbook_dsl import validate_playbook_dsl
+
+        self._ensure_mock_playbooks()
+        slug = (playbook_id or payload.get("id") or f"pb-{uuid.uuid4().hex[:8]}").strip().lower()
+        existing = self.playbooks.get(slug)
+        merged = {**(existing or {}), **payload}
+        name = str(merged.get("name") or "").strip()[:80]
+        if not name:
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "剧本名称不能为空")
+        raw_dsl = merged.get("dsl")
+        if not isinstance(raw_dsl, dict):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, "剧本 DSL 必须为 JSON 对象")
+        parsed, errors = validate_playbook_dsl(raw_dsl)
+        if errors or parsed is None:
+            raise_api_error(
+                400,
+                ErrorCode.BAD_REQUEST,
+                f"剧本 DSL 拓扑校验未通过：{'; '.join(errors[:3])}",
+                detail={"errors": errors},
+            )
+        norm_dsl = parsed.model_dump()
+        now = _now_iso()
+        rec = {
+            "id": slug,
+            "name": name,
+            "category": str(merged.get("category") or "事件处置"),
+            "description": str(merged.get("description") or ""),
+            "is_builtin": bool(existing["is_builtin"]) if existing else False,
+            "status": str(merged.get("status") or (existing["status"] if existing else "draft")),
+            "current_version": int(existing["current_version"]) if existing else 1,
+            "dsl": norm_dsl,
+            "node_count": len(norm_dsl.get("nodes") or []),
+            "edge_count": len(norm_dsl.get("edges") or []),
+            "creator_id": existing["creator_id"] if existing else operator,
+            "created_at": existing["created_at"] if existing else now,
+            "updated_at": now,
+        }
+        self.playbooks[slug] = rec
+        if slug not in self.playbook_versions:
+            self.playbook_versions[slug] = [
+                {
+                    "id": f"pbv-{slug}-v1",
+                    "playbook_id": slug,
+                    "version": 1,
+                    "dsl": copy.deepcopy(norm_dsl),
+                    "change_note": str(payload.get("change_note") or "初始版本创建"),
+                    "published_by": operator,
+                    "published_at": now,
+                }
+            ]
+        return copy.deepcopy(rec)
+
+    def publish_playbook(
+        self, playbook_id: str, *, change_note: str = "", operator: str = "admin"
+    ) -> Dict[str, Any]:
+        self._ensure_mock_playbooks()
+        pb = self.playbooks.get((playbook_id or "").strip().lower())
+        if not pb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本 [{playbook_id}]")
+        next_v = int(pb.get("current_version") or 1) + 1
+        now = _now_iso()
+        pb["status"] = "published"
+        pb["current_version"] = next_v
+        pb["updated_at"] = now
+        self.playbook_versions.setdefault(pb["id"], []).insert(
+            0,
+            {
+                "id": f"pbv-{pb['id']}-v{next_v}",
+                "playbook_id": pb["id"],
+                "version": next_v,
+                "dsl": copy.deepcopy(pb["dsl"]),
+                "change_note": change_note or f"发布版本 v{next_v}",
+                "published_by": operator,
+                "published_at": now,
+            },
+        )
+        return copy.deepcopy(pb)
+
+    def delete_playbook(self, playbook_id: str) -> bool:
+        self._ensure_mock_playbooks()
+        slug = (playbook_id or "").strip().lower()
+        pb = self.playbooks.get(slug)
+        if not pb:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本 [{slug}]")
+        if pb.get("is_builtin"):
+            raise_api_error(400, ErrorCode.BAD_REQUEST, f"系统内置基准剧本 [{slug}] 不可删除")
+        self.playbooks.pop(slug, None)
+        self.playbook_versions.pop(slug, None)
+        return True
+
+    def start_mock_playbook_run(
+        self,
+        playbook_id: str,
+        *,
+        variables: Optional[Dict[str, Any]] = None,
+        trigger_source: str = "manual",
+        idempotency_key: Optional[str] = None,
+        operator: str = "admin",
+    ) -> Dict[str, Any]:
+        self._ensure_mock_playbooks()
+        if idempotency_key:
+            for r in self.playbook_runs.values():
+                if r.get("idempotency_key") == idempotency_key:
+                    return copy.deepcopy(r)
+        pb = self.get_playbook(playbook_id)
+        run_id = f"pbrun-{uuid.uuid4().hex[:10]}"
+        now = _now_iso()
+        nodes = pb["dsl"].get("nodes") or []
+        steps: List[Dict[str, Any]] = []
+        has_approval = any(n.get("type") == "logic_approval" for n in nodes)
+        status = "waiting_approval" if has_approval else "succeeded"
+        curr_node: Optional[str] = None
+        for idx, n in enumerate(nodes, start=1):
+            ntype = n.get("type")
+            if ntype == "logic_approval":
+                curr_node = n["id"]
+                steps.append(
+                    {
+                        "id": f"pbsl-{run_id}-{idx}-{n['id']}",
+                        "run_id": run_id,
+                        "step_seq": idx,
+                        "node_id": n["id"],
+                        "node_type": ntype,
+                        "node_label": n.get("label") or n["id"],
+                        "status": "waiting_approval",
+                        "input": n.get("config") or {},
+                        "output": {},
+                        "error_message": None,
+                        "duration_ms": 12,
+                        "started_at": now,
+                        "finished_at": None,
+                    }
+                )
+                apr_id = f"pbapr-{run_id}-{n['id']}"
+                self.playbook_approvals[apr_id] = {
+                    "id": apr_id,
+                    "run_id": run_id,
+                    "playbook_id": pb["id"],
+                    "playbook_name": pb["name"],
+                    "node_id": n["id"],
+                    "node_label": n.get("label") or n["id"],
+                    "action_summary": str((n.get("config") or {}).get("action_summary") or "请确认高危安全处置动作"),
+                    "evidence": {"variables": variables or {}},
+                    "status": "pending",
+                    "assignee_role": "platform_admin",
+                    "sla_timeout_sec": 1800,
+                    "decided_by": None,
+                    "decision_comment": None,
+                    "created_at": now,
+                    "decided_at": None,
+                }
+                break
+            steps.append(
+                {
+                    "id": f"pbsl-{run_id}-{idx}-{n['id']}",
+                    "run_id": run_id,
+                    "step_seq": idx,
+                    "node_id": n["id"],
+                    "node_type": ntype,
+                    "node_label": n.get("label") or n["id"],
+                    "status": "succeeded",
+                    "input": n.get("config") or {},
+                    "output": {"status": "ok", "node_id": n["id"]},
+                    "error_message": None,
+                    "duration_ms": 35,
+                    "started_at": now,
+                    "finished_at": now,
+                }
+            )
+        run_rec = {
+            "id": run_id,
+            "playbook_id": pb["id"],
+            "playbook_name": pb["name"],
+            "version": pb["current_version"],
+            "trigger_source": trigger_source,
+            "trigger_payload": variables or {},
+            "status": status,
+            "current_node_id": curr_node,
+            "context": {"vars": variables or {}, "steps": {}},
+            "error_code": None,
+            "error_message": None,
+            "forked_from_run_id": None,
+            "forked_from_step": None,
+            "idempotency_key": idempotency_key,
+            "creator_id": operator,
+            "started_at": now,
+            "finished_at": None if status == "waiting_approval" else now,
+            "last_seq": len(steps),
+        }
+        self.playbook_runs[run_id] = run_rec
+        self.playbook_step_logs[run_id] = steps
+        return copy.deepcopy(run_rec)
+
+    def decide_mock_playbook_approval(
+        self,
+        approval_id: str,
+        *,
+        decision: str,
+        operator: str = "admin",
+        comment: str = "",
+    ) -> Dict[str, Any]:
+        self._ensure_mock_playbooks()
+        apr = self.playbook_approvals.get(approval_id)
+        if not apr:
+            raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到审批单 [{approval_id}]")
+        if apr["status"] != "pending":
+            raise_api_error(409, ErrorCode.CONFLICT, f"审批单 [{approval_id}] 已处理")
+        norm = "approved" if decision in ("approve", "approved") else "rejected"
+        now = _now_iso()
+        apr["status"] = norm
+        apr["decided_by"] = operator
+        apr["decision_comment"] = comment
+        apr["decided_at"] = now
+        run = self.playbook_runs.get(apr["run_id"])
+        if run:
+            run["status"] = "succeeded"
+            run["current_node_id"] = None
+            run["finished_at"] = now
+        return copy.deepcopy(apr)
+
 
 mock_bridge = MockBridgeStore()
+
 

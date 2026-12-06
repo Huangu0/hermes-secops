@@ -29,6 +29,7 @@ import {
   User,
   Wrench,
 } from 'lucide-vue-next';
+import { platformApi } from '../api/endpoints';
 import {
   captureCurrentPageContext,
   getQuickPromptsForView,
@@ -36,7 +37,7 @@ import {
   type CapturedPageContext,
 } from '../services/pageContext';
 import { useChatSessionStore } from '../stores/chatSessionStore';
-import type { ViewId } from '../types';
+import type { PendingPlaybookLaunch, ViewId } from '../types';
 import MessageContent from './MessageContent.vue';
 
 const props = defineProps<{
@@ -46,6 +47,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-chat-view'): void;
+  (e: 'promote-playbook', launch: PendingPlaybookLaunch): void;
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
 }>();
 
@@ -198,6 +200,33 @@ async function handleCreateNewSession() {
 async function handleSendMessage(customPrompt?: string, forceAttachContext?: boolean) {
   const text = (typeof customPrompt === 'string' ? customPrompt : inputText.value).trim();
   if (!text) return;
+
+  if (/^\/playbook(\s+|$)/i.test(text)) {
+    const pbGoal =
+      text.replace(/^\/playbook\s*/i, '').trim() ||
+      capturedContext.value?.excerpt ||
+      '请编排高危告警自动化研判与人工审批封禁剧本';
+    try {
+      const res = await platformApi.aiAssistPlaybook({
+        prompt: pbGoal,
+        agent: store.activeAgent.value?.name || 'incident-triage',
+        auto_save: false,
+      });
+      inputText.value = '';
+      senderRef.value?.clear();
+      emit('promote-playbook', {
+        action: 'ai-draft',
+        draftName: res.name,
+        draftCategory: res.category,
+        draftDescription: res.description,
+        draftDsl: res.dsl,
+      });
+      closeAssistant();
+    } catch (err) {
+      emit('toast', err instanceof Error ? err.message : 'AI 编排剧本失败', 'warn');
+    }
+    return;
+  }
 
   const shouldAttach =
     typeof forceAttachContext === 'boolean'

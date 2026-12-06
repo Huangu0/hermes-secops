@@ -1,6 +1,7 @@
 export type ViewId =
   | 'chat'
   | 'tasks'
+  | 'playbooks'
   | 'agents'
   | 'skills'
   | 'tools'
@@ -919,10 +920,10 @@ export interface ScheduledTaskItem {
   name: string;
   description: string;
   enabled: boolean;
-  target_type: 'single' | 'swarm';
+  target_type: 'single' | 'swarm' | 'playbook';
   source_mode: 'template' | 'custom';
   template_id: string | null;
-  variables: Record<string, string>;
+  variables: Record<string, unknown>;
   custom_payload: Record<string, unknown>;
   cron_expr: string;
   timezone: string;
@@ -930,9 +931,10 @@ export interface ScheduledTaskItem {
   timeout_sec: number;
   next_run_at: string | null;
   last_run_at: string | null;
-  last_run_status: string | null;
+  last_status?: string | null;
+  last_run_status?: string | null;
   last_target_id: string | null;
-  running_run_id: string | null;
+  running_run_id?: string | null;
   creator_id: string;
   created_at: string;
   updated_at: string;
@@ -942,10 +944,10 @@ export interface ScheduledTaskPayload {
   name: string;
   description?: string;
   enabled?: boolean;
-  target_type: 'single' | 'swarm';
+  target_type: 'single' | 'swarm' | 'playbook';
   source_mode: 'template' | 'custom';
   template_id?: string | null;
-  variables?: Record<string, string>;
+  variables?: Record<string, unknown>;
   custom_payload?: Record<string, unknown>;
   cron_expr: string;
   timezone?: string;
@@ -958,13 +960,205 @@ export type ScheduledTaskPatchPayload = Partial<ScheduledTaskPayload>;
 export interface ScheduleRunItem {
   id: string;
   schedule_id: string;
-  trigger_mode: 'cron' | 'manual' | string;
-  target_type: 'single' | 'swarm' | string;
+  trigger_mode: 'cron' | 'manual' | 'scheduled' | string;
+  target_type: 'single' | 'swarm' | 'playbook' | string;
   target_id: string | null;
-  status: 'dispatched' | 'completed' | 'failed' | 'skipped_overlap' | string;
-  error_message: string;
+  status: 'triggered' | 'dispatched' | 'completed' | 'failed' | 'skipped' | 'skipped_overlap' | string;
+  rendered_variables?: Record<string, unknown>;
+  error_message: string | null;
   triggered_at: string;
+  finished_at?: string | null;
+}
+
+// ==================== Playbook Orchestration (v4.0 — DBOS Transact) ====================
+
+export type PlaybookNodeType =
+  | 'trigger_manual'
+  | 'trigger_webhook'
+  | 'trigger_schedule'
+  | 'logic_condition'
+  | 'logic_parallel'
+  | 'logic_foreach'
+  | 'logic_approval'
+  | 'logic_delay'
+  | 'logic_transform'
+  | 'custom_http'
+  | 'custom_mcp'
+  | 'custom_script'
+  | 'agent_single'
+  | 'agent_swarm';
+
+export interface PlaybookVariableDef {
+  key: string;
+  label: string;
+  type: 'string' | 'number' | 'boolean' | 'array' | 'object';
+  required: boolean;
+  default_value?: unknown;
+  description?: string;
+}
+
+export interface PlaybookNodePosition {
+  x: number;
+  y: number;
+}
+
+export interface PlaybookNode {
+  id: string;
+  type: PlaybookNodeType;
+  label: string;
+  position: PlaybookNodePosition;
+  config: Record<string, unknown>;
+}
+
+export interface PlaybookEdge {
+  id: string;
+  source: string;
+  target: string;
+  source_handle?: string | null;
+  label?: string | null;
+}
+
+export interface PlaybookDSL {
+  schema_version: string;
+  variables: PlaybookVariableDef[];
+  nodes: PlaybookNode[];
+  edges: PlaybookEdge[];
+}
+
+export interface PlaybookItem {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  is_builtin: boolean;
+  status: 'draft' | 'published' | 'disabled' | string;
+  current_version: number;
+  dsl: PlaybookDSL;
+  node_count: number;
+  edge_count: number;
+  creator_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlaybookVersionItem {
+  id: string;
+  playbook_id: string;
+  version: number;
+  dsl: PlaybookDSL;
+  change_note: string;
+  published_by: string;
+  published_at: string;
+}
+
+export interface PlaybookNodeCatalogItem {
+  type: PlaybookNodeType;
+  category: 'trigger' | 'logic' | 'custom' | 'agent' | string;
+  label: string;
+  description: string;
+  default_config: Record<string, unknown>;
+}
+
+export interface PlaybookCapabilitiesPayload {
+  node_catalog: PlaybookNodeCatalogItem[];
+  agents: Array<{
+    name: string;
+    display_name: string;
+    description: string;
+    enabled_toolsets: string[];
+    gateway_tools: string[];
+  }>;
+  gateway_tools: Array<{
+    name: string;
+    desc: string;
+    risk_level: string;
+  }>;
+  mcp_servers: Array<{
+    id: string;
+    name: string;
+    target: string;
+    status: string;
+  }>;
+}
+
+export interface PlaybookRunItem {
+  id: string;
+  playbook_id: string;
+  playbook_name: string;
+  version: number;
+  trigger_source: 'manual' | 'webhook' | 'schedule' | 'fork' | string;
+  trigger_payload: Record<string, unknown>;
+  status: 'queued' | 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'cancelled' | string;
+  current_node_id: string | null;
+  context: Record<string, unknown>;
+  error_code: string | null;
+  error_message: string | null;
+  forked_from_run_id: string | null;
+  forked_from_step: number | null;
+  idempotency_key: string | null;
+  creator_id: string;
+  started_at: string;
+  finished_at: string | null;
+  last_seq: number;
+}
+
+export interface PlaybookStepLogItem {
+  id: string;
+  run_id: string;
+  step_seq: number;
+  node_id: string;
+  node_type: PlaybookNodeType | string;
+  node_label: string;
+  status: 'running' | 'waiting_approval' | 'succeeded' | 'failed' | 'skipped' | string;
+  input: Record<string, unknown>;
+  output: Record<string, unknown>;
+  error_message: string | null;
+  duration_ms: number;
+  started_at: string;
   finished_at: string | null;
 }
+
+export interface PlaybookApprovalItem {
+  id: string;
+  run_id: string;
+  playbook_id: string;
+  playbook_name: string;
+  node_id: string;
+  node_label: string;
+  action_summary: string;
+  evidence: Record<string, unknown>;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | string;
+  assignee_role: string;
+  sla_timeout_sec: number;
+  decided_by: string | null;
+  decision_comment: string | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface PlaybookAiAssistResponse {
+  name: string;
+  category: string;
+  description: string;
+  dsl: PlaybookDSL;
+  validation: {
+    valid: boolean;
+    errors: string[];
+  };
+  explanation: string;
+  saved_playbook?: PlaybookItem | null;
+}
+
+export interface PendingPlaybookLaunch {
+  action?: 'open' | 'ai-draft' | 'run-detail' | 'approvals';
+  playbookId?: string;
+  runId?: string;
+  draftName?: string;
+  draftCategory?: string;
+  draftDescription?: string;
+  draftDsl?: PlaybookDSL;
+  prompt?: string;
+}
+
 
 

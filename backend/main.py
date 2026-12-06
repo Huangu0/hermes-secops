@@ -19,7 +19,12 @@ from backend.platform_deps import (
     require_platform_admin,
     resolve_deeplink_context,
 )
-from backend.remote_bridge import proxy_rest, proxy_sse, proxy_ws_1to1
+from backend.remote_bridge import (
+    proxy_playbook_ws_1to1,
+    proxy_rest,
+    proxy_sse,
+    proxy_ws_1to1,
+)
 
 app = FastAPI(
     title="Hermes SecOps Platform Backend (v1.2)",
@@ -1752,3 +1757,422 @@ async def list_scheduled_task_runs(
     if schedule_id not in mock_bridge.scheduled_tasks:
         raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到定时任务 [{schedule_id}]")
     return {"items": mock_bridge.schedule_runs.get(schedule_id, [])[:limit]}
+
+
+# ==================== 12. Playbook Orchestration (v4.0 — DBOS Transact) ====================
+
+
+class PlaybookSaveBody(BaseModel):
+    id: Optional[str] = None
+    name: str
+    category: str = "事件处置"
+    description: str = ""
+    status: str = "draft"
+    dsl: Dict[str, Any]
+    change_note: str = ""
+
+
+class PlaybookPatchBody(BaseModel):
+    name: Optional[str] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+    status: Optional[str] = None
+    dsl: Optional[Dict[str, Any]] = None
+    change_note: Optional[str] = None
+
+
+class PlaybookPublishBody(BaseModel):
+    change_note: str = ""
+
+
+class PlaybookValidateBody(BaseModel):
+    dsl: Dict[str, Any]
+
+
+class PlaybookAiAssistBody(BaseModel):
+    prompt: str
+    agent: str = "incident-triage"
+    current_dsl: Optional[Dict[str, Any]] = None
+    playbook_id: Optional[str] = None
+    auto_save: bool = False
+    playbook_name: Optional[str] = None
+    category: str = "事件处置"
+
+
+class PlaybookRunBody(BaseModel):
+    variables: Dict[str, Any] = {}
+    trigger_source: str = "manual"
+    idempotency_key: Optional[str] = None
+
+
+class PlaybookForkBody(BaseModel):
+    start_step: int = 1
+
+
+class PlaybookApprovalDecisionBody(BaseModel):
+    decision: str
+    comment: str = ""
+
+
+@app.get("/api/v1/playbooks/capabilities")
+async def get_playbook_capabilities_api(
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks/capabilities", user)
+    return mock_bridge.get_playbook_capabilities()
+
+
+@app.post("/api/v1/playbooks/ai-assist")
+async def ai_assist_playbook_api(
+    request: Request,
+    body: PlaybookAiAssistBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks/ai-assist", user, timeout_sec=180.0)
+    from bridge.playbook_ai_tools import _synthesize_playbook_dsl
+    from bridge.playbook_dsl import validate_playbook_dsl
+
+    syn = _synthesize_playbook_dsl(body.prompt, body.current_dsl)
+    parsed, errors = validate_playbook_dsl(syn["dsl"])
+    saved = None
+    if body.auto_save and parsed:
+        saved = mock_bridge.save_playbook(
+            {
+                "id": body.playbook_id,
+                "name": body.playbook_name or syn["name"],
+                "category": body.category or syn["category"],
+                "description": syn["description"],
+                "status": "draft",
+                "dsl": parsed.model_dump(),
+            },
+            playbook_id=body.playbook_id,
+            operator=user.user_id,
+        )
+    return {
+        "name": body.playbook_name or syn["name"],
+        "category": body.category or syn["category"],
+        "description": syn["description"],
+        "dsl": parsed.model_dump() if parsed else syn["dsl"],
+        "validation": {"valid": len(errors) == 0, "errors": errors},
+        "explanation": "已根据安全运营需求生成剧本 DAG 拓扑。",
+        "saved_playbook": saved,
+    }
+
+
+@app.post("/api/v1/playbooks/validate")
+async def validate_playbook_api(
+    request: Request,
+    body: PlaybookValidateBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks/validate", user)
+    from bridge.playbook_dsl import validate_playbook_dsl
+
+    parsed, errors = validate_playbook_dsl(body.dsl)
+    return {
+        "valid": len(errors) == 0 and parsed is not None,
+        "errors": errors,
+        "normalized_dsl": parsed.model_dump() if parsed else None,
+    }
+
+
+@app.get("/api/v1/playbooks/runs")
+async def list_playbook_runs_api(
+    request: Request,
+    playbook_id: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks/runs", user)
+    mock_bridge._ensure_mock_playbooks()
+    items = list(mock_bridge.playbook_runs.values())
+    if playbook_id:
+        items = [x for x in items if x["playbook_id"] == playbook_id]
+    if status:
+        items = [x for x in items if x["status"] == status]
+    items.sort(key=lambda x: x["started_at"], reverse=True)
+    return {"items": items[:limit]}
+
+
+@app.get("/api/v1/playbooks/runs/{run_id}")
+async def get_playbook_run_detail_api(
+    request: Request,
+    run_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}", user)
+    mock_bridge._ensure_mock_playbooks()
+    run = mock_bridge.playbook_runs.get(run_id)
+    if not run:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
+    steps = mock_bridge.playbook_step_logs.get(run_id, [])
+    approvals = [a for a in mock_bridge.playbook_approvals.values() if a["run_id"] == run_id]
+    return {"run": run, "steps": steps, "approvals": approvals}
+
+
+@app.post("/api/v1/playbooks/runs/{run_id}/cancel")
+async def cancel_playbook_run_api(
+    request: Request,
+    run_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}/cancel", user)
+    mock_bridge._ensure_mock_playbooks()
+    run = mock_bridge.playbook_runs.get(run_id)
+    if not run:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
+    run["status"] = "cancelled"
+    return {"run": run}
+
+
+@app.post("/api/v1/playbooks/runs/{run_id}/fork")
+async def fork_playbook_run_api(
+    request: Request,
+    run_id: str,
+    body: PlaybookForkBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/runs/{run_id}/fork", user)
+    mock_bridge._ensure_mock_playbooks()
+    orig = mock_bridge.playbook_runs.get(run_id)
+    if not orig:
+        raise_api_error(404, ErrorCode.NOT_FOUND, f"未找到剧本运行记录 [{run_id}]")
+    forked = mock_bridge.start_mock_playbook_run(
+        orig["playbook_id"],
+        variables=orig.get("trigger_payload") or {},
+        trigger_source="fork",
+        operator=user.user_id,
+    )
+    forked["forked_from_run_id"] = run_id
+    forked["forked_from_step"] = body.start_step
+    mock_bridge.playbook_runs[forked["id"]] = forked
+    return JSONResponse(status_code=201, content={"run": forked})
+
+
+@app.get("/api/v1/playbooks/approvals")
+async def list_playbook_approvals_api(
+    request: Request,
+    status: Optional[str] = None,
+    run_id: Optional[str] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks/approvals", user)
+    mock_bridge._ensure_mock_playbooks()
+    items = list(mock_bridge.playbook_approvals.values())
+    if status:
+        items = [x for x in items if x["status"] == status]
+    if run_id:
+        items = [x for x in items if x["run_id"] == run_id]
+    items.sort(key=lambda x: x["created_at"], reverse=True)
+    return {"items": items}
+
+
+@app.post("/api/v1/playbooks/approvals/{approval_id}/decide")
+async def decide_playbook_approval_api(
+    request: Request,
+    approval_id: str,
+    body: PlaybookApprovalDecisionBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/approvals/{approval_id}/decide", user)
+    updated = mock_bridge.decide_mock_playbook_approval(
+        approval_id, decision=body.decision, operator=user.user_id, comment=body.comment
+    )
+    return {"approval": updated}
+
+
+@app.get("/api/v1/playbooks")
+async def list_playbooks_api(
+    request: Request,
+    category: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks", user)
+    return {"items": mock_bridge.list_playbooks(category=category, status=status, q=q)}
+
+
+@app.post("/api/v1/playbooks")
+async def create_playbook_api(
+    request: Request,
+    body: PlaybookSaveBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, "/api/v1/playbooks", user)
+    created = mock_bridge.save_playbook(
+        body.model_dump(exclude_none=True), playbook_id=body.id, operator=user.user_id
+    )
+    return JSONResponse(status_code=201, content={"playbook": created})
+
+
+@app.get("/api/v1/playbooks/{playbook_id}")
+async def get_playbook_api(
+    request: Request,
+    playbook_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
+    pb = mock_bridge.get_playbook(playbook_id)
+    versions = mock_bridge.playbook_versions.get(pb["id"], [])
+    return {"playbook": pb, "versions": versions}
+
+
+@app.put("/api/v1/playbooks/{playbook_id}")
+async def update_playbook_api(
+    request: Request,
+    playbook_id: str,
+    body: PlaybookPatchBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
+    updated = mock_bridge.save_playbook(
+        body.model_dump(exclude_unset=True), playbook_id=playbook_id, operator=user.user_id
+    )
+    return {"playbook": updated}
+
+
+@app.delete("/api/v1/playbooks/{playbook_id}")
+async def delete_playbook_api(
+    request: Request,
+    playbook_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}", user)
+    mock_bridge.delete_playbook(playbook_id)
+    return {"ok": True, "deleted": True}
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/publish")
+async def publish_playbook_api(
+    request: Request,
+    playbook_id: str,
+    body: PlaybookPublishBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/publish", user)
+    published = mock_bridge.publish_playbook(
+        playbook_id, change_note=body.change_note, operator=user.user_id
+    )
+    return {"playbook": published}
+
+
+@app.get("/api/v1/playbooks/{playbook_id}/versions")
+async def list_playbook_versions_api(
+    request: Request,
+    playbook_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/versions", user)
+    pb = mock_bridge.get_playbook(playbook_id)
+    return {"items": mock_bridge.playbook_versions.get(pb["id"], [])}
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/run")
+async def run_playbook_api(
+    request: Request,
+    playbook_id: str,
+    body: PlaybookRunBody,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/run", user)
+    run = mock_bridge.start_mock_playbook_run(
+        playbook_id,
+        variables=body.variables,
+        trigger_source=body.trigger_source or "manual",
+        idempotency_key=body.idempotency_key,
+        operator=user.user_id,
+    )
+    return JSONResponse(status_code=201, content={"run": run})
+
+
+@app.post("/api/v1/playbooks/{playbook_id}/webhook")
+async def webhook_trigger_playbook_api(
+    request: Request,
+    playbook_id: str,
+    user: CurrentUser = Depends(get_current_user),
+):
+    require_manage_profile(user)
+    if settings.bridge_mode == "remote":
+        return await proxy_rest(request, f"/api/v1/playbooks/{playbook_id}/webhook", user)
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            payload = {"data": payload}
+    except Exception:
+        payload = {}
+    idem = request.headers.get("x-idempotency-key") or str(payload.get("idempotency_key") or "").strip() or None
+    variables = payload.get("variables") if isinstance(payload.get("variables"), dict) else payload
+    run = mock_bridge.start_mock_playbook_run(
+        playbook_id,
+        variables=variables,
+        trigger_source="webhook",
+        idempotency_key=idem,
+        operator=user.user_id,
+    )
+    return JSONResponse(status_code=202, content={"run": run})
+
+
+@app.websocket("/ws/v1/playbooks/runs/{run_id}")
+async def ws_playbook_run(
+    websocket: WebSocket,
+    run_id: str,
+    after_seq: int = Query(default=0),
+):
+    try:
+        user = await get_current_ws_user(websocket)
+    except PlatformApiError as exc:
+        await websocket.accept()
+        await websocket.send_json(
+            {"seq": after_seq, "type": "error", "code": exc.code, "message": exc.message}
+        )
+        await websocket.close(code=1008)
+        return
+
+    if settings.bridge_mode == "remote":
+        await proxy_playbook_ws_1to1(websocket, run_id, after_seq, user)
+    else:
+        await websocket.accept()
+        mock_bridge._ensure_mock_playbooks()
+        steps = mock_bridge.playbook_step_logs.get(run_id, [])
+        for step in steps:
+            if step["step_seq"] > after_seq:
+                await websocket.send_json(
+                    {
+                        "seq": step["step_seq"],
+                        "run_id": run_id,
+                        "type": f"step.{step['status']}",
+                        "timestamp": step["started_at"],
+                        "step": step,
+                    }
+                )
+        await websocket.close()
+

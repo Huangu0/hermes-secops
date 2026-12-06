@@ -2962,6 +2962,233 @@ async def b24_task_center_templates_scheduler_and_timeouts() -> str:
     return "verified single-pass template vars, incident OR-validation, 600s/1800s timeouts, concurrency=3, Cron next-3 & skip overlap guard, and unified TaskCenter UI"
 
 
+async def b25_playbook_dsl_validation_and_safe_expr_sandbox() -> str:
+    from bridge.playbook_dsl import (
+        ALL_NODE_TYPES,
+        NODE_CATALOG,
+        evaluate_safe_expression,
+        get_builtin_playbook_templates,
+        topological_layers,
+        validate_playbook_dsl,
+        validate_safe_expression,
+    )
+
+    # 1. All 14 node types are registered with default_config
+    assert len(NODE_CATALOG) == 14, len(NODE_CATALOG)
+    catalog_types = {item["type"] for item in NODE_CATALOG}
+    assert catalog_types == ALL_NODE_TYPES, catalog_types
+    for item in NODE_CATALOG:
+        assert isinstance(item.get("default_config"), dict), item
+
+    # 2. Both built-in seed templates validate cleanly as DAGs
+    templates = get_builtin_playbook_templates()
+    assert len(templates) == 2
+    tpl_ids = {t["id"] for t in templates}
+    assert tpl_ids == {"tpl-pb-high-risk-triage", "tpl-pb-batch-ioc-hunt"}, tpl_ids
+    for tpl in templates:
+        parsed, errors = validate_playbook_dsl(tpl["dsl"])
+        assert parsed is not None and not errors, (tpl["id"], errors)
+        layers = topological_layers(parsed)
+        assert len(layers) >= 3, (tpl["id"], layers)
+
+    # 3. DAG validation rejects missing trigger, directed cycles, unreachable nodes, and self-loops
+    no_trigger_dsl = {
+        "schema_version": "1.0",
+        "variables": [],
+        "nodes": [{"id": "n1", "type": "custom_script", "label": "No Trigger"}],
+        "edges": [],
+    }
+    p_nt, err_nt = validate_playbook_dsl(no_trigger_dsl)
+    assert p_nt is None and any("触发器" in e for e in err_nt), err_nt
+
+    cycle_dsl = {
+        "schema_version": "1.0",
+        "variables": [],
+        "nodes": [
+            {"id": "n_trig", "type": "trigger_manual", "label": "Start"},
+            {"id": "n_a", "type": "logic_transform", "label": "A"},
+            {"id": "n_b", "type": "logic_transform", "label": "B"},
+        ],
+        "edges": [
+            {"id": "e1", "source": "n_trig", "target": "n_a"},
+            {"id": "e2", "source": "n_a", "target": "n_b"},
+            {"id": "e3", "source": "n_b", "target": "n_a"},
+        ],
+    }
+    p_cyc, err_cyc = validate_playbook_dsl(cycle_dsl)
+    assert p_cyc is None and any("环路" in e or "Cycle" in e for e in err_cyc), err_cyc
+
+    orphan_dsl = {
+        "schema_version": "1.0",
+        "variables": [],
+        "nodes": [
+            {"id": "n_trig", "type": "trigger_manual", "label": "Start"},
+            {"id": "n_orphan", "type": "custom_script", "label": "Isolated"},
+        ],
+        "edges": [],
+    }
+    p_orph, err_orph = validate_playbook_dsl(orphan_dsl)
+    assert p_orph is None and any("孤立节点" in e for e in err_orph), err_orph
+
+    # 4. Safe AST expression sandbox blocks dunder access, import/eval/exec, and allows safe comparisons
+    for dangerous_expr in (
+        "__import__('os').system('id')",
+        "variables.__class__.__mro__",
+        "eval('1+1')",
+        "open('/etc/passwd')",
+        "[x for x in (1, 2, 3)]",
+    ):
+        err = validate_safe_expression(dangerous_expr)
+        assert err is not None, f"Dangerous expression was not blocked: {dangerous_expr}"
+
+    ctx = {
+        "variables": {"severity": "CRITICAL", "src_ip": "198.51.100.77", "ioc_list": ["1.1.1.1", "2.2.2.2"]},
+        "nodes": {"n_agent": {"confidence": 0.95, "decision": "BLOCK"}},
+    }
+    assert evaluate_safe_expression("variables.severity == 'CRITICAL' and nodes.n_agent.confidence >= 0.9", ctx) is True
+    assert evaluate_safe_expression("len(variables.ioc_list) == 2", ctx) is True
+    return "verified 14 node types, 2 seed DAGs, cycle/orphan/no-trigger guards, & AST expression sandbox"
+
+
+async def b26_playbook_storage_seed_and_scheduler_target() -> str:
+    from backend.errors import PlatformApiError
+    from backend.mock_bridge import MockBridgeStore
+    from bridge.scheduler_service import TaskSchedulerService
+
+    with tempfile.TemporaryDirectory(prefix="vrf-pb-b26-") as tmpdir:
+        tmp_root = Path(tmpdir)
+        tmp_settings = replace(
+            storage_mod.bridge_settings,
+            data_dir=tmp_root,
+            profiles_dir=tmp_root / "profiles",
+            openviking_dir=tmp_root / "openviking",
+            db_path=tmp_root / "bridge.db",
+        )
+        with patch.object(storage_mod, "bridge_settings", tmp_settings):
+            st = BridgeStorage()
+
+            # 1. Seed playbooks exist and cannot be deleted
+            pbs = st.list_playbooks()
+            pb_ids = {p["id"] for p in pbs}
+            assert "tpl-pb-high-risk-triage" in pb_ids and "tpl-pb-batch-ioc-hunt" in pb_ids, pb_ids
+
+            seed_blocked = False
+            try:
+                st.delete_playbook("tpl-pb-high-risk-triage")
+            except PlatformApiError as exc:
+                seed_blocked = exc.status_code == 400
+            assert seed_blocked, "Expected 400 when attempting to delete built-in seed playbook"
+
+            # 2. Custom playbook CRUD, version snapshots on publish, run + step logs + HITL approval state machine
+            custom = st.save_playbook(
+                {
+                    "id": "vrf-pb-b26-custom",
+                    "name": "vrf-B26测试剧本",
+                    "description": "B26 单元边界测试",
+                    "category": "事件处置",
+                    "dsl": st.get_playbook("tpl-pb-high-risk-triage")["dsl"],
+                    "status": "draft",
+                },
+                playbook_id="vrf-pb-b26-custom",
+                operator="vrf-admin",
+            )
+            assert custom["id"] == "vrf-pb-b26-custom" and custom["status"] == "draft"
+            pub = st.publish_playbook("vrf-pb-b26-custom", change_note="vrf publish", operator="vrf-admin")
+            assert pub["status"] == "published" and pub["current_version"] >= 2
+            versions = st.list_playbook_versions("vrf-pb-b26-custom")
+            assert len(versions) >= 2, versions
+
+            run = st.create_playbook_run(
+                {
+                    "id": "vrf-pbrun-b26-1",
+                    "playbook_id": "vrf-pb-b26-custom",
+                    "playbook_name": custom["name"],
+                    "version": pub["current_version"],
+                    "status": "waiting_approval",
+                    "trigger_source": "manual",
+                    "trigger_payload": {"src_ip": "198.51.100.88"},
+                }
+            )
+            seq1 = st.next_playbook_run_seq(run["id"])
+            seq2 = st.next_playbook_run_seq(run["id"])
+            assert seq1 == 1 and seq2 == 2, (seq1, seq2)
+
+            apr = st.create_playbook_approval(
+                {
+                    "id": "vrf-apr-b26-1",
+                    "run_id": run["id"],
+                    "playbook_id": "vrf-pb-b26-custom",
+                    "playbook_name": custom["name"],
+                    "node_id": "n_hitl_approval",
+                    "node_label": "人工封禁审批",
+                    "assignee_role": "platform_admin",
+                    "action_summary": "请确认封禁 198.51.100.88",
+                    "status": "pending",
+                }
+            )
+            assert apr["status"] == "pending"
+            decided = st.decide_playbook_approval(
+                apr["id"], decision="approved", operator="vrf-admin", comment="确认封禁"
+            )
+            assert decided["status"] == "approved" and decided["decided_by"] == "vrf-admin"
+
+            # 3. Scheduler target_type='playbook' validation, overlap skip, and dispatch
+            with patch("bridge.scheduler_service.storage", st):
+                sched_pb = st.create_scheduled_task(
+                    {
+                        "id": "vrf-sched-pb-b26",
+                        "name": "vrf-定时剧本巡检",
+                        "description": "playbook cron",
+                        "enabled": True,
+                        "target_type": "playbook",
+                        "source_mode": "template",
+                        "template_id": "vrf-pb-b26-custom",
+                        "variables": {"src_ip": "198.51.100.99", "batch": "B-{{today}}"},
+                        "custom_payload": {},
+                        "cron_expr": "0 */2 * * *",
+                        "timezone": "Asia/Shanghai",
+                        "overlap_policy": "skip",
+                        "timeout_sec": 1800,
+                        "next_run_at": "2026-12-06 10:00:00",
+                        "creator_id": "vrf-admin",
+                    }
+                )
+                st.update_scheduled_task_runtime(sched_pb["id"], last_target_id="vrf-pbrun-active")
+                pb_calls: List[Dict[str, Any]] = []
+                busy_state = {"active": True}
+
+                async def _mock_pb_trigger(payload: Dict[str, Any]) -> Dict[str, Any]:
+                    pb_calls.append(payload)
+                    return {"id": "vrf-pbrun-sched-01"}
+
+                svc = TaskSchedulerService()
+                svc.bind_executors(
+                    single_trigger=lambda _p: asyncio.sleep(0),
+                    swarm_trigger=lambda _p: asyncio.sleep(0),
+                    playbook_trigger=_mock_pb_trigger,
+                    active_checker=lambda tt, _tid: tt == "playbook" and busy_state["active"],
+                )
+                r_skip = await svc.trigger_schedule(sched_pb["id"], trigger_mode="scheduled")
+                assert r_skip["status"] == "skipped" and len(pb_calls) == 0
+
+                busy_state["active"] = False
+                r_trig = await svc.trigger_schedule(sched_pb["id"], trigger_mode="scheduled")
+                assert r_trig["status"] == "triggered" and r_trig["target_id"] == "vrf-pbrun-sched-01"
+                assert pb_calls[0]["template_id"] == "vrf-pb-b26-custom"
+                assert "{{" not in pb_calls[0]["variables"]["batch"]
+
+    # 4. MockBridgeStore parity check
+    mb = MockBridgeStore()
+    u = platform_deps_mod.CurrentUser(
+        user_id="vrf-admin", username="vrf-admin", role="platform_admin", allowed_profiles=[]
+    )
+    caps = mb.get_playbook_capabilities()
+    assert len(caps["node_catalog"]) == 14
+    ai_res = mb.ai_assist_playbook({"prompt": "编排高危告警封禁剧本", "auto_save": False}, u)
+    assert ai_res["valid"] is True or ai_res.get("validation", {}).get("valid") is True
+    return "verified seed playbook guard, publish versioning, monotonic run seq, HITL approval state, & scheduler target_type=playbook"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -2992,6 +3219,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B22", "派生弱血缘忽略/重显/断开、Dashboard API 与 CLI 降级隔离、Real/Mock/Frontend Diff 契约一致性", b22_derived_lineage_dashboard_client_and_diff_schema_parity),
         ("L4-B23", "MCP Gateway 命名与跨网归类、SSE/Bearer 通信、Per-Profile 白名单代理越权拦截与 0600 密钥隔离", b23_mcp_gateway_catalog_cross_network_allowlist_and_secret_isolation),
         ("L4-B24", "统一任务中心模板变量渲染、事件研判双变量守卫、600s/1800s 超时与并发 3 限流及 Cron 防重入调度", b24_task_center_templates_scheduler_and_timeouts),
+        ("L4-B25", "剧本编排 14 类节点目录、DAG 环路/孤立节点校验与安全 AST 表达式沙箱拦截", b25_playbook_dsl_validation_and_safe_expr_sandbox),
+        ("L4-B26", "剧本种子模板保护、版本快照、HITL 审批状态机与定时调度 target_type=playbook 闭环", b26_playbook_storage_seed_and_scheduler_target),
     ]
 
     results: List[BoundaryResult] = []

@@ -8,6 +8,7 @@ import {
 } from 'lucide-vue-next';
 import { platformApi } from '../../api/endpoints';
 import type {
+  PlaybookItem,
   ProfileItem,
   ScheduledTaskItem,
   SingleTaskTemplateItem,
@@ -21,6 +22,7 @@ const props = defineProps<{
   profiles: ProfileItem[];
   singleTemplates: SingleTaskTemplateItem[];
   swarmTemplates: SwarmTemplateItem[];
+  playbooks?: PlaybookItem[];
 }>();
 
 const emit = defineEmits<{
@@ -32,7 +34,7 @@ const emit = defineEmits<{
 const name = ref('');
 const description = ref('');
 const enabled = ref(true);
-const targetType = ref<'single' | 'swarm'>('single');
+const targetType = ref<'single' | 'swarm' | 'playbook'>('single');
 const sourceMode = ref<'template' | 'custom'>('template');
 const templateId = ref('');
 const varValues = ref<Record<string, string>>({});
@@ -75,9 +77,10 @@ const timeMacroChips = [
 
 const enabledProfiles = computed(() => props.profiles.filter((p) => p.enabled));
 
-const activeTemplates = computed<Array<SingleTaskTemplateItem | SwarmTemplateItem>>(() =>
-  targetType.value === 'single' ? props.singleTemplates : props.swarmTemplates
-);
+const activeTemplates = computed<Array<SingleTaskTemplateItem | SwarmTemplateItem | PlaybookItem>>(() => {
+  if (targetType.value === 'playbook') return props.playbooks || [];
+  return targetType.value === 'single' ? props.singleTemplates : props.swarmTemplates;
+});
 
 const activeTemplateObj = computed(() =>
   activeTemplates.value.find((t) => t.id === templateId.value) ||
@@ -85,9 +88,20 @@ const activeTemplateObj = computed(() =>
   null
 );
 
-const templateVars = computed<TemplateVariableDef[]>(
-  () => activeTemplateObj.value?.variables || []
-);
+const templateVars = computed<TemplateVariableDef[]>(() => {
+  const obj = activeTemplateObj.value;
+  if (!obj) return [];
+  if ('dsl' in obj && obj.dsl?.variables) {
+    return obj.dsl.variables.map((v) => ({
+      key: v.key,
+      label: v.label,
+      required: v.required,
+      default_value: typeof v.default_value === 'string' ? v.default_value : JSON.stringify(v.default_value ?? ''),
+      placeholder: v.description || `请输入 ${v.key}`,
+    }));
+  }
+  return (obj as SingleTaskTemplateItem | SwarmTemplateItem).variables || [];
+});
 
 async function refreshCronPreview() {
   previewError.value = '';
@@ -108,15 +122,32 @@ async function refreshCronPreview() {
   }
 }
 
-function initVarsFromTemplate(tpl: SingleTaskTemplateItem | SwarmTemplateItem | null, existing?: Record<string, string>) {
+function initVarsFromTemplate(
+  tpl: SingleTaskTemplateItem | SwarmTemplateItem | PlaybookItem | null,
+  existing?: Record<string, unknown>
+) {
   if (!tpl) {
-    varValues.value = existing ? { ...existing } : {};
+    const fallback: Record<string, string> = {};
+    for (const [k, v] of Object.entries(existing || {})) {
+      fallback[k] = typeof v === 'string' ? v : JSON.stringify(v ?? '');
+    }
+    varValues.value = fallback;
     return;
   }
+  const varsList: TemplateVariableDef[] =
+    'dsl' in tpl && tpl.dsl?.variables
+      ? tpl.dsl.variables.map((v) => ({
+          key: v.key,
+          label: v.label,
+          required: v.required,
+          default_value: typeof v.default_value === 'string' ? v.default_value : JSON.stringify(v.default_value ?? ''),
+        }))
+      : (tpl as SingleTaskTemplateItem | SwarmTemplateItem).variables || [];
   const next: Record<string, string> = {};
-  for (const v of tpl.variables || []) {
+  for (const v of varsList) {
     if (existing && existing[v.key] !== undefined) {
-      next[v.key] = existing[v.key];
+      const raw = existing[v.key];
+      next[v.key] = typeof raw === 'string' ? raw : JSON.stringify(raw ?? '');
     } else if (v.key === 'event_name' && !v.default_value) {
       next[v.key] = '{{today}} 每日安全巡检研判';
     } else if (v.key === 'event_id' && !v.default_value) {
@@ -138,8 +169,18 @@ watch(
       name.value = ed.name;
       description.value = ed.description || '';
       enabled.value = Boolean(ed.enabled);
-      targetType.value = ed.target_type === 'swarm' ? 'swarm' : 'single';
-      sourceMode.value = ed.source_mode === 'custom' ? 'custom' : 'template';
+      targetType.value =
+        ed.target_type === 'playbook'
+          ? 'playbook'
+          : ed.target_type === 'swarm'
+            ? 'swarm'
+            : 'single';
+      sourceMode.value =
+        targetType.value === 'playbook'
+          ? 'template'
+          : ed.source_mode === 'custom'
+            ? 'custom'
+            : 'template';
       cronExpr.value = ed.cron_expr || '0 9 * * *';
       timezone.value = ed.timezone || 'Asia/Shanghai';
       overlapPolicy.value = ed.overlap_policy === 'allow' ? 'allow' : 'skip';
@@ -197,11 +238,19 @@ watch(
   { immediate: true }
 );
 
-function handleTargetTypeChange(nextType: 'single' | 'swarm') {
+function handleTargetTypeChange(nextType: 'single' | 'swarm' | 'playbook') {
   if (targetType.value === nextType) return;
   targetType.value = nextType;
+  if (nextType === 'playbook') {
+    sourceMode.value = 'template';
+  }
   timeoutSec.value = nextType === 'single' ? 600 : 1800;
-  const list = nextType === 'single' ? props.singleTemplates : props.swarmTemplates;
+  const list =
+    nextType === 'playbook'
+      ? props.playbooks || []
+      : nextType === 'single'
+        ? props.singleTemplates
+        : props.swarmTemplates;
   const first = list[0] || null;
   templateId.value = first?.id || '';
   initVarsFromTemplate(first);
@@ -428,30 +477,43 @@ async function handleSave() {
               <label class="block text-[12px] font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 触发目标类型
               </label>
-              <div class="grid grid-cols-2 gap-2">
+              <div class="grid grid-cols-3 gap-2">
                 <button
                   type="button"
                   :class="[
-                    'h-9 px-3 rounded-md border text-[12.5px] font-medium transition-colors',
+                    'h-9 px-2 rounded-md border text-[12px] font-medium transition-colors',
                     targetType === 'single'
                       ? 'border-[#1476ff] bg-[#1476ff]/8 text-[#1476ff]'
                       : 'border-slate-200 dark:border-[#323846] text-slate-600 dark:text-slate-300',
                   ]"
                   @click="handleTargetTypeChange('single')"
                 >
-                  单次任务 (600s)
+                  单次任务
                 </button>
                 <button
                   type="button"
                   :class="[
-                    'h-9 px-3 rounded-md border text-[12.5px] font-medium transition-colors',
+                    'h-9 px-2 rounded-md border text-[12px] font-medium transition-colors',
                     targetType === 'swarm'
                       ? 'border-[#1476ff] bg-[#1476ff]/8 text-[#1476ff]'
                       : 'border-slate-200 dark:border-[#323846] text-slate-600 dark:text-slate-300',
                   ]"
                   @click="handleTargetTypeChange('swarm')"
                 >
-                  协作任务 (1800s)
+                  协作任务
+                </button>
+                <button
+                  type="button"
+                  data-testid="schedule-target-playbook-btn"
+                  :class="[
+                    'h-9 px-2 rounded-md border text-[12px] font-medium transition-colors',
+                    targetType === 'playbook'
+                      ? 'border-[#1476ff] bg-[#1476ff]/8 text-[#1476ff]'
+                      : 'border-slate-200 dark:border-[#323846] text-slate-600 dark:text-slate-300',
+                  ]"
+                  @click="handleTargetTypeChange('playbook')"
+                >
+                  SOAR 剧本
                 </button>
               </div>
             </div>
@@ -471,12 +533,13 @@ async function handleSave() {
                   ]"
                   @click="sourceMode = 'template'"
                 >
-                  绑定任务模板
+                  {{ targetType === 'playbook' ? '绑定已发布剧本' : '绑定任务模板' }}
                 </button>
                 <button
                   type="button"
+                  :disabled="targetType === 'playbook'"
                   :class="[
-                    'h-9 px-3 rounded-md border text-[12.5px] font-medium transition-colors',
+                    'h-9 px-3 rounded-md border text-[12.5px] font-medium transition-colors disabled:opacity-40',
                     sourceMode === 'custom'
                       ? 'border-[#1476ff] bg-[#1476ff]/8 text-[#1476ff]'
                       : 'border-slate-200 dark:border-[#323846] text-slate-600 dark:text-slate-300',

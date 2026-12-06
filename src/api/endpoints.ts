@@ -17,6 +17,14 @@ import type {
   OpenVikingMemoryItem,
   PermissionLogItem,
   PlatformMePayload,
+  PlaybookAiAssistResponse,
+  PlaybookApprovalItem,
+  PlaybookCapabilitiesPayload,
+  PlaybookDSL,
+  PlaybookItem,
+  PlaybookRunItem,
+  PlaybookStepLogItem,
+  PlaybookVersionItem,
   ProfileCreationMode,
   ProfileItem,
   ProfileUpstreamDiffPayload,
@@ -615,5 +623,138 @@ export const platformApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // 12. Playbook Orchestration (v4.0 — DBOS Transact)
+  getPlaybookCapabilities: () =>
+    apiRequest<PlaybookCapabilitiesPayload>('/api/v1/playbooks/capabilities'),
+  listPlaybooks: (params?: { category?: string; status?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set('category', params.category);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.q && params.q.trim()) qs.set('q', params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: PlaybookItem[] }>(`/api/v1/playbooks${suffix}`);
+  },
+  getPlaybook: (playbookId: string) =>
+    apiRequest<{ playbook: PlaybookItem; versions: PlaybookVersionItem[] }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}`
+    ),
+  createPlaybook: (payload: {
+    id?: string;
+    name: string;
+    category?: string;
+    description?: string;
+    status?: string;
+    dsl: PlaybookDSL;
+    change_note?: string;
+  }) =>
+    apiRequest<{ playbook: PlaybookItem }>('/api/v1/playbooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updatePlaybook: (
+    playbookId: string,
+    payload: {
+      name?: string;
+      category?: string;
+      description?: string;
+      status?: string;
+      dsl?: PlaybookDSL;
+      change_note?: string;
+    }
+  ) =>
+    apiRequest<{ playbook: PlaybookItem }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    ),
+  deletePlaybook: (playbookId: string) =>
+    apiRequest<{ ok: boolean; deleted?: boolean }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}`,
+      { method: 'DELETE' }
+    ),
+  publishPlaybook: (playbookId: string, change_note = '') =>
+    apiRequest<{ playbook: PlaybookItem }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}/publish`,
+      { method: 'POST', body: JSON.stringify({ change_note }) }
+    ),
+  listPlaybookVersions: (playbookId: string) =>
+    apiRequest<{ items: PlaybookVersionItem[] }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}/versions`
+    ),
+  validatePlaybookDsl: (dsl: PlaybookDSL) =>
+    apiRequest<{ valid: boolean; errors: string[]; normalized_dsl?: PlaybookDSL | null }>(
+      '/api/v1/playbooks/validate',
+      { method: 'POST', body: JSON.stringify({ dsl }) }
+    ),
+  aiAssistPlaybook: (payload: {
+    prompt: string;
+    agent?: string;
+    current_dsl?: PlaybookDSL | null;
+    playbook_id?: string | null;
+    auto_save?: boolean;
+    playbook_name?: string;
+    category?: string;
+  }) =>
+    apiRequest<PlaybookAiAssistResponse>('/api/v1/playbooks/ai-assist', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  runPlaybook: (
+    playbookId: string,
+    payload: {
+      variables?: Record<string, unknown>;
+      trigger_source?: string;
+      idempotency_key?: string;
+    } = {}
+  ) =>
+    apiRequest<{ run: PlaybookRunItem }>(
+      `/api/v1/playbooks/${encodeURIComponent(playbookId)}/run`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+  listPlaybookRuns: (params?: { playbook_id?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.playbook_id) qs.set('playbook_id', params.playbook_id);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: PlaybookRunItem[] }>(`/api/v1/playbooks/runs${suffix}`);
+  },
+  getPlaybookRunDetail: (runId: string) =>
+    apiRequest<{
+      run: PlaybookRunItem;
+      steps: PlaybookStepLogItem[];
+      approvals: PlaybookApprovalItem[];
+    }>(`/api/v1/playbooks/runs/${encodeURIComponent(runId)}`),
+  cancelPlaybookRun: (runId: string) =>
+    apiRequest<{ run: PlaybookRunItem }>(
+      `/api/v1/playbooks/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' }
+    ),
+  forkPlaybookRun: (runId: string, start_step = 1) =>
+    apiRequest<{ run: PlaybookRunItem }>(
+      `/api/v1/playbooks/runs/${encodeURIComponent(runId)}/fork`,
+      { method: 'POST', body: JSON.stringify({ start_step }) }
+    ),
+  listPlaybookApprovals: (params?: { status?: string; run_id?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.run_id) qs.set('run_id', params.run_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ items: PlaybookApprovalItem[] }>(`/api/v1/playbooks/approvals${suffix}`);
+  },
+  decidePlaybookApproval: (
+    approvalId: string,
+    payload: { decision: 'approve' | 'reject'; comment?: string }
+  ) =>
+    apiRequest<{ approval: PlaybookApprovalItem }>(
+      `/api/v1/playbooks/approvals/${encodeURIComponent(approvalId)}/decide`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
 };
+
+export function buildPlaybookRunWsUrl(runId: string, afterSeq = 0): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/v1/playbooks/runs/${encodeURIComponent(runId)}?after_seq=${afterSeq}`;
+}
+
 

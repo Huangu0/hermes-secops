@@ -14,6 +14,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'toast', msg: string, type?: 'info' | 'success' | 'warn'): void;
   (e: 'consumed-swarm-launch'): void;
+  (e: 'open-playbook-run', runId: string): void;
 }>();
 
 const activeTab = ref<TaskSubTab>(props.initialTab || 'single');
@@ -43,10 +44,12 @@ const subTabs: Array<{ id: TaskSubTab; label: string; icon: typeof Terminal }> =
   { id: 'schedule', label: '定时任务', icon: CalendarClock },
 ];
 
-function handleOpenTargetFromSchedule(targetType: 'single' | 'swarm', targetId: string) {
+function handleOpenTargetFromSchedule(targetType: 'single' | 'swarm' | 'playbook', targetId: string) {
   if (targetType === 'single') {
     focusSingleTaskId.value = targetId;
     activeTab.value = 'single';
+  } else if (targetType === 'playbook') {
+    emit('open-playbook-run', targetId);
   } else {
     localSwarmLaunch.value = { action: 'detail', swarmId: targetId };
     activeTab.value = 'swarm';

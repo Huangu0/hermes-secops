@@ -181,6 +181,7 @@ def _now_in_tz(tz_name: str = "Asia/Shanghai") -> datetime:
 
 SingleTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 SwarmTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
+PlaybookTriggerFn = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 ActiveCheckFn = Callable[[str, str], bool]
 
 
@@ -190,6 +191,7 @@ class TaskSchedulerService:
         self._stopping = False
         self._single_trigger: Optional[SingleTriggerFn] = None
         self._swarm_trigger: Optional[SwarmTriggerFn] = None
+        self._playbook_trigger: Optional[PlaybookTriggerFn] = None
         self._active_checker: Optional[ActiveCheckFn] = None
 
     def bind_executors(
@@ -198,9 +200,11 @@ class TaskSchedulerService:
         single_trigger: SingleTriggerFn,
         swarm_trigger: SwarmTriggerFn,
         active_checker: ActiveCheckFn,
+        playbook_trigger: Optional[PlaybookTriggerFn] = None,
     ) -> None:
         self._single_trigger = single_trigger
         self._swarm_trigger = swarm_trigger
+        self._playbook_trigger = playbook_trigger
         self._active_checker = active_checker
 
     def start(self) -> None:
@@ -334,6 +338,11 @@ class TaskSchedulerService:
                     raise RuntimeError("单次任务执行器未绑定")
                 result = await self._single_trigger(payload)
                 target_id = str(result.get("task_id") or "")
+            elif target_type == "playbook":
+                if not self._playbook_trigger:
+                    raise RuntimeError("剧本编排执行器未绑定")
+                result = await self._playbook_trigger(payload)
+                target_id = str(result.get("id") or result.get("run_id") or "")
             else:
                 if not self._swarm_trigger:
                     raise RuntimeError("协作任务执行器未绑定")

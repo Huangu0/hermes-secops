@@ -15,10 +15,12 @@ import {
   Shield,
   Sliders,
   Sun,
+  Workflow,
   Wrench,
 } from 'lucide-vue-next';
 import { platformApi } from './api/endpoints';
 import type {
+  PendingPlaybookLaunch,
   PendingSwarmLaunch,
   PlatformMePayload,
   TaskSubTab,
@@ -27,6 +29,7 @@ import type {
 } from './types';
 import ChatWorkspace from './components/ChatWorkspace.vue';
 import TaskCenterView from './components/tasks/TaskCenterView.vue';
+import PlaybookStudioView from './components/playbooks/PlaybookStudioView.vue';
 import AgentsView from './components/AgentsView.vue';
 import SkillsLibrary from './components/SkillsLibrary.vue';
 import ToolsMcpView from './components/ToolsMcpView.vue';
@@ -48,6 +51,7 @@ const knowledgeProfile = ref<string>('incident-triage');
 const modelsTab = ref<'providers' | 'runtime' | 'snapshots' | 'audit'>('providers');
 const pendingChatProfile = ref<string | null>(null);
 const pendingSwarmLaunch = ref<PendingSwarmLaunch | null>(null);
+const pendingPlaybookLaunch = ref<PendingPlaybookLaunch | null>(null);
 const taskInitialTab = ref<TaskSubTab>('single');
 
 const chatStore = useChatSessionStore();
@@ -112,12 +116,26 @@ onMounted(() => {
       };
     }
     window.history.replaceState({}, '', window.location.pathname);
+  } else if (viewParam === 'playbooks') {
+    activeView.value = 'playbooks';
+    const pbId = params.get('playbook_id') || undefined;
+    const runId = params.get('run_id') || undefined;
+    const tabParam = params.get('tab');
+    if (runId) {
+      pendingPlaybookLaunch.value = { action: 'run-detail', runId };
+    } else if (tabParam === 'approvals') {
+      pendingPlaybookLaunch.value = { action: 'approvals' };
+    } else if (pbId) {
+      pendingPlaybookLaunch.value = { action: 'open', playbookId: pbId };
+    }
+    window.history.replaceState({}, '', window.location.pathname);
   }
 });
 
 const navItems = [
   { id: 'chat' as ViewId, label: '对话', icon: MessageSquare },
   { id: 'tasks' as ViewId, label: '任务', icon: ClipboardList },
+  { id: 'playbooks' as ViewId, label: '剧本编排', icon: Workflow },
   { id: 'agents' as ViewId, label: '智能体', icon: Bot },
   { id: 'skills' as ViewId, label: '技能库', icon: Layers },
   { id: 'tools' as ViewId, label: '工具库', icon: Wrench },
@@ -131,6 +149,11 @@ function handlePromoteSwarm(launch: PendingSwarmLaunch) {
   taskInitialTab.value = 'swarm';
   pendingSwarmLaunch.value = { ...launch, action: 'create' };
   activeView.value = 'tasks';
+}
+
+function handleOpenPlaybook(launch: PendingPlaybookLaunch) {
+  pendingPlaybookLaunch.value = launch;
+  activeView.value = 'playbooks';
 }
 
 function handleStartChat(profileName: string) {
@@ -236,14 +259,25 @@ function handleOpenAudit() {
             @toast="showToast"
             @open-audit="handleOpenAudit"
             @promote-swarm="handlePromoteSwarm"
+            @promote-playbook="handleOpenPlaybook"
           />
           <TaskCenterView
             v-else-if="activeView === 'tasks'"
             :initial-tab="taskInitialTab"
             :pending-swarm-launch="pendingSwarmLaunch"
             @consumed-swarm-launch="pendingSwarmLaunch = null"
+            @open-playbook-run="(runId) => handleOpenPlaybook({ action: 'run-detail', runId })"
             @toast="showToast"
           />
+          <div
+            v-else-if="activeView === 'playbooks'"
+            class="flex-1 min-w-0 min-h-0 overflow-y-auto p-5"
+          >
+            <PlaybookStudioView
+              :pending-launch="pendingPlaybookLaunch"
+              @consumed-launch="pendingPlaybookLaunch = null"
+            />
+          </div>
           <AgentsView
             v-else-if="activeView === 'agents'"
             @toast="showToast"
@@ -307,6 +341,7 @@ function handleOpenAudit() {
         :active-view="activeView"
         :main-element="mainStageRef"
         @open-chat-view="activeView = 'chat'"
+        @promote-playbook="handleOpenPlaybook"
         @toast="showToast"
       />
     </div>
