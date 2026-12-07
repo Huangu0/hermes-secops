@@ -220,6 +220,8 @@ DOMAIN_RULES: List[Tuple[str, List[str], List[str]]] = [
             "bridge/mcp_gateway.py",
             "bridge/local_mcp_gateway.py",
             "bridge/mcp_gateway_mcp.py",
+            "knowledge-base/",
+            "scripts/sync_knowledge_base.py",
             "single-agent/",
             "src/components/KnowledgeMemory.vue",
             "src/components/SkillsLibrary.vue",

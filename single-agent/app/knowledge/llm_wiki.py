@@ -18,7 +18,10 @@ never corrupt Markdown files or block cross-network task execution.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -54,10 +57,20 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n+", re.DOTALL)
+_SEED_INDEX_BEGIN = "<!-- BEGIN:SECOPS_CORPUS_INDEX -->"
+_SEED_INDEX_END = "<!-- END:SECOPS_CORPUS_INDEX -->"
+
+
+def _strip_frontmatter(text: str) -> str:
+    return _FRONTMATTER_RE.sub("", text or "", count=1).lstrip("\n")
+
+
 def _extract_title_and_summary(rel_path: str, text: str) -> tuple[str, str]:
+    body = _strip_frontmatter(text)
     title = Path(rel_path).stem
     summary_lines: List[str] = []
-    for line in text.splitlines():
+    for line in body.splitlines():
         s = line.strip()
         if not s:
             continue
@@ -108,6 +121,67 @@ class LlmWikiAdapter(KnowledgeAdapter):
                 f"- `{_now_iso()}` 初始化本地 `llm-wiki` 知识库目录。\n",
                 encoding="utf-8",
             )
+
+        if self.settings.seed_kb_dir:
+            self._sync_seed_corpus(self.settings.seed_kb_dir)
+
+    def _sync_seed_corpus(self, corpus_dir: Path) -> None:
+        """Idempotently import/update repository seed corpus when SEED_KB_DIR is configured."""
+        root = corpus_dir.resolve()
+        manifest_path = root / "manifest.json"
+        if not manifest_path.is_file():
+            return
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed parsing SEED_KB_DIR manifest %s: %s", manifest_path, exc)
+            return
+
+        created = 0
+        updated = 0
+        index_entries: List[str] = []
+        for entry in manifest.get("documents") or []:
+            src_rel = str(entry.get("source") or "").strip()
+            wiki_rel = str(entry.get("wiki_path") or "").strip()
+            title = str(entry.get("title") or entry.get("id") or wiki_rel).strip()
+            if not src_rel or not wiki_rel or not wiki_rel.endswith(".md"):
+                continue
+            try:
+                src_file = safe_resolve_under(root, src_rel)
+                dst_file = safe_resolve_under(self.wiki_root, wiki_rel)
+            except Exception:
+                continue
+            if src_file.is_symlink() or not src_file.is_file() or dst_file.is_symlink():
+                continue
+            body = _strip_frontmatter(src_file.read_text(encoding="utf-8", errors="ignore"))
+            if not body.strip():
+                continue
+            new_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            old_sha = (
+                hashlib.sha256(dst_file.read_text(encoding="utf-8", errors="ignore").encode("utf-8")).hexdigest()
+                if dst_file.is_file()
+                else ""
+            )
+            if not dst_file.is_file():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                dst_file.write_text(body, encoding="utf-8")
+                created += 1
+            elif old_sha != new_sha:
+                dst_file.write_text(body, encoding="utf-8")
+                updated += 1
+            index_entries.append(f"- [{title}]({wiki_rel})")
+
+        if index_entries:
+            idx_path = self.wiki_root / "index.md"
+            existing = idx_path.read_text(encoding="utf-8", errors="ignore") if idx_path.is_file() else ""
+            block = "\n".join([_SEED_INDEX_BEGIN, "## 安全运营默认知识库", *index_entries, _SEED_INDEX_END])
+            pat = re.compile(re.escape(_SEED_INDEX_BEGIN) + r".*?" + re.escape(_SEED_INDEX_END), re.DOTALL)
+            new_idx = pat.sub(block, existing, count=1) if pat.search(existing) else f"{existing.rstrip()}\n\n{block}\n"
+            idx_path.write_text(new_idx, encoding="utf-8")
+
+        if created or updated:
+            with (self.wiki_root / "log.md").open("a", encoding="utf-8") as fh:
+                fh.write(f"- `{_now_iso()}` [seed-sync] created={created} updated={updated} from `{root.name}`\n")
 
     def _scan_and_sync(self) -> None:
         docs: List[Dict[str, Any]] = []

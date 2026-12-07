@@ -4357,6 +4357,208 @@ async def b34_single_agent_knowledge_compose_and_mcp_gateway_bridge() -> str:
     return "verified single-agent llm-wiki FTS5 + async ingest, path/symlink guards, OpenViking adapter, compose parity, & live MCP Gateway HTTP forwarding"
 
 
+async def b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform() -> str:
+    import httpx
+    import scripts.sync_knowledge_base as sync_mod
+
+    sa_root, sa_config, _, _, _ = _load_single_agent_modules()
+    import app.knowledge.llm_wiki as sa_wiki_mod
+    import app.store as sa_store_mod
+
+    root_dir = Path(__file__).resolve().parent.parent
+    corpus_dir = root_dir / "knowledge-base"
+    bundle = sync_mod.load_corpus(corpus_dir)
+    assert len(bundle.documents) == 12, f"Expected 12 SecOps corpus docs, got {len(bundle.documents)}"
+    directions = {d.direction for d in bundle.documents}
+    assert len(directions) == 6, f"Expected 6 SecOps directions, got {directions}"
+    assert all(not d.body_content.startswith("---") for d in bundle.documents), "Frontmatter should be stripped on default export"
+
+    # Reject path traversal in helper
+    trav_blocked = False
+    try:
+        sync_mod._safe_resolve_under(corpus_dir, "../server.ts")
+    except ValueError:
+        trav_blocked = True
+    assert trav_blocked, "Expected ValueError on path traversal"
+
+    with tempfile.TemporaryDirectory(prefix="vrf-kb-sync-b35-") as tmpdir:
+        tmp = Path(tmpdir)
+
+        # 1. llm-wiki dry-run, initial import, idempotent skip, incremental update, & preserving manual index entries
+        wiki_dir = tmp / "wiki"
+        dry = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops", dry_run=True)
+        assert dry["created"] == 12 and not wiki_dir.exists(), dry
+
+        wiki_dir.mkdir(parents=True, exist_ok=True)
+        (wiki_dir / "index.md").write_text("# Custom Header\n- [raw/manual.md](raw/manual.md) — Keep me\n", encoding="utf-8")
+
+        res1 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
+        assert res1["created"] == 12 and res1["updated"] == 0 and res1["skipped"] == 0, res1
+        idx_text = (wiki_dir / "index.md").read_text(encoding="utf-8")
+        assert "raw/manual.md" in idx_text and sync_mod.INDEX_START_MARKER in idx_text
+
+        res2 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
+        assert res2["created"] == 0 and res2["updated"] == 0 and res2["skipped"] == 12, res2
+
+        # Modify one synced file to simulate drift and verify incremental update
+        sample_doc = wiki_dir / "runbooks" / "web-sqli-rce-webshell-sop.md"
+        sample_doc.write_text("# Stale version\n", encoding="utf-8")
+        res3 = sync_mod.sync_to_llm_wiki(bundle, wiki_dir, profile="out-net-ops")
+        assert res3["updated"] == 1 and res3["skipped"] == 11, res3
+
+        # 2. single-agent LlmWikiAdapter SEED_KB_DIR auto-bootstrap & FTS5 search
+        sa_prof = tmp / "sa-home" / "profiles" / "edge-auto"
+        sa_prof.mkdir(parents=True, exist_ok=True)
+        sa_settings = sa_config.SingleAgentSettings(
+            host="127.0.0.1",
+            port=19298,
+            hermes_home=tmp / "sa-home",
+            active_profile="edge-auto",
+            profile_dir=sa_prof.resolve(),
+            data_dir=(tmp / "sa-data").resolve(),
+            db_path=(tmp / "sa-data" / "sa.db").resolve(),
+            acp_command=f"{sys.executable} -u -m app.fake_acp",
+            acp_mode="fake",
+            hermes_bin="hermes",
+            cold_start_timeout_sec=10.0,
+            default_timeout_sec=30,
+            max_timeout_sec=60,
+            max_concurrency=1,
+            max_sync_wait_sec=10,
+            max_response_bytes=65536,
+            auth_mode="strict",
+            service_token="vrf-tok",
+            hmac_secret="",
+            hmac_skew_sec=60,
+            knowledge_backend="llm-wiki",
+            openviking_url="",
+            openviking_api_key="",
+            openviking_account="default",
+            openviking_auth_mode="trusted",
+            openviking_timeout_sec=5.0,
+            extra_skills_dirs=[],
+            dashboard_enabled=False,
+            dashboard_host="127.0.0.1",
+            dashboard_port=9119,
+            auto_init_profile=False,
+            seed_kb_dir=corpus_dir,
+        )
+        sa_store = sa_store_mod.SingleAgentStore(sa_settings.db_path)
+        sa_wiki = sa_wiki_mod.LlmWikiAdapter(sa_settings, sa_store)
+        search_res = await sa_wiki.search("942100", top_k=5)
+        assert search_res["count"] >= 1 and any("waf-firewall" in h["ref"] for h in search_res["hits"]), search_res
+
+        # 3. Direct OpenViking HTTP sync (create -> idempotent skip -> delete+reupload on force update)
+        ov_files: Dict[str, Dict[str, bytes]] = {}
+        ov_temp: Dict[str, tuple[str, bytes]] = {}
+        ov_deletes: List[str] = []
+
+        def _ov_handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers.get("X-OpenViking-User") == "admin"
+            assert request.headers.get("X-OpenViking-Role") == "admin"
+            path = request.url.path
+            if path == "/api/v1/fs/mkdir":
+                uri = json.loads(request.content.decode())["uri"]
+                kb = uri.strip("/").split("/")[-1]
+                ov_files.setdefault(kb, {})
+                return httpx.Response(200, json={"ok": True})
+            if path == "/api/v1/fs/ls":
+                uri = request.url.params.get("uri", "")
+                kb = uri.strip("/").split("/")[-1]
+                items = [{"name": fn, "uri": f"viking://resources/{kb}/{fn}"} for fn in sorted(ov_files.get(kb, {}))]
+                return httpx.Response(200, json={"result": items})
+            if path == "/api/v1/fs" and request.method == "DELETE":
+                uri = request.url.params.get("uri", "")
+                ov_deletes.append(uri)
+                parts = uri.replace("viking://resources/", "").split("/", 1)
+                if len(parts) == 2 and parts[0] in ov_files:
+                    ov_files[parts[0]].pop(parts[1], None)
+                return httpx.Response(200, json={"ok": True})
+            if path == "/api/v1/resources/temp_upload":
+                tid = f"tmp-{len(ov_temp) + 1}"
+                ov_temp[tid] = ("file.md", request.content)
+                return httpx.Response(200, json={"result": {"temp_file_id": tid}})
+            if path == "/api/v1/resources":
+                payload = json.loads(request.content.decode())
+                tid = payload["temp_file_id"]
+                to_uri = payload["to"]
+                parts = to_uri.replace("viking://resources/", "").split("/", 1)
+                ov_files.setdefault(parts[0], {})[parts[1]] = ov_temp[tid][1]
+                return httpx.Response(200, json={"result": {"root_uri": to_uri}})
+            return httpx.Response(404, json={"error": "not found"})
+
+        ov_state = tmp / "ov-state.json"
+        with httpx.Client(base_url="http://openviking.mock:1933", transport=httpx.MockTransport(_ov_handler)) as ov_http:
+            ov1 = sync_mod.sync_to_openviking(bundle, "http://openviking.mock:1933", state_file=ov_state, client=ov_http)
+            assert ov1["created"] == 12 and ov1["skipped"] == 0, ov1
+            ov2 = sync_mod.sync_to_openviking(bundle, "http://openviking.mock:1933", state_file=ov_state, client=ov_http)
+            assert ov2["created"] == 0 and ov2["updated"] == 0 and ov2["skipped"] == 12, ov2
+            sub_bundle = sync_mod.load_corpus(corpus_dir, directions=["06-threat-intel-attack"])
+            ov3 = sync_mod.sync_to_openviking(
+                sub_bundle, "http://openviking.mock:1933", state_file=ov_state, force=True, client=ov_http
+            )
+            assert ov3["updated"] == 1 and len(ov_deletes) == 1, (ov3, ov_deletes)
+
+        # 4. Platform KB REST API sync (create -> skip -> delete+reupload on update)
+        plat_kbs: Dict[str, List[Dict[str, Any]]] = {
+            "kb-soc-runbooks": [],
+            "kb-sec-products": [],
+            "kb-biz-compliance": [],
+        }
+        plat_contents: Dict[str, str] = {}
+        plat_deletes: List[str] = []
+        doc_seq = 0
+
+        def _plat_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal doc_seq
+            assert request.headers.get("X-User-Role") == "platform_admin"
+            p = request.url.path
+            if p == "/api/v1/knowledge-bases" and request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={"items": [{"id": kid, "documents": docs} for kid, docs in plat_kbs.items()]},
+                )
+            if p == "/api/v1/knowledge-bases/read" and request.method == "POST":
+                uri = json.loads(request.content.decode())["uri"]
+                return httpx.Response(200, json={"content": plat_contents.get(uri, "")})
+            if p.startswith("/api/v1/knowledge-bases/") and p.endswith("/documents") and request.method == "POST":
+                kid = p.split("/")[4]
+                body = json.loads(request.content.decode())
+                doc_seq += 1
+                doc_obj = {"id": f"doc-{doc_seq}", "filename": body["filename"]}
+                plat_kbs[kid].append(doc_obj)
+                plat_contents[f"viking://resources/{kid}/{body['filename']}"] = body["content"]
+                return httpx.Response(200, json={"document": doc_obj})
+            if "/documents/" in p and request.method == "DELETE":
+                parts = p.split("/")
+                kid, did = parts[4], parts[6]
+                plat_deletes.append(f"{kid}/{did}")
+                plat_kbs[kid] = [d for d in plat_kbs[kid] if d["id"] != did]
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404, json={"error": "not found"})
+
+        plat_state = tmp / "plat-state.json"
+        with httpx.Client(base_url="http://platform.mock:3000", transport=httpx.MockTransport(_plat_handler)) as p_http:
+            pl1 = sync_mod.sync_to_platform(bundle, "http://platform.mock:3000", state_file=plat_state, client=p_http)
+            assert pl1["created"] == 12, pl1
+            # Remove state file to verify remote content SHA-256 fallback skips unchanged docs
+            plat_state.unlink()
+            pl2 = sync_mod.sync_to_platform(bundle, "http://platform.mock:3000", state_file=plat_state, client=p_http)
+            assert pl2["skipped"] == 12 and pl2["updated"] == 0, pl2
+            # Mutate remote doc content -> sync detects drift, deletes old doc, and re-uploads
+            plat_contents["viking://resources/kb-biz-compliance/data-classification-and-redaction-policy.md"] = "# Old\n"
+            plat_state.unlink()
+            pl3 = sync_mod.sync_to_platform(
+                sync_mod.load_corpus(corpus_dir, kb_ids=["kb-biz-compliance"]),
+                "http://platform.mock:3000",
+                state_file=plat_state,
+                client=p_http,
+            )
+            assert pl3["updated"] == 1 and pl3["skipped"] == 1 and len(plat_deletes) == 1, (pl3, plat_deletes)
+
+    return "verified 12-doc SecOps corpus across 6 directions, llm-wiki & SEED_KB_DIR FTS5 bootstrap, direct OpenViking HTTP sync, & platform KB sync"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -4397,6 +4599,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B32", "MCP Gateway IOC富化、事件处置清单、行内斜杠指令白名单、SOC指标计算与MockBridge契约", b32_enrichment_checklist_commands_and_metrics_boundaries),
         ("L4-B33", "跨网 single-agent 鉴权/HMAC防重放、单Profile锁定、ACP单次执行与会话/工具/技能隔离发现", b33_single_agent_auth_profile_lock_acp_runs_and_sessions),
         ("L4-B34", "跨网 single-agent llm-wiki FTS5与异步写回、OpenViking URI守卫、双架构Compose同步与MCP Gateway透传", b34_single_agent_knowledge_compose_and_mcp_gateway_bridge),
+        ("L4-B35", "仓库安全运营默认知识库语料完整性与 llm-wiki/SEED_KB_DIR/OpenViking/主平台幂等增量同步", b35_secops_kb_corpus_sync_to_llm_wiki_openviking_and_platform),
     ]
 
     results: List[BoundaryResult] = []

@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0",
+  "corpus_name": "Hermes SecOps Default Knowledge Base",
+  "description": "默认安全运营知识库语料（涵盖事件研判、安全产品运维、业务合规、环境资产基线、脆弱性治理与 ATT&CK/IOC 情报准则），支持幂等导入与增量更新至 llm-wiki 与 OpenViking。",
+  "knowledge_bases": [
+    {
+      "id": "kb-soc-runbooks",
+      "name": "SOC 事件研判与处置剧本库",
+      "description": "存放安全事件研判 SOP、常见攻击链特征库、资产基线与误报排除清单。"
+    },
+    {
+      "id": "kb-sec-products",
+      "name": "安全产品运维与规则手册库",
+      "description": "边界 WAF、EDR、防火墙、SIEM 规则调优、故障排查与脆弱性暴露面治理文档。"
+    },
+    {
+      "id": "kb-biz-compliance",
+      "name": "业务安全合规与架构基线库",
+      "description": "数据分类分级规范、脱敏红线、对外 API/云原生安全评审基线与等保 2.0 要求。"
+    }
+  ],
+  "documents": [
+    {
+      "id": "soc-web-sqli-rce-webshell",
+      "source": "01-incident-response/web-sqli-rce-webshell-sop.md",
+      "direction": "01-incident-response",
+      "title": "Web 攻击（SQL 注入 / RCE / WebShell）标准研判与处置 SOP",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "web-sqli-rce-webshell-sop.md",
+      "wiki_path": "runbooks/web-sqli-rce-webshell-sop.md",
+      "tags": ["web-security", "sqli", "rce", "webshell", "soc-sop"]
+    },
+    {
+      "id": "soc-credential-theft-lateral-movement",
+      "source": "01-incident-response/credential-theft-lateral-movement-sop.md",
+      "direction": "01-incident-response",
+      "title": "凭证窃取、异常登录与横向移动研判 SOP",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "credential-theft-lateral-movement-sop.md",
+      "wiki_path": "runbooks/credential-theft-lateral-movement-sop.md",
+      "tags": ["credential-theft", "brute-force", "lateral-movement", "identity", "soc-sop"]
+    },
+    {
+      "id": "soc-ransomware-phishing-mining-containment",
+      "source": "01-incident-response/ransomware-and-mining-containment-sop.md",
+      "direction": "01-incident-response",
+      "title": "勒索软件、钓鱼邮件与挖矿/容器逃逸应急遏制 SOP",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "ransomware-and-mining-containment-sop.md",
+      "wiki_path": "runbooks/ransomware-and-mining-containment-sop.md",
+      "tags": ["ransomware", "phishing", "cryptomining", "container-escape", "soc-sop"]
+    },
+    {
+      "id": "soc-severity-sla-and-postmortem-standard",
+      "source": "01-incident-response/incident-severity-sla-and-postmortem-standard.md",
+      "direction": "01-incident-response",
+      "title": "安全事件分级定性、SLA、审批红线与复盘规范",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "incident-severity-sla-and-postmortem-standard.md",
+      "wiki_path": "runbooks/incident-severity-sla-and-postmortem-standard.md",
+      "tags": ["severity", "sla", "hitl-approval", "false-positive", "postmortem"]
+    },
+    {
+      "id": "ops-waf-firewall-block-and-tuning",
+      "source": "02-security-products/waf-firewall-block-and-tuning-guide.md",
+      "direction": "02-security-products",
+      "title": "WAF 精准调优、防火墙封禁解封与跨网隔离区运维手册",
+      "kb_id": "kb-sec-products",
+      "openviking_filename": "waf-firewall-block-and-tuning-guide.md",
+      "wiki_path": "runbooks/waf-firewall-block-and-tuning-guide.md",
+      "tags": ["waf", "firewall", "ips", "cross-network", "product-ops"]
+    },
+    {
+      "id": "ops-edr-isolation-and-process-triage",
+      "source": "02-security-products/edr-isolation-and-process-triage-guide.md",
+      "direction": "02-security-products",
+      "title": "EDR 告警字段解析、进程链研判与主机隔离操作指南",
+      "kb_id": "kb-sec-products",
+      "openviking_filename": "edr-isolation-and-process-triage-guide.md",
+      "wiki_path": "runbooks/edr-isolation-and-process-triage-guide.md",
+      "tags": ["edr", "endpoint-security", "process-tree", "host-isolation", "product-ops"]
+    },
+    {
+      "id": "ops-siem-log-schema-and-detection-governance",
+      "source": "02-security-products/siem-log-schema-and-detection-governance.md",
+      "direction": "02-security-products",
+      "title": "SIEM 核心日志字段字典、常用检索范式与检测规则治理",
+      "kb_id": "kb-sec-products",
+      "openviking_filename": "siem-log-schema-and-detection-governance.md",
+      "wiki_path": "runbooks/siem-log-schema-and-detection-governance.md",
+      "tags": ["siem", "logging", "detection-engineering", "ecs", "product-ops"]
+    },
+    {
+      "id": "comp-data-classification-and-redaction",
+      "source": "03-business-compliance/data-classification-and-redaction-policy.md",
+      "direction": "03-business-compliance",
+      "title": "数据分类分级、日志与工单脱敏及合规审计规范",
+      "kb_id": "kb-biz-compliance",
+      "openviking_filename": "data-classification-and-redaction-policy.md",
+      "wiki_path": "runbooks/data-classification-and-redaction-policy.md",
+      "tags": ["data-security", "classification", "redaction", "pipl", "mlps2", "compliance"]
+    },
+    {
+      "id": "comp-cloud-k8s-and-database-baseline",
+      "source": "03-business-compliance/cloud-k8s-and-database-security-baseline.md",
+      "direction": "03-business-compliance",
+      "title": "应用 API、云原生 K8s 与数据库安全架构基线",
+      "kb_id": "kb-biz-compliance",
+      "openviking_filename": "cloud-k8s-and-database-security-baseline.md",
+      "wiki_path": "runbooks/cloud-k8s-and-database-security-baseline.md",
+      "tags": ["api-security", "kubernetes", "database", "cloud-security", "baseline"]
+    },
+    {
+      "id": "env-network-zones-assets-and-maintenance",
+      "source": "04-environment-context/network-zones-assets-and-maintenance-baseline.md",
+      "direction": "04-environment-context",
+      "title": "企业网络分区、关键资产与周期性合法作业基线（模板）",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "network-zones-assets-and-maintenance-baseline.md",
+      "wiki_path": "entities/network-zones-assets-and-maintenance-baseline.md",
+      "tags": ["asset-context", "network-zones", "maintenance-window", "baseline", "entities"]
+    },
+    {
+      "id": "vuln-sla-virtual-patch-and-exposure",
+      "source": "05-vulnerability-exposure/vulnerability-sla-virtual-patch-and-exposure-sop.md",
+      "direction": "05-vulnerability-exposure",
+      "title": "漏洞动态定级 SLA、虚拟补丁缓解与公网暴露面治理规范",
+      "kb_id": "kb-sec-products",
+      "openviking_filename": "vulnerability-sla-virtual-patch-and-exposure-sop.md",
+      "wiki_path": "runbooks/vulnerability-sla-virtual-patch-and-exposure-sop.md",
+      "tags": ["vulnerability-management", "virtual-patch", "attack-surface", "sla", "exposure"]
+    },
+    {
+      "id": "ti-attack-mapping-and-ioc-enrichment",
+      "source": "06-threat-intel-attack/attack-mapping-and-ioc-enrichment-criteria.md",
+      "direction": "06-threat-intel-attack",
+      "title": "高频 MITRE ATT&CK 技战术速查与 IOC 富化判定准则",
+      "kb_id": "kb-soc-runbooks",
+      "openviking_filename": "attack-mapping-and-ioc-enrichment-criteria.md",
+      "wiki_path": "cases/attack-mapping-and-ioc-enrichment-criteria.md",
+      "tags": ["mitre-attack", "threat-intelligence", "ioc-enrichment", "triage-criteria"]
+    }
+  ]
+}

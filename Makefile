@@ -37,6 +37,8 @@ FILES ?=
 SERVICE ?=
 SHELL_SERVICE ?= agent-runtime
 CONFIRM ?= no
+WIKI_DIR ?=
+KB_SYNC_FLAGS ?=
 
 .PHONY: help \
 	setup setup-env setup-hermes check-pydeps \
@@ -44,6 +46,7 @@ CONFIRM ?= no
 	lint build check-compose docker-build \
 	up up-ov restart down down-volumes ps logs \
 	doctor check-diff test-l0 test-l4 test-e2e verify cleanup \
+	kb-sync-wiki kb-sync-openviking kb-sync-platform \
 	status hermes-check docker-health shell snapshot-list \
 	clean clean-runtime
 
@@ -170,6 +173,16 @@ verify: ## 执行全量分层验证（L3 + L0 + L4 + L1）并自动清理 vrf-* 
 
 cleanup: ## 清理 vrf-* 临时测试数据并校验默认 3 Profile 与 3 知识库完整
 	$(PYTHON) scripts/verify.py cleanup
+
+kb-sync-wiki: ## 将仓库 knowledge-base/ 幂等导入或更新到 llm-wiki（需传 WIKI_DIR=...，可选 KB_SYNC_FLAGS="--dry-run"）
+	@if [ -z "$(WIKI_DIR)" ]; then echo "Usage: make kb-sync-wiki WIKI_DIR=/path/to/<profile>/wiki"; exit 1; fi
+	$(PYTHON) scripts/sync_knowledge_base.py --target llm-wiki --wiki-dir "$(WIKI_DIR)" $(KB_SYNC_FLAGS)
+
+kb-sync-openviking: ## 将仓库 knowledge-base/ 幂等导入或更新到直连 OpenViking 服务（可用 OV_URL=... 覆盖）
+	$(PYTHON) scripts/sync_knowledge_base.py --target openviking --openviking-url "$(OV_URL)" $(KB_SYNC_FLAGS)
+
+kb-sync-platform: ## 将仓库 knowledge-base/ 幂等导入或更新到主平台默认知识库（同步内嵌/远端 OpenViking）
+	$(PYTHON) scripts/sync_knowledge_base.py --target platform --platform-url "$(BASE_URL)" $(KB_SYNC_FLAGS)
 
 # ==================== 6. 调试与排障 (Debug) ====================
 

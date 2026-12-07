@@ -7,7 +7,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .errors import ErrorCode, raise_error
 
@@ -78,6 +78,7 @@ class SingleAgentSettings:
     dashboard_host: str
     dashboard_port: int
     auto_init_profile: bool
+    seed_kb_dir: Optional[Path] = None
 
 
 def resolve_profile_dir(hermes_home: Path, active_profile: str, auto_init: bool = True) -> Path:
@@ -168,6 +169,8 @@ def load_settings() -> SingleAgentSettings:
     dashboard_enabled = _parse_bool(os.getenv("HERMES_DASHBOARD_ENABLED"), True)
     dashboard_host = os.getenv("HERMES_DASHBOARD_HOST", "127.0.0.1").strip() or "127.0.0.1"
     dashboard_port = int(os.getenv("HERMES_DASHBOARD_PORT", "9119"))
+    raw_seed_kb = os.getenv("SEED_KB_DIR", "").strip()
+    seed_kb_dir = Path(raw_seed_kb).expanduser().resolve() if raw_seed_kb else None
 
     return SingleAgentSettings(
         host=host,
@@ -201,6 +204,7 @@ def load_settings() -> SingleAgentSettings:
         dashboard_host=dashboard_host,
         dashboard_port=dashboard_port,
         auto_init_profile=auto_init_profile,
+        seed_kb_dir=seed_kb_dir,
     )
 
 
