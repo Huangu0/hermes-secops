@@ -3945,6 +3945,418 @@ async def b32_enrichment_checklist_commands_and_metrics_boundaries() -> str:
     return "verified MCP Gateway enrichment simulators, lookup cross-match, checklist tasks, /command allowlist, SOC metrics, & MockBridge parity"
 
 
+def _load_single_agent_modules():
+    sa_root = str((Path(__file__).resolve().parent.parent / "single-agent").resolve())
+    if sa_root not in sys.path:
+        sys.path.insert(0, sa_root)
+    os.environ.setdefault("SINGLE_AGENT_LAZY_APP", "1")
+    from app import config as sa_config  # type: ignore
+    from app import main as sa_main  # type: ignore
+    from app import security as sa_security  # type: ignore
+    from app.knowledge import openviking as sa_ov  # type: ignore
+
+    return sa_root, sa_config, sa_main, sa_security, sa_ov
+
+
+async def b33_single_agent_auth_profile_lock_acp_runs_and_sessions() -> str:
+    sa_root, sa_config, sa_main, sa_security, _ = _load_single_agent_modules()
+    import httpx
+    import uuid
+
+    with tempfile.TemporaryDirectory(prefix="vrf-sa-b33-") as tmpdir:
+        root = Path(tmpdir)
+        hermes_home = root / "hermes"
+        profiles_dir = hermes_home / "profiles"
+        # Simulate 10 local profiles, with only `out-net-responder` active for cross-network
+        for idx in range(10):
+            pname = "out-net-responder" if idx == 0 else f"vrf-local-{idx}"
+            pdir = profiles_dir / pname
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "profile_meta.json").write_text(
+                json.dumps({"name": pname, "enabled_toolsets": ["read_file", "search", "llm-wiki"]}),
+                encoding="utf-8",
+            )
+            (pdir / "mcp_servers.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "edge-waf": {
+                                "url": "http://10.99.0.10:9000/mcp",
+                                "headers": {"Authorization": "Bearer secret-should-never-leak"},
+                                "env": {"API_SECRET": "sk-secret-value-123456"},
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pdir / ".env").write_text("OPENAI_API_KEY=sk-never-read-this-secret-999999\n", encoding="utf-8")
+
+        skills_dir = profiles_dir / "out-net-responder" / "skills" / "edge-triage"
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        (skills_dir / "SKILL.md").write_text(
+            "---\nname: Edge Triage\ndescription: 外网边界应急排查\ntags: [waf, out-net]\n---\n# SOP\n1. Check logs.\n",
+            encoding="utf-8",
+        )
+        # Escaping symlink inside skills dir must be ignored/rejected
+        outside_file = root / "secret.txt"
+        outside_file.write_text("TOP_SECRET", encoding="utf-8")
+        bad_skill = profiles_dir / "out-net-responder" / "skills" / "escape-skill"
+        bad_skill.mkdir(parents=True, exist_ok=True)
+        (bad_skill / "SKILL.md").symlink_to(outside_file)
+
+        token = "vrf-sa-token-xyz"
+        hmac_sec = "vrf-sa-hmac-secret"
+        settings = sa_config.SingleAgentSettings(
+            host="127.0.0.1",
+            port=19299,
+            hermes_home=hermes_home,
+            active_profile="out-net-responder",
+            profile_dir=(profiles_dir / "out-net-responder").resolve(),
+            data_dir=(root / "data").resolve(),
+            db_path=(root / "data" / "sa.db").resolve(),
+            acp_command=f"{sys.executable} -u -m app.fake_acp",
+            acp_mode="fake",
+            hermes_bin="hermes",
+            cold_start_timeout_sec=15.0,
+            default_timeout_sec=30,
+            max_timeout_sec=120,
+            max_concurrency=2,
+            max_sync_wait_sec=15,
+            max_response_bytes=65536,
+            auth_mode="strict",
+            service_token=token,
+            hmac_secret=hmac_sec,
+            hmac_skew_sec=60,
+            knowledge_backend="llm-wiki",
+            openviking_url="",
+            openviking_api_key="",
+            openviking_account="default",
+            openviking_auth_mode="trusted",
+            openviking_timeout_sec=5.0,
+            extra_skills_dirs=[],
+            dashboard_enabled=False,
+            dashboard_host="127.0.0.1",
+            dashboard_port=9119,
+            auto_init_profile=False,
+        )
+        app = sa_main.create_app(settings)
+
+        def _signed_headers(method: str, path: str, body: bytes = b"", nonce: Optional[str] = None, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+            ts_str = str(int(time.time()))
+            nc = nonce or f"nonce-{uuid.uuid4().hex[:12]}"
+            sig = sa_security.compute_hmac_signature(hmac_sec, ts_str, nc, method, path, body)
+            h = {
+                "Authorization": f"Bearer {token}",
+                "X-Timestamp": ts_str,
+                "X-Nonce": nc,
+                "X-Signature": sig,
+                "X-Trace-Id": "vrf-trace-1",
+            }
+            if extra:
+                h.update(extra)
+            return h
+
+        transport = httpx.ASGITransport(app=app)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=transport, base_url="http://single-agent.local") as client:
+                # 1. /healthz minimal & unauthenticated, /v1/* rejects unauthenticated & replay nonces
+                hz = await client.get("/healthz")
+                assert hz.status_code == 200 and hz.json()["active_profile"] == "out-net-responder", hz.text
+                unauth = await client.get("/v1/agent/card")
+                assert unauth.status_code == 401, unauth.text
+
+                fixed_nonce = f"replay-{uuid.uuid4().hex[:10]}"
+                h_card = _signed_headers("GET", "/v1/agent/card", nonce=fixed_nonce)
+                r_card = await client.get("/v1/agent/card", headers=h_card)
+                assert r_card.status_code == 200 and r_card.json()["capabilities"]["tools_count"] >= 4, r_card.text
+                r_replay = await client.get("/v1/agent/card", headers=h_card)
+                assert r_replay.status_code == 401, "Expected replay nonce rejection"
+
+                # 2. Single ACTIVE_PROFILE lock rejects explicit other profile
+                bad_prof_body = json.dumps({"prompt": "hi", "profile": "vrf-local-2"}).encode("utf-8")
+                r_lock = await client.post(
+                    "/v1/runs",
+                    content=bad_prof_body,
+                    headers=_signed_headers("POST", "/v1/runs", bad_prof_body, extra={"Content-Type": "application/json"}),
+                )
+                assert r_lock.status_code == 403, (r_lock.status_code, r_lock.text)
+
+                # 3. Tools & skills discovery strips all .env / mcp secrets and blocks traversal
+                r_tools = await client.get("/v1/tools", headers=_signed_headers("GET", "/v1/tools"))
+                assert r_tools.status_code == 200
+                tools_text = r_tools.text
+                assert "secret-should-never-leak" not in tools_text and "sk-secret-value" not in tools_text
+                assert any(t["name"] == "mcp/edge-waf" for t in r_tools.json()["tools"]), r_tools.json()
+
+                r_skills = await client.get("/v1/skills", headers=_signed_headers("GET", "/v1/skills"))
+                assert r_skills.status_code == 200
+                skill_ids = [s["skill_id"] for s in r_skills.json()["skills"]]
+                assert "edge-triage" in skill_ids and "escape-skill" not in skill_ids, skill_ids
+                r_sk_detail = await client.get("/v1/skills/edge-triage", headers=_signed_headers("GET", "/v1/skills/edge-triage"))
+                assert r_sk_detail.status_code == 200 and "Check logs" in r_sk_detail.json()["content"]
+                r_sk_bad = await client.get("/v1/skills/..%2Fsecret", headers=_signed_headers("GET", "/v1/skills/..%2Fsecret"))
+                assert r_sk_bad.status_code in (400, 404), r_sk_bad.status_code
+
+                # 4. Async 202 submit -> after_seq poll -> redaction -> idempotency deduplication -> output_schema -> session history
+                run_payload = {
+                    "prompt": "核查外网 IP 185.220.101.42 并脱敏 sk-leaked-key-1234567890",
+                    "session_key": "vrf-sess-01",
+                    "output_schema": {"type": "object", "required": ["verdict"], "properties": {"verdict": {"type": "string"}}},
+                    "wait_sec": 0,
+                }
+                raw_run_body = json.dumps(run_payload).encode("utf-8")
+                idem_hdr = {"Content-Type": "application/json", "Idempotency-Key": "vrf-idem-sa-01"}
+                r_sub = await client.post(
+                    "/v1/runs",
+                    content=raw_run_body,
+                    headers=_signed_headers("POST", "/v1/runs", raw_run_body, extra=idem_hdr),
+                )
+                assert r_sub.status_code == 202, (r_sub.status_code, r_sub.text)
+                run_id = r_sub.json()["run"]["run_id"]
+
+                # Duplicate Idempotency-Key returns 200 deduplicated=True
+                r_dup = await client.post(
+                    "/v1/runs",
+                    content=raw_run_body,
+                    headers=_signed_headers("POST", "/v1/runs", raw_run_body, extra=idem_hdr),
+                )
+                assert r_dup.status_code == 200 and r_dup.json()["deduplicated"] is True and r_dup.json()["run"]["run_id"] == run_id
+
+                # Poll with after_seq until succeeded
+                final_run = None
+                last_seq = 0
+                collected_events = []
+                for _ in range(40):
+                    p = f"/v1/runs/{run_id}"
+                    r_get = await client.get(
+                        f"{p}?after_seq={last_seq}",
+                        headers=_signed_headers("GET", p),
+                    )
+                    assert r_get.status_code == 200, r_get.text
+                    gd = r_get.json()
+                    collected_events.extend(gd["events"])
+                    last_seq = gd["last_seq"]
+                    if gd["run"]["status"] in ("succeeded", "failed", "cancelled", "timed_out"):
+                        final_run = gd["run"]
+                        break
+                    await asyncio.sleep(0.05)
+                assert final_run is not None and final_run["status"] == "succeeded", final_run
+                assert isinstance(final_run["structured_output"], dict) and "verdict" in final_run["structured_output"]
+                assert "sk-leaked-key" not in (final_run.get("result_text") or ""), final_run
+                assert len(collected_events) >= 2
+
+                # 5. Slow task cooperative cancel
+                slow_body = json.dumps({"prompt": "SLOW_TASK inspect long log", "wait_sec": 0}).encode("utf-8")
+                r_slow = await client.post(
+                    "/v1/runs",
+                    content=slow_body,
+                    headers=_signed_headers("POST", "/v1/runs", slow_body, extra={"Content-Type": "application/json"}),
+                )
+                assert r_slow.status_code == 202
+                slow_id = r_slow.json()["run"]["run_id"]
+                await asyncio.sleep(0.08)
+                cpath = f"/v1/runs/{slow_id}/cancel"
+                r_can = await client.post(cpath, content=b"", headers=_signed_headers("POST", cpath, b""))
+                assert r_can.status_code == 200 and r_can.json()["run"]["status"] == "cancelled", r_can.json()
+
+                # 6. Sessions listing & detail
+                r_slist = await client.get("/v1/sessions", headers=_signed_headers("GET", "/v1/sessions"))
+                assert r_slist.status_code == 200 and any(s["session_key"] == "vrf-sess-01" for s in r_slist.json()["items"])
+                r_sdet = await client.get("/v1/sessions/vrf-sess-01", headers=_signed_headers("GET", "/v1/sessions/vrf-sess-01"))
+                assert r_sdet.status_code == 200 and len(r_sdet.json()["runs"]) >= 1
+
+    return "verified single-agent auth/HMAC replay guard, single ACTIVE_PROFILE lock, secret-free tools/skills, ACP 202+after_seq runs, cancel, & sessions"
+
+
+async def b34_single_agent_knowledge_compose_and_mcp_gateway_bridge() -> str:
+    sa_root, sa_config, sa_main, _, sa_ov = _load_single_agent_modules()
+    import httpx
+    import socket
+    import uvicorn
+    import bridge.mcp_gateway as gw_mod
+    import bridge.local_mcp_gateway as local_gw_mod
+
+    root_dir = Path(__file__).resolve().parent.parent
+
+    # 1. single-agent AMD64/ARM64 Compose parity
+    amd_lines = (root_dir / "single-agent" / "docker-compose.amd64.yml").read_text(encoding="utf-8").splitlines()
+    arm_lines = (root_dir / "single-agent" / "docker-compose.arm64.yml").read_text(encoding="utf-8").splitlines()
+    assert len(amd_lines) == len(arm_lines), f"Compose line mismatch: {len(amd_lines)} vs {len(arm_lines)}"
+    non_plat = [
+        (i + 1, a, b)
+        for i, (a, b) in enumerate(zip(amd_lines, arm_lines))
+        if a != b
+        and not (
+            i == 0
+            or ("linux/amd64" in a and "linux/arm64" in b)
+            or (a.startswith("#") and b.startswith("#") and a.lower().replace("amd64", "<arch>") == b.lower().replace("arm64", "<arch>"))
+        )
+    ]
+    assert not non_plat, f"Non-platform drift in single-agent compose: {non_plat}"
+
+    with tempfile.TemporaryDirectory(prefix="vrf-sa-b34-") as tmpdir:
+        tmp = Path(tmpdir)
+        hermes_home = tmp / "hermes"
+        prof_dir = hermes_home / "profiles" / "out-net-ops"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        wiki_dir = prof_dir / "wiki"
+        (wiki_dir / "runbooks").mkdir(parents=True, exist_ok=True)
+        (wiki_dir / "runbooks" / "waf-942100.md").write_text(
+            "# WAF 942100 外网误报排查指南\n\n重点核对 `out-net` 网关 X-Forwarded-For 与 URI 白名单。\n",
+            encoding="utf-8",
+        )
+        outside = tmp / "escape.md"
+        outside.write_text("SECRET_OUTSIDE", encoding="utf-8")
+
+        # Pick free loopback port for real HTTP round-trip via local_mcp_gateway
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        token = "vrf-gw-sa-token"
+        settings = sa_config.SingleAgentSettings(
+            host="127.0.0.1",
+            port=port,
+            hermes_home=hermes_home,
+            active_profile="out-net-ops",
+            profile_dir=prof_dir.resolve(),
+            data_dir=(tmp / "data").resolve(),
+            db_path=(tmp / "data" / "sa.db").resolve(),
+            acp_command=f"{sys.executable} -u -m app.fake_acp",
+            acp_mode="fake",
+            hermes_bin="hermes",
+            cold_start_timeout_sec=15.0,
+            default_timeout_sec=30,
+            max_timeout_sec=120,
+            max_concurrency=2,
+            max_sync_wait_sec=15,
+            max_response_bytes=65536,
+            auth_mode="strict",
+            service_token=token,
+            hmac_secret="",
+            hmac_skew_sec=60,
+            knowledge_backend="llm-wiki",
+            openviking_url="",
+            openviking_api_key="",
+            openviking_account="default",
+            openviking_auth_mode="trusted",
+            openviking_timeout_sec=5.0,
+            extra_skills_dirs=[],
+            dashboard_enabled=False,
+            dashboard_host="127.0.0.1",
+            dashboard_port=9119,
+            auto_init_profile=False,
+        )
+        app = sa_main.create_app(settings)
+        (wiki_dir / "runbooks" / "bad-link.md").symlink_to(outside)
+
+        # 2. Start live ephemeral uvicorn single-agent server to verify real MCP Gateway HTTP forwarding
+        uv_cfg = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+        server = uvicorn.Server(uv_cfg)
+        srv_task = asyncio.create_task(server.serve())
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as hc:
+                for _ in range(40):
+                    try:
+                        hr = await hc.get(f"http://127.0.0.1:{port}/healthz")
+                        if hr.status_code == 200:
+                            break
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.05)
+
+                # Verify llm-wiki index, FTS5 search & traversal rejection directly
+                hdrs = {"Authorization": f"Bearer {token}"}
+                r_idx = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/index", headers=hdrs)
+                assert r_idx.status_code == 200 and any(i["ref"] == "runbooks/waf-942100.md" for i in r_idx.json()["items"])
+                r_srch = await hc.post(f"http://127.0.0.1:{port}/v1/knowledge/search", headers=hdrs, json={"query": "942100"})
+                assert r_srch.status_code == 200 and any(h["ref"] == "runbooks/waf-942100.md" for h in r_srch.json()["hits"])
+                r_trav = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/doc", headers=hdrs, params={"ref": "../escape.md"})
+                assert r_trav.status_code == 400
+                r_sym = await hc.get(f"http://127.0.0.1:{port}/v1/knowledge/doc", headers=hdrs, params={"ref": "runbooks/bad-link.md"})
+                assert r_sym.status_code == 403
+
+                # Verify bridge/mcp_gateway.py metadata & bridge/local_mcp_gateway.py forwarding
+                parsed = gw_mod.parse_gateway_tool_name("out-net/agent/run_task")
+                assert parsed["network_zone"] == "out-net" and parsed["service_type"] == "agent" and parsed["is_cross_network"] is True
+                assert gw_mod.format_service_label("agent") == "跨网单兵智能体"
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "OUT_NET_SINGLE_AGENT_URL": f"http://127.0.0.1:{port}",
+                        "OUT_NET_SINGLE_AGENT_TOKEN": token,
+                    },
+                ):
+                    res_run = await asyncio.to_thread(
+                        local_gw_mod._execute_tool,
+                        "out-net/agent/run_task",
+                        {"prompt": "查询 942100 处置经验", "memory_mode": "read_write", "max_wait_sec": 10},
+                        "incident-triage",
+                    )
+                    assert res_run["status"] == "succeeded" and res_run["profile"] == "out-net-ops", res_run
+
+                    res_tools = await asyncio.to_thread(local_gw_mod._execute_tool, "out-net/agent/list_tools", {}, "incident-triage")
+                    assert res_tools["profile"] == "out-net-ops", res_tools
+
+                    res_kb = await asyncio.to_thread(
+                        local_gw_mod._execute_tool,
+                        "out-net/agent/search_knowledge",
+                        {"query": "942100"},
+                        "incident-triage",
+                    )
+                    assert res_kb["backend"] == "llm-wiki" and len(res_kb["hits"]) >= 1, res_kb
+
+                    # Allow async read_write ingest worker to flush raw note + log.md
+                    await asyncio.sleep(0.15)
+                    r_raw = await hc.get(
+                        f"http://127.0.0.1:{port}/v1/knowledge/doc",
+                        headers=hdrs,
+                        params={"ref": f"raw/{res_run['run_id']}.md"},
+                    )
+                    assert r_raw.status_code == 200 and res_run["run_id"] in r_raw.json()["content"], r_raw.text
+        finally:
+            server.should_exit = True
+            await srv_task
+
+        # 3. Verify optional OpenViking KnowledgeAdapter transport & URI validation
+        def _ov_handler(request: httpx.Request) -> httpx.Response:
+            assert request.headers.get("X-OpenViking-User") == "out-net-ops"
+            if request.url.path == "/api/v1/fs/ls":
+                return httpx.Response(200, json={"result": [{"uri": "viking://resources/kb-edge/sop.md", "name": "sop.md", "abstract": "Edge SOP"}]})
+            if request.url.path == "/api/v1/search/find":
+                return httpx.Response(200, json={"result": {"resources": [{"uri": "viking://resources/kb-edge/sop.md", "abstract": "Edge SOP match", "score": 0.91}]}})
+            if request.url.path == "/api/v1/content/read":
+                return httpx.Response(200, json={"result": "# Edge SOP\nUse TLS 1.3 and bearer sk-secret-999999999999"})
+            return httpx.Response(404, json={"error": "not found"})
+
+        ov_settings = replace(
+            settings,
+            knowledge_backend="openviking",
+            openviking_url="http://openviking.mock:1933",
+        )
+        ov_adapter = sa_ov.OpenVikingAdapter(ov_settings)
+        ov_adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(_ov_handler))
+        try:
+            ov_idx = await ov_adapter.list_index()
+            assert ov_idx["backend"] == "openviking" and ov_idx["total"] == 1
+            ov_srch = await ov_adapter.search("Edge SOP")
+            assert len(ov_srch["hits"]) == 1 and ov_srch["hits"][0]["score"] == 0.91
+            ov_doc = await ov_adapter.read_doc("viking://resources/kb-edge/sop.md")
+            assert "sk-secret" not in ov_doc["content"] and "***REDACTED***" in ov_doc["content"]
+            bad_uri = False
+            try:
+                await ov_adapter.read_doc("http://169.254.169.254/latest/meta-data")
+            except Exception:
+                bad_uri = True
+            assert bad_uri, "OpenVikingAdapter must reject non-viking URI"
+        finally:
+            await ov_adapter.close()
+
+    return "verified single-agent llm-wiki FTS5 + async ingest, path/symlink guards, OpenViking adapter, compose parity, & live MCP Gateway HTTP forwarding"
+
+
 async def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Hermes SecOps v1.2 High-Risk Boundary Suite (L4-lite)")
     parser.add_argument("--report-json", default="", help="Optional path to write JSON evidence")
@@ -3983,6 +4395,8 @@ async def main(argv: Optional[List[str]] = None) -> int:
         ("L4-B30", "事件跟进说明(人工/智能体/剧本回执)全文落盘、人工定性锁保护与复盘归档边界", b30_incident_followup_notes_human_lock_and_playbook_writeback),
         ("L4-B31", "事件查找表(精确/CIDR)与自动化编排规则白名单校验、Dry-Run、Scanner抑制与VIP升级边界", b31_lookup_tables_and_automation_rules_boundaries),
         ("L4-B32", "MCP Gateway IOC富化、事件处置清单、行内斜杠指令白名单、SOC指标计算与MockBridge契约", b32_enrichment_checklist_commands_and_metrics_boundaries),
+        ("L4-B33", "跨网 single-agent 鉴权/HMAC防重放、单Profile锁定、ACP单次执行与会话/工具/技能隔离发现", b33_single_agent_auth_profile_lock_acp_runs_and_sessions),
+        ("L4-B34", "跨网 single-agent llm-wiki FTS5与异步写回、OpenViking URI守卫、双架构Compose同步与MCP Gateway透传", b34_single_agent_knowledge_compose_and_mcp_gateway_bridge),
     ]
 
     results: List[BoundaryResult] = []

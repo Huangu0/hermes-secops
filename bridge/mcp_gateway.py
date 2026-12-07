@@ -72,6 +72,10 @@ SERVICE_TYPE_META: Dict[str, Dict[str, str]] = {
         "label": "安全事件中心",
         "description": "原生安全事件与告警读写、IOC 证据沉淀及研判结论（Verdict）回写",
     },
+    "agent": {
+        "label": "跨网单兵智能体",
+        "description": "经由 MCP Gateway 跨网委派隔离区 single-agent 执行单次任务与工具/技能/知识检索",
+    },
     "general": {
         "label": "通用平台工具",
         "description": "未归入特定安全产品分类的通用 MCP 工具",

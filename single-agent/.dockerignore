@@ -1,0 +1,11 @@
+.venv
+.pydeps
+__pycache__
+*.pyc
+.env
+.runtime_data
+data
+*.db
+*.db-wal
+*.db-shm
+.git

@@ -927,13 +927,17 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     assert cat["gateway"]["config_mode"] == "env_readonly"
     assert cat["summary"]["total_tools"] >= 10 and cat["summary"]["cross_network_tools"] >= 3
     service_types = {s["service_type"] for s in cat["services"]}
-    assert {"waf", "siem", "edr", "cmdb", "ti"}.issubset(service_types), service_types
+    assert {"waf", "siem", "edr", "cmdb", "ti", "agent"}.issubset(service_types), service_types
 
     outnet_waf = next((t for t in cat["tools"] if t["name"] == "out-net/waf/getlogs"), None)
     assert outnet_waf is not None, "out-net/waf/getlogs missing from MCP Gateway catalog"
     assert outnet_waf["service_type"] == "waf"
     assert outnet_waf["network_zone"] == "out-net"
     assert outnet_waf["is_cross_network"] is True
+
+    outnet_agent = next((t for t in cat["tools"] if t["name"] == "out-net/agent/run_task"), None)
+    assert outnet_agent is not None, "out-net/agent/run_task missing from MCP Gateway catalog"
+    assert outnet_agent["service_type"] == "agent" and outnet_agent["is_cross_network"] is True
 
     # 2. Server-side service_type + network_zone filtering
     r_filt = await client.get("/api/v1/mcp-gateway/catalog?service_type=waf&network_zone=out-net")
@@ -950,7 +954,7 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     r_sync_ok = await client.post("/api/v1/mcp-gateway/sync")
     assert r_sync_ok.status_code == 200 and r_sync_ok.json()["gateway"]["status"] == "connected"
 
-    # 4. Admin-only test invocation: readonly & agent_admin blocked (403), platform_admin succeeds on out-net/waf/getlogs
+    # 4. Admin-only test invocation: readonly & agent_admin blocked (403), platform_admin succeeds on out-net/waf/getlogs & out-net/agent/*
     aa_headers = {"X-Dev-User-Id": "vrf-aa", "X-Dev-Username": "vrf-aa", "X-Dev-Role": "agent_admin"}
     r_test_ro = await client.post(
         "/api/v1/mcp-gateway/tools/test",
@@ -973,6 +977,15 @@ async def tc_e3_mcp_gateway_catalog_and_granular_auth(client: httpx.AsyncClient)
     test_body = r_test_ok.json()
     assert test_body["ok"] is True and test_body["tool_name"] == "out-net/waf/getlogs"
     assert isinstance(test_body.get("output_json"), dict) and test_body["output_json"].get("network_zone") == "out-net"
+
+    r_test_agent = await client.post(
+        "/api/v1/mcp-gateway/tools/test",
+        json={"tool_name": "out-net/agent/run_task", "arguments": {"prompt": "核查外网 WAF 异常状态"}},
+    )
+    assert r_test_agent.status_code == 200, (r_test_agent.status_code, r_test_agent.text)
+    agent_body = r_test_agent.json()
+    assert agent_body["ok"] is True and agent_body["tool_name"] == "out-net/agent/run_task"
+    assert isinstance(agent_body.get("output_json"), dict) and agent_body["output_json"].get("status") == "succeeded"
 
     # High-risk tool test without confirm_high_risk must be rejected with 400
     r_high_deny = await client.post(
